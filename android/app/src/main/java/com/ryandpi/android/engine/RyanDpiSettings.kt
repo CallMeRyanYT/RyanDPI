@@ -58,10 +58,10 @@ data class RyanDpiSettings(
     val dohProvider: DohProvider = DohProvider.CLOUDFLARE,
     val bypassProfile: BypassProfile = BypassProfile.AUTO_UNIVERSAL,
     val customStrategyArgs: String = AUTO_UNIVERSAL_STRATEGY,
-    val udpBypass: Boolean = true,
+    val udpBypass: Boolean = false,
     val ipv6Enabled: Boolean = false,
     val permanentAlwaysOn: Boolean = false,
-    val showLiveTrafficNotification: Boolean = true,
+    val showLiveTrafficNotification: Boolean = false,
     val autoStartOnBoot: Boolean = false,
     val autoCheckUpdates: Boolean = true,
     val splitTunnelMode: SplitTunnelMode = SplitTunnelMode.EXCLUDE_SELECTED,
@@ -173,6 +173,17 @@ data class RyanDpiSettings(
 
         fun load(context: Context): RyanDpiSettings {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            // One-time v3.2.1 zero-lag migration: disable 1.5s SystemUI notification polling & non-RU UDP fakes
+            if (!prefs.getBoolean("perf_migrated_v321", false)) {
+                val savedRegion = prefs.getString("region_preset", RegionPreset.GLOBAL_UNIVERSAL.name)
+                val editor = prefs.edit()
+                    .putBoolean("perf_migrated_v321", true)
+                    .putBoolean("live_traffic_notification", false)
+                if (savedRegion != RegionPreset.RUSSIA.name) {
+                    editor.putBoolean("udp_bypass", false)
+                }
+                editor.apply()
+            }
             val defaultLang = normalizeLanguage(Locale.getDefault().language)
             val regionName = prefs.getString("region_preset", RegionPreset.GLOBAL_UNIVERSAL.name)
             val brTunnelName = prefs.getString("brazil_tunnel", BrazilTunnelMode.BUILTIN_WARP_MASQUE.name)
@@ -197,10 +208,10 @@ data class RyanDpiSettings(
                 dohProvider = runCatching { DohProvider.valueOf(dohName ?: "") }.getOrDefault(DohProvider.CLOUDFLARE),
                 bypassProfile = runCatching { BypassProfile.valueOf(profileName ?: "") }.getOrDefault(BypassProfile.AUTO_UNIVERSAL),
                 customStrategyArgs = rawCustom,
-                udpBypass = prefs.getBoolean("udp_bypass", true),
+                udpBypass = prefs.getBoolean("udp_bypass", false),
                 ipv6Enabled = prefs.getBoolean("ipv6_enabled", false),
                 permanentAlwaysOn = prefs.getBoolean("permanent_always_on", false),
-                showLiveTrafficNotification = prefs.getBoolean("live_traffic_notification", true),
+                showLiveTrafficNotification = prefs.getBoolean("live_traffic_notification", false),
                 autoStartOnBoot = prefs.getBoolean("auto_start_boot", false),
                 autoCheckUpdates = prefs.getBoolean("auto_check_updates", true),
                 splitTunnelMode = runCatching { SplitTunnelMode.valueOf(splitModeName ?: "") }.getOrDefault(SplitTunnelMode.EXCLUDE_SELECTED),
@@ -245,7 +256,7 @@ data class RyanDpiSettings(
                 regionConfigured = true,
                 bypassProfile = BypassProfile.TURKEY_BTK,
                 dnsMode = DnsMode.ENCRYPTED_DOH,
-                udpBypass = true
+                udpBypass = false
             )
             RegionPreset.RUSSIA -> copy(
                 region = selected,
@@ -264,7 +275,7 @@ data class RyanDpiSettings(
                 regionConfigured = true,
                 bypassProfile = BypassProfile.AUTO_UNIVERSAL,
                 dnsMode = DnsMode.ENCRYPTED_DOH,
-                udpBypass = true
+                udpBypass = false
             )
         }
     }
@@ -285,19 +296,19 @@ data class RyanDpiSettings(
     }
 
     fun buildCiadpiArgList(listenPort: Int = activeCiadpiPort()): List<String> {
-        // Mobile-optimized footprint: -c 512 -b 32768 slashes peak native RAM ~75% while still saturating 5G/Wi-Fi
+        // Ultra-lean mobile footprint: -c 256 -b 16384 slashes native RAM & CPU cache churn while saturating 5G/Wi-Fi
         val args = mutableListOf(
             "-i", "127.0.0.1",
             "-p", listenPort.toString(),
-            "-c", "512",
-            "-b", "32768",
+            "-c", "256",
+            "-b", "16384",
             "-u", "86400",
             "-T", "2",
             "-L", "3"
         )
         if (udpBypass) {
             args.add("-a")
-            args.add("3")
+            args.add("1")
         }
         val tokens = activeStrategyString()
             .replace('\r', ' ')

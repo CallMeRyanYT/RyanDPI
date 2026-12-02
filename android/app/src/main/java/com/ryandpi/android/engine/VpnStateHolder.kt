@@ -34,6 +34,13 @@ object VpnStateHolder {
     private val _state = MutableStateFlow(VpnUiState())
     val state: StateFlow<VpnUiState> = _state.asStateFlow()
 
+    private val _uiVisible = MutableStateFlow(false)
+    val uiVisible: StateFlow<Boolean> = _uiVisible.asStateFlow()
+
+    fun setUiVisible(visible: Boolean) {
+        _uiVisible.value = visible
+    }
+
     fun setConnecting(dnsMode: DnsMode, profile: BypassProfile) {
         _state.value = VpnUiState(
             status = VpnStatus.CONNECTING,

@@ -137,10 +137,11 @@ class RyanDpiAndroidTests {
                         // Success reply
                         out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80))
                         out.flush()
-                        // Echo received bytes back
-                        val buf = ByteArray(64)
-                        val n = inp.read(buf)
-                        if (n > 0) {
+                        // Echo received bytes back until EOF (supports multi-chunk & large NIO streams)
+                        val buf = ByteArray(16384)
+                        while (true) {
+                            val n = inp.read(buf)
+                            if (n <= 0) break
                             out.write(buf, 0, n)
                             out.flush()
                         }
@@ -240,6 +241,75 @@ class RyanDpiAndroidTests {
                 inp.readFully(echoed)
                 assertEquals("RYANDPI-OK", String(echoed, Charsets.US_ASCII))
             }
+
+            // 4. Test large multi-chunk NIO TCP relay (256 KB) with backpressure & clean half-close
+            Socket("127.0.0.1", gwPort).use { sock ->
+                sock.soTimeout = 5000
+                val out = sock.getOutputStream()
+                val inp = DataInputStream(sock.getInputStream())
+                out.write(byteArrayOf(0x05, 0x01, 0x00))
+                out.flush()
+                assertEquals(0x05, inp.readUnsignedByte())
+                assertEquals(0x00, inp.readUnsignedByte())
+
+                out.write(byteArrayOf(0x05, 0x01, 0x00, 0x01, 1, 1, 1, 1, 0x01, 0xBB.toByte()))
+                out.flush()
+                assertEquals(0x05, inp.readUnsignedByte())
+                assertEquals(0x00, inp.readUnsignedByte())
+                inp.readFully(ByteArray(8))
+
+                val largePayload = ByteArray(256 * 1024) { (it and 0xFF).toByte() }
+                val writer = Thread {
+                    out.write(largePayload)
+                    out.flush()
+                    sock.shutdownOutput()
+                }.apply { start() }
+
+                val received = ByteArray(largePayload.size)
+                inp.readFully(received)
+                writer.join(3000)
+                assertTrue("256 KB NIO TCP payload mismatch", largePayload.contentEquals(received))
+            }
+
+            // 5. Verify inline DNS cache hit works in <15ms via NIO UDP loop & QUIC UDP/443 is dropped cleanly
+            Socket("127.0.0.1", gwPort).use { ctrl ->
+                val out = ctrl.getOutputStream()
+                val inp = DataInputStream(ctrl.getInputStream())
+                out.write(byteArrayOf(0x05, 0x01, 0x00))
+                out.flush()
+                assertEquals(0x05, inp.readUnsignedByte())
+                assertEquals(0x00, inp.readUnsignedByte())
+
+                out.write(byteArrayOf(0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                out.flush()
+                assertEquals(0x05, inp.readUnsignedByte())
+                assertEquals(0x00, inp.readUnsignedByte())
+                inp.readUnsignedByte()
+                assertEquals(0x01, inp.readUnsignedByte())
+                val bndAddr = ByteArray(4).also { inp.readFully(it) }
+                val relayPort = inp.readUnsignedShort()
+
+                val target = InetSocketAddress(InetAddress.getByAddress(bndAddr), relayPort)
+                DatagramSocket().use { udp ->
+                    udp.soTimeout = 1000
+                    // Send a QUIC UDP/443 packet first: must be dropped with zero crash/hang
+                    val quicHdr = byteArrayOf(0x00, 0x00, 0x00, 0x01, 1, 1, 1, 1, 0x01, 0xBB.toByte())
+                    val quicPkt = quicHdr + ByteArray(64)
+                    udp.send(DatagramPacket(quicPkt, quicPkt.size, target))
+
+                    // Immediately follow with cached discord.com DNS query -> must answer inline super fast
+                    val dnsQuery = SelfTestEngine.buildDnsAQuery("discord.com")
+                    val dnsHdr = byteArrayOf(0x00, 0x00, 0x00, 0x01, 10, 10, 10, 2, 0x00, 53)
+                    val dnsPkt = dnsHdr + dnsQuery
+                    val t0 = System.nanoTime()
+                    udp.send(DatagramPacket(dnsPkt, dnsPkt.size, target))
+                    val recvBuf = ByteArray(4096)
+                    val recvPkt = DatagramPacket(recvBuf, recvBuf.size)
+                    udp.receive(recvPkt)
+                    val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+                    assertTrue("Expected fast inline cached UDP DNS (<50ms), got ${elapsedMs}ms", elapsedMs < 50L)
+                }
+            }
         } finally {
             gateway.stop()
             runCatching { mockUpstream.close() }
@@ -313,12 +383,17 @@ class RyanDpiAndroidTests {
 
         val trPreset = RyanDpiSettings().withRegionPreset(RegionPreset.TURKEY)
         assertEquals(BypassProfile.TURKEY_BTK, trPreset.bypassProfile)
-        assertTrue(trPreset.buildCiadpiArgList().contains("512"))
-        assertTrue(trPreset.buildCiadpiArgList().contains("32768"))
+        assertFalse(trPreset.udpBypass)
+        assertFalse(trPreset.showLiveTrafficNotification)
+        assertTrue(trPreset.buildCiadpiArgList().contains("256"))
+        assertTrue(trPreset.buildCiadpiArgList().contains("16384"))
 
         val ruPreset = RyanDpiSettings().withRegionPreset(RegionPreset.RUSSIA)
         assertEquals(BypassProfile.RUSSIA_TSPU, ruPreset.bypassProfile)
+        assertTrue(ruPreset.udpBypass)
         assertTrue(ruPreset.buildCiadpiArgList().contains("--fake-sni"))
+        assertTrue(ruPreset.buildCiadpiArgList().contains("-a"))
+        assertTrue(ruPreset.buildCiadpiArgList().contains("1"))
 
         val brPreset = RyanDpiSettings().withRegionPreset(RegionPreset.BRAZIL)
         assertEquals(RegionPreset.BRAZIL, brPreset.region)

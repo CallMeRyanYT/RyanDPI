@@ -18,7 +18,7 @@ data class LogEntry(
 
 object LogRepository {
     private const val TAG = "RyanDPI"
-    private const val MAX_ENTRIES = 300
+    private const val MAX_ENTRIES = 200
 
     private val lock = Any()
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)

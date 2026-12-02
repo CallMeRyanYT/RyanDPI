@@ -2,7 +2,7 @@
 ; Requires Inno Setup 6
 
 #define MyAppName "RyanDPI"
-#define MyAppVersion "3.2.0"
+#define MyAppVersion "3.2.1"
 #define MyAppPublisher "RyanDPI"
 #define MyAppURL "https://github.com/CallMeRyanYT/RyanDPI"
 #define MyAppExeName "RyanDPI.exe"
@@ -206,6 +206,12 @@ begin
     Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo Bridge TCP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo Bridge UDP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo Bridge Out"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo US TCP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo US UDP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo US Out"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo US Host TCP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo US Host UDP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo US Host Out"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Router TCP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Router UDP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Router In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
@@ -217,7 +223,7 @@ begin
     Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Block QUIC UDP-443"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
     // Ensure no lingering engine processes lock files before deleting {app}\engine
-    Exec('taskkill.exe', '/F /IM ProxiFyre.exe /IM ciadpi.exe /IM usque.exe /IM dnscrypt-proxy.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('taskkill.exe', '/F /IM ProxiFyre.exe /IM ciadpi.exe /IM usque.exe /IM psiphon-tunnel-core.exe /IM dnscrypt-proxy.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
     // Restore automatic DHCP DNS and clear DoH settings on physical + active non-virtual adapters
     ResetDnsCmd := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' +

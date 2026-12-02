@@ -20,7 +20,6 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -30,6 +29,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ryandpi.android.engine.LogRepository
 import com.ryandpi.android.engine.RyanDpiSettings
 import com.ryandpi.android.engine.VpnStateHolder
@@ -84,8 +84,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             var settings by remember { mutableStateOf(initialSettings) }
-            val vpnState by VpnStateHolder.state.collectAsState()
-            val logs by LogRepository.entries.collectAsState()
+            val vpnState by VpnStateHolder.state.collectAsStateWithLifecycle()
             val scope = rememberCoroutineScope()
 
             var selfTestResults by remember { mutableStateOf<List<SelfTestItem>>(emptyList()) }
@@ -100,12 +99,18 @@ class MainActivity : ComponentActivity() {
             val lifecycleOwner = LocalLifecycleOwner.current
             DisposableEffect(lifecycleOwner) {
                 val obs = LifecycleEventObserver { _, event ->
-                    if (event == Lifecycle.Event.ON_RESUME) {
-                        isBatteryUnrestricted = checkBatteryUnrestricted()
+                    when (event) {
+                        Lifecycle.Event.ON_START -> VpnStateHolder.setUiVisible(true)
+                        Lifecycle.Event.ON_RESUME -> isBatteryUnrestricted = checkBatteryUnrestricted()
+                        Lifecycle.Event.ON_STOP -> VpnStateHolder.setUiVisible(false)
+                        else -> Unit
                     }
                 }
                 lifecycleOwner.lifecycle.addObserver(obs)
-                onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+                onDispose {
+                    VpnStateHolder.setUiVisible(false)
+                    lifecycleOwner.lifecycle.removeObserver(obs)
+                }
             }
 
             LaunchedEffect(settings.isDarkTheme) {
@@ -127,7 +132,6 @@ class MainActivity : ComponentActivity() {
                 RyanDpiMainScreen(
                     settings = settings,
                     vpnState = vpnState,
-                    logs = logs,
                     selfTestResults = selfTestResults,
                     isTesting = isTesting,
                     updateInfo = updateInfo,

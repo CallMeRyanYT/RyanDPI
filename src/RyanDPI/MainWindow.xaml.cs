@@ -722,11 +722,36 @@ namespace RyanDPI
                 {
                     var repaired = await _engine.RepairSystemRootAclAndStartAsync(_settings);
                     ShowNotice(repaired.Message, repaired.Success, repaired.RequiresReboot);
+                    if (repaired.Success)
+                    {
+                        OfferDiscordRestartIfNeededForBrazil();
+                    }
                     return;
                 }
             }
 
             ShowNotice(res.Message, res.Success, res.RequiresReboot);
+            if (res.Success)
+            {
+                OfferDiscordRestartIfNeededForBrazil();
+            }
+        }
+
+        private void OfferDiscordRestartIfNeededForBrazil()
+        {
+            if (_settings.Region != RegionPreset.Brazil) return;
+            if (!RyanDpiEngineService.IsDiscordRunning()) return;
+
+            var confirm = MessageBox.Show(
+                LocalizationService.T("Confirm_RestartDiscordBody"),
+                LocalizationService.T("Confirm_RestartDiscordTitle"),
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question);
+
+            if (confirm == MessageBoxResult.Yes)
+            {
+                RyanDpiEngineService.RestartDiscordCleanly();
+            }
         }
 
         private void ShowNotice(string message, bool isSuccess, bool showRebootButton = false)

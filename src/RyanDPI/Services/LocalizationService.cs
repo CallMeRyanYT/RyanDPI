@@ -152,7 +152,7 @@ namespace RyanDPI.Services
             ["Region_RussiaTitle"] = "Russia — TSPU Full Unblock (Lowest Lag)",
             ["Region_RussiaDesc"] = "Instant packet-1 TSPU split/disorder/fake-SNI + UDP voice for YouTube, Discord, Instagram & Roblox.",
             ["Region_BrazilTitle"] = "Brazil — Discord Screen Share & Video",
-            ["Region_BrazilDesc"] = "Required in Brazil (ANPD Geo-IP): tunnels ONLY Discord (0ms lag in games!) via WARP MASQUE or Custom SOCKS5.",
+            ["Region_BrazilDesc"] = "Required in Brazil (ANPD Geo-IP): tunnels ONLY Discord TCP through a guaranteed US exit (0ms lag in games & Voice!) or Custom SOCKS5.",
             ["Region_PickerClose"] = "Continue",
 
             // Health Strip
@@ -233,8 +233,8 @@ namespace RyanDPI.Services
             // Settings Page
             ["Settings_RegionTitle"] = "Country / Region Mode",
             ["Settings_BrazilCardTitle"] = "Brazil Discord Split-Tunnel (0ms Game Lag)",
-            ["Settings_BrazilNotice"] = "Discord disabled Screen Share & Video in Brazil by Geo-IP (ANPD order), not ISP DPI. RyanDPI routes ONLY Discord while leaving Valorant, CS2, Roblox & all games 100% direct!",
-            ["Brazil_TunnelWarp"] = "Built-in Free Cloudflare WARP MASQUE (Zero Login)",
+            ["Settings_BrazilNotice"] = "Discord disabled Video & Screen Share in Brazil by Geo-IP (ANPD order), not ISP DPI. RyanDPI routes ONLY Discord TCP via a guaranteed US exit — Discord Voice/Video UDP & all games (Valorant, CS2, Roblox) stay 100% direct at 0ms lag!",
+            ["Brazil_TunnelWarp"] = "Built-in Free US Geo-Tunnel (Psiphon US — Guaranteed Non-BR Exit, Zero Login)",
             ["Brazil_TunnelCustom"] = "Custom Non-Brazil SOCKS5 Proxy (US / AR / EU — Guaranteed Non-BR IP)",
             ["Brazil_CustomEndpointLabel"] = "Non-Brazil SOCKS5 Endpoint (host:port):",
             ["Brazil_CustomUserLabel"] = "Username (optional):",
@@ -383,6 +383,8 @@ namespace RyanDPI.Services
             ["Confirm_UninstallBody"] = "Completely remove RyanDPI services, firewall rules, and reset DNS back to automatic (DHCP)?",
             ["Confirm_RebootTitle"] = "Restart PC",
             ["Confirm_RebootBody"] = "Restart your computer now? Make sure your work is saved.",
+            ["Confirm_RestartDiscordTitle"] = "Restart Discord to Unlock Video?",
+            ["Confirm_RestartDiscordBody"] = "RyanDPI's Brazil US Geo-Tunnel is now active!\n\nDiscord is currently running and may still have Brazil's 'Video unavailable' restriction cached in memory.\n\nRestart Discord cleanly now so Video & Screen Share unlock immediately?",
             ["Confirm_ResetDnsTitle"] = "Reset DNS & Flush Cache",
             ["Confirm_ResetDnsBody"] = "Reset DNS and DoH settings on all physical network adapters back to Automatic (DHCP) and flush the DNS cache?",
             ["Confirm_CleanLegacyTitle"] = "Clean Legacy DPI Services",
@@ -424,7 +426,7 @@ namespace RyanDPI.Services
             ["Region_RussiaTitle"] = "Rusya — TSPU Tam Erişim",
             ["Region_RussiaDesc"] = "YouTube, Discord (+ Ses UDP), Instagram ve Roblox için TSPU öncelikli split/disorder/sahte-SNI zinciri.",
             ["Region_BrazilTitle"] = "Brezilya — Discord Ekran Paylaşımı & Video",
-            ["Region_BrazilDesc"] = "ANPD Coğrafi-IP kilidini aşar: SADECE Discord'u tüneller (oyunlarda 0 ms ping!) — dahili WARP MASQUE veya Özel SOCKS5.",
+            ["Region_BrazilDesc"] = "ANPD Coğrafi-IP kilidini aşar: SADECE Discord TCP'yi garantili ABD çıkışından tüneller (oyunlarda ve seste 0 ms gecikme!) veya Özel SOCKS5.",
             ["Region_PickerClose"] = "Devam Et",
 
             ["Pill_EngineTitle"] = "MOTOR",
@@ -501,8 +503,8 @@ namespace RyanDPI.Services
 
             ["Settings_RegionTitle"] = "Ülke / Bölge Modu",
             ["Settings_BrazilCardTitle"] = "Brezilya Discord Bölünmüş Tüneli (0 ms Oyun Pingi)",
-            ["Settings_BrazilNotice"] = "Discord Brezilya'da ekran paylaşımını İSS DPI ile değil Coğrafi-IP (ANPD) ile kısıtlar. RyanDPI SADECE Discord'u tüneller; Valorant, CS2, Roblox ve tüm oyunlar %100 doğrudan kalır!",
-            ["Brazil_TunnelWarp"] = "Dahili Ücretsiz Cloudflare WARP MASQUE (Giriş Yok)",
+            ["Settings_BrazilNotice"] = "Discord Brezilya'da Video ve Ekran Paylaşımını İSS DPI ile değil Coğrafi-IP (ANPD) ile kısıtlar. RyanDPI SADECE Discord TCP'yi garantili ABD çıkışından tüneller; ses/video UDP ve tüm oyunlar %100 doğrudan kalır!",
+            ["Brazil_TunnelWarp"] = "Dahili Ücretsiz ABD Geo-Tünel (Psiphon US — Garantili BR Dışı Çıkış, Giriş Yok)",
             ["Brazil_TunnelCustom"] = "Özel Brezilya Dışı SOCKS5 Proxy (ABD / AR / AB — Garantili)",
             ["Brazil_CustomEndpointLabel"] = "Brezilya Dışı SOCKS5 Adresi (host:port):",
             ["Brazil_CustomUserLabel"] = "Kullanıcı Adı (isteğe bağlı):",
@@ -647,6 +649,8 @@ namespace RyanDPI.Services
             ["Confirm_UninstallBody"] = "RyanDPI hizmetleri, güvenlik duvarı kuralları tamamen kaldırılsın ve DNS ayarları Otomatik (DHCP) olarak sıfırlansın mı?",
             ["Confirm_RebootTitle"] = "PC'yi Yeniden Başlat",
             ["Confirm_RebootBody"] = "Bilgisayarın şimdi yeniden başlatılsın mı? Açık çalışmalarını kaydettiğinden emin ol.",
+            ["Confirm_RestartDiscordTitle"] = "Video Kilidini Açmak İçin Discord Yeniden Başlatılsın mı?",
+            ["Confirm_RestartDiscordBody"] = "RyanDPI Brezilya ABD Geo-Tüneli şimdi aktif!\n\nDiscord şu an açık ve Brezilya'nın 'Video kullanılamıyor' kilidini bellekte tutuyor olabilir.\n\nVideo ve Ekran Paylaşımının anında açılması için Discord şimdi temizce yeniden başlatılsın mı?",
             ["Confirm_ResetDnsTitle"] = "DNS Sıfırla ve Önbelleği Temizle",
             ["Confirm_ResetDnsBody"] = "Tüm fiziksel ağ bağdaştırıcılarındaki DNS ve DoH ayarları Otomatik (DHCP) olarak sıfırlansın ve DNS önbelleği temizlensin mi?",
             ["Confirm_CleanLegacyTitle"] = "Eski DPI Hizmetlerini Temizle",
@@ -684,7 +688,7 @@ namespace RyanDPI.Services
             ["Region_RussiaTitle"] = "Rússia — TSPU Desbloqueio Total",
             ["Region_RussiaDesc"] = "Estratégia TSPU para YouTube, Discord (+ Voz UDP), Instagram e Roblox.",
             ["Region_BrazilTitle"] = "Brasil — Compartilhar Tela & Vídeo no Discord",
-            ["Region_BrazilDesc"] = "Desbloqueio Geo-IP ANPD: tunela APENAS o Discord (0 ms de lag nos jogos!) via WARP MASQUE integrado ou SOCKS5.",
+            ["Region_BrazilDesc"] = "Desbloqueio Geo-IP ANPD: tunela APENAS o TCP do Discord por saída garantida nos EUA (0 ms nos jogos e Voz!) ou SOCKS5.",
             ["Region_PickerClose"] = "Continuar",
             ["State_DiscordOnly"] = "Só Discord",
             ["State_AllApps"] = "Todos Apps",
@@ -713,8 +717,8 @@ namespace RyanDPI.Services
             ["SelfTest_BrazilExitStillBr"] = "Saída ainda no BR ({0}) — Se o Go Live continuar bloqueado, use um SOCKS5 fora do BR nas Configurações",
             ["Settings_RegionTitle"] = "País / Modo de Desbloqueio",
             ["Settings_BrazilCardTitle"] = "Split-Tunnel Discord Brasil (0 ms Lag em Jogos)",
-            ["Settings_BrazilNotice"] = "No Brasil, o Discord bloqueia Compartilhar Tela e Vídeo por Geo-IP (ordem da ANPD), não por DPI do provedor. O RyanDPI tunela APENAS o Discord — Valorant, CS2, Roblox e todos os jogos ficam 100% diretos!",
-            ["Brazil_TunnelWarp"] = "Cloudflare WARP MASQUE Grátis Integrado (Sem Login)",
+            ["Settings_BrazilNotice"] = "No Brasil, o Discord bloqueia Vídeo e Compartilhar Tela por Geo-IP (ordem da ANPD), não por DPI. O RyanDPI tunela APENAS o TCP do Discord por saída garantida nos EUA — Voz/Vídeo UDP e todos os jogos ficam 100% diretos com 0 ms de lag!",
+            ["Brazil_TunnelWarp"] = "Túnel Geo EUA Grátis Integrado (Psiphon EUA — Saída Garantida Fora do BR, Sem Login)",
             ["Brazil_TunnelCustom"] = "Proxy SOCKS5 Personalizado fora do Brasil (EUA / AR / EU — Garantido)",
             ["Brazil_CustomEndpointLabel"] = "Endereço SOCKS5 fora do Brasil (host:porta):",
             ["Brazil_CustomUserLabel"] = "Usuário (opcional):",
@@ -728,7 +732,9 @@ namespace RyanDPI.Services
             ["Msg_CustomSocksInvalid"] = "Informe um endereço SOCKS5 válido no formato host:porta (ex: 1.2.3.4:1080).",
             ["Confirm_RootAclTitle"] = "Restaurar Permissões Padrão do Windows em C:\\?",
             ["Confirm_RootAclBody"] = "A verificação de segurança do ProxiFyre bloqueou a inicialização porque a raiz do disco C:\\ está dando permissão direta de modificar/excluir para usuários sem administrador:\n\n{0}\n\nDeseja restaurar as permissões padrão oficiais do Windows na raiz de C:\\ agora e iniciar o RyanDPI?\n(Atualiza apenas a raiz C:\\ — nenhuma subpasta ou arquivo será alterado.)",
-            ["Msg_RootAclRepairFailed"] = "Não foi possível restaurar as permissões de C:\\ automaticamente. Veja a aba Logs."
+            ["Msg_RootAclRepairFailed"] = "Não foi possível restaurar as permissões de C:\\ automaticamente. Veja a aba Logs.",
+            ["Confirm_RestartDiscordTitle"] = "Reiniciar o Discord para Liberar Vídeo?",
+            ["Confirm_RestartDiscordBody"] = "O Túnel Geo EUA do RyanDPI está ativo!\n\nO Discord já está aberto e pode manter o bloqueio 'Vídeo indisponível' do Brasil em cache na memória.\n\nDeseja reiniciar o Discord agora para liberar Vídeo e Compartilhamento de Tela imediatamente?"
         });
 
         // Russian (RU) — inherits complete parity from En and overrides all primary UI strings
@@ -754,7 +760,7 @@ namespace RyanDPI.Services
             ["Region_RussiaTitle"] = "Россия — Полный обход ТСПУ",
             ["Region_RussiaDesc"] = "Мгновенная стратегия под ТСПУ (split + disorder + fake-SNI) + UDP голос для YouTube, Discord, Instagram и Roblox.",
             ["Region_BrazilTitle"] = "Бразилия — Демонстрация экрана Discord",
-            ["Region_BrazilDesc"] = "Раздельный туннель ТОЛЬКО для Discord (0 мс пинга в играх!) через WARP MASQUE или свой SOCKS5.",
+            ["Region_BrazilDesc"] = "Раздельный туннель ТОЛЬКО для TCP Discord с гарантированным выходом из США (0 мс в играх и голосе!) или свой SOCKS5.",
             ["Region_PickerClose"] = "Продолжить",
             ["State_DiscordOnly"] = "Только Discord",
             ["State_AllApps"] = "Все прогр.",

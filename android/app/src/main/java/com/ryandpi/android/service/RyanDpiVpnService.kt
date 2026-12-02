@@ -45,6 +45,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -61,7 +62,8 @@ class RyanDpiVpnService : VpnService() {
 
         private const val NOTIFICATION_CHANNEL_ID = "ryandpi_vpn_tunnel"
         private const val NOTIFICATION_ID = 1080
-        private const val STATS_INTERVAL_MS = 1500L
+        private const val FOREGROUND_STATS_INTERVAL_MS = 1500L
+        private const val BACKGROUND_NOTIF_INTERVAL_MS = 5000L
 
         private val DISCORD_PACKAGES = listOf(
             "com.discord",
@@ -116,6 +118,8 @@ class RyanDpiVpnService : VpnService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lifecycleLock = Any()
     private val recoveringChild = AtomicBoolean(false)
+    private var childCrashWindowStartMs: Long = 0L
+    private var childCrashCountInWindow: Int = 0
 
     private var ciadpiManager: CiadpiProcessManager? = null
     private var usqueManager: UsqueProcessManager? = null
@@ -375,8 +379,30 @@ class RyanDpiVpnService : VpnService() {
         serviceScope.launch {
             try {
                 if (VpnStateHolder.state.value.status != VpnStatus.CONNECTED) return@launch
-                LogRepository.warn("$engineName exited unexpectedly — event-driven instant recovery...")
-                delay(250)
+                val now = SystemClock.elapsedRealtime()
+                if (now - childCrashWindowStartMs > 60_000L) {
+                    childCrashWindowStartMs = now
+                    childCrashCountInWindow = 0
+                }
+                childCrashCountInWindow++
+                if (childCrashCountInWindow > 3) {
+                    LogRepository.error("$engineName crashed repeatedly (3x in 60s) — stopping to prevent CPU/battery drain.")
+                    synchronized(lifecycleLock) {
+                        stopTunnelLocked()
+                        VpnStateHolder.setError("$engineName stopped repeatedly. Check strategy settings.")
+                        refreshQuickTile()
+                        stopForegroundCompat()
+                        stopSelf()
+                    }
+                    return@launch
+                }
+                val backoffMs = when (childCrashCountInWindow) {
+                    1 -> 350L
+                    2 -> 1200L
+                    else -> 3000L
+                }
+                LogRepository.warn("$engineName exited unexpectedly — recovery attempt #$childCrashCountInWindow in ${backoffMs}ms...")
+                delay(backoffMs)
                 val settings = activeSettings ?: RyanDpiSettings.load(this@RyanDpiVpnService)
                 synchronized(lifecycleLock) {
                     if (VpnStateHolder.state.value.status != VpnStatus.CONNECTED) return@synchronized
@@ -605,22 +631,24 @@ class RyanDpiVpnService : VpnService() {
                 append("  password: '${escapedPass ?: ""}'\n")
             }
             append("misc:\n")
-            append("  task-stack-size: 65536\n")
+            append("  task-stack-size: 32768\n")
             append("  tcp-buffer-size: 32768\n")
-            append("  udp-recv-buffer-size: 262144\n")
+            append("  udp-recv-buffer-size: 65536\n")
             append("  connect-timeout: 5000\n")
-            append("  tcp-read-write-timeout: 300000\n")
-            append("  udp-read-write-timeout: 60000\n")
+            append("  tcp-read-write-timeout: 180000\n")
+            append("  udp-read-write-timeout: 20000\n")
             append("  log-file: null\n")
             append("  log-level: error\n")
         }
     }
 
     /**
-     * Screen-aware live data-flow sampler:
-     * - When screen is ON: updates live ↓/↑ speeds & notification every 1.5s (only calling NotificationManager.notify if text changed).
-     * - When screen is OFF: suspends completely (0 CPU wakeups & 0 IPCs while phone is in your pocket!).
-     * - Engine health is monitored event-driven via onUnexpectedExit (0% polling overhead).
+     * Zero-wakeups UI-aware & screen-aware live stats sampler (v3.2.1):
+     * - When screen is OFF, OR when RyanDPI UI is in background and live traffic notification is OFF:
+     *   suspends completely (0 CPU wakeups, 0 JNI calls, 0 SystemUI Binder IPCs!).
+     * - When RyanDPI UI is open on-screen: updates live sparkline & speeds every 1.5s.
+     * - When RyanDPI UI is in background AND user opted into live traffic notification:
+     *   throttles NotificationManager.notify() to max once every 5s (preventing SystemUI jank).
      */
     private fun startScreenAwareStatsLoop() {
         statsJob?.cancel()
@@ -628,12 +656,20 @@ class RyanDpiVpnService : VpnService() {
             var prevTx = 0L
             var prevRx = 0L
             var prevTimeMs = SystemClock.elapsedRealtime()
+            var lastNotifAtMs = 0L
             val notifManager = getSystemService(NotificationManager::class.java)
 
             while (isActive && VpnStateHolder.state.value.status == VpnStatus.CONNECTED) {
-                if (!screenInteractiveFlow.value) {
-                    // Race-free StateFlow sleep with zero CPU wakeups until the user turns the screen back on!
-                    screenInteractiveFlow.first { it }
+                val cfgNow = activeSettings
+                val needNotif = cfgNow?.showLiveTrafficNotification == true
+                val uiVisibleNow = VpnStateHolder.uiVisible.value
+                val screenOnNow = screenInteractiveFlow.value
+
+                if (!screenOnNow || (!uiVisibleNow && !needNotif)) {
+                    // Race-free StateFlow sleep: ZERO wakeups until screen is ON and either UI opens or live notif is needed
+                    combine(screenInteractiveFlow, VpnStateHolder.uiVisible) { screenOn, uiVis ->
+                        screenOn && (uiVis || (activeSettings?.showLiveTrafficNotification == true))
+                    }.first { it }
                     prevTimeMs = SystemClock.elapsedRealtime()
                     val snap = runCatching { TProxyService.TProxyGetStats() }.getOrNull()
                     if (snap != null && snap.size >= 4) {
@@ -643,8 +679,13 @@ class RyanDpiVpnService : VpnService() {
                     continue
                 }
 
-                delay(STATS_INTERVAL_MS)
+                val intervalMs = if (uiVisibleNow) FOREGROUND_STATS_INTERVAL_MS else BACKGROUND_NOTIF_INTERVAL_MS
+                delay(intervalMs)
                 if (!screenInteractiveFlow.value || VpnStateHolder.state.value.status != VpnStatus.CONNECTED) continue
+
+                val uiStillVisible = VpnStateHolder.uiVisible.value
+                val cfg = activeSettings ?: continue
+                if (!uiStillVisible && !cfg.showLiveTrafficNotification) continue
 
                 val nowMs = SystemClock.elapsedRealtime()
                 val elapsedMs = (nowMs - prevTimeMs).coerceAtLeast(250L)
@@ -660,13 +701,18 @@ class RyanDpiVpnService : VpnService() {
 
                 val dnsQ = dohResolver?.getTotalQueries() ?: 0L
                 val dnsH = dohResolver?.getCacheHits() ?: 0L
-                VpnStateHolder.updateStats(txBytes, rxBytes, txSpeed, rxSpeed, dnsQ, dnsH)
 
-                val cfg = activeSettings ?: continue
-                if (cfg.showLiveTrafficNotification && notifManager != null) {
+                // Only push StateFlow/sparkline list updates when the RyanDPI UI is actually visible
+                if (uiStillVisible) {
+                    VpnStateHolder.updateStats(txBytes, rxBytes, txSpeed, rxSpeed, dnsQ, dnsH)
+                }
+
+                // Throttle SystemUI notification updates to >= 5s so StatusBar/NotificationShade never lags
+                if (cfg.showLiveTrafficNotification && notifManager != null && (nowMs - lastNotifAtMs) >= BACKGROUND_NOTIF_INTERVAL_MS) {
                     val summaryKey = "${formatSpeed(rxSpeed)}|${formatSpeed(txSpeed)}|${formatCompactBytes(rxBytes)}|${formatCompactBytes(txBytes)}|$dnsQ"
                     if (summaryKey != lastNotifSummary) {
                         lastNotifSummary = summaryKey
+                        lastNotifAtMs = nowMs
                         val notif = buildNotification(
                             connecting = false,
                             settings = cfg,

@@ -204,12 +204,13 @@ object SelfTestEngine {
                 }
             }
             val ms = ((System.nanoTime() - start) / 1_000_000L).coerceAtLeast(1L)
-            val detail = if (!loc.equals("BR", ignoreCase = true)) {
+            val isNonBrazil = !loc.equals("BR", ignoreCase = true)
+            val detail = if (isNonBrazil) {
                 "${s.testBrazilExitNonBr}: $loc ($ip)"
             } else {
                 "${s.testBrazilExitStillBr} ($ip)"
             }
-            SelfTestItem("br_exit", s.testBrazilExitTitle, true, detail, ms)
+            SelfTestItem("br_exit", s.testBrazilExitTitle, isNonBrazil, detail, ms)
         } catch (e: Exception) {
             val ms = ((System.nanoTime() - start) / 1_000_000L).coerceAtLeast(1L)
             SelfTestItem("br_exit", s.testBrazilExitTitle, false, "${s.testBlocked} (${(e.message ?: "err").take(40)})", ms)

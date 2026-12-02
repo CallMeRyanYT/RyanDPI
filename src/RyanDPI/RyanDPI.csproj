@@ -14,9 +14,9 @@
     <AssemblyDescription>RyanDPI Unbound — Global zero-lag DPI bypass &amp; split-tunnel unblocker</AssemblyDescription>
     <AssemblyProduct>RyanDPI Unbound</AssemblyProduct>
     <AssemblyCompany>RyanDPI</AssemblyCompany>
-    <AssemblyVersion>3.2.0.0</AssemblyVersion>
-    <FileVersion>3.2.0.0</FileVersion>
-    <InformationalVersion>3.2.0</InformationalVersion>
+    <AssemblyVersion>3.2.1.0</AssemblyVersion>
+    <FileVersion>3.2.1.0</FileVersion>
+    <InformationalVersion>3.2.1</InformationalVersion>
     <PublishTrimmed>false</PublishTrimmed>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <DebugType>none</DebugType>
@@ -46,6 +46,10 @@
     <Content Include="Resources\usque\**">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <Link>res\usque\%(RecursiveDir)%(Filename)%(Extension)</Link>
+    </Content>
+    <Content Include="Resources\psiphon\**">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <Link>res\psiphon\%(RecursiveDir)%(Filename)%(Extension)</Link>
     </Content>
     <Content Include="..\Prerequisites\VC_redist.x64.exe" Condition="Exists('..\Prerequisites\VC_redist.x64.exe')">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>

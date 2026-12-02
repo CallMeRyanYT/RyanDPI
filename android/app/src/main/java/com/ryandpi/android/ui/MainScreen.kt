@@ -95,13 +95,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.ryandpi.android.BuildConfig
 import com.ryandpi.android.engine.BrazilTunnelMode
 import com.ryandpi.android.engine.BypassProfile
 import com.ryandpi.android.engine.DnsMode
 import com.ryandpi.android.engine.DohProvider
-import com.ryandpi.android.engine.LogEntry
 import com.ryandpi.android.engine.LogLevel
+import com.ryandpi.android.engine.LogRepository
 import com.ryandpi.android.engine.RegionPreset
 import com.ryandpi.android.engine.RyanDpiSettings
 import com.ryandpi.android.engine.SplitTunnelMode
@@ -122,7 +126,6 @@ data class InstalledAppItem(
 fun RyanDpiMainScreen(
     settings: RyanDpiSettings,
     vpnState: VpnUiState,
-    logs: List<LogEntry>,
     selfTestResults: List<SelfTestItem>,
     isTesting: Boolean,
     updateInfo: AndroidUpdateInfo?,
@@ -211,7 +214,6 @@ fun RyanDpiMainScreen(
                 )
                 else -> ToolsTab(
                     strings = s,
-                    logs = logs,
                     updateStatusMsg = updateStatusMsg,
                     onCheckUpdates = onCheckUpdates,
                     onCopyLogs = onCopyLogs,
@@ -458,14 +460,6 @@ private fun HomeTab(
     val isConnected = vpnState.status == VpnStatus.CONNECTED
     val isConnecting = vpnState.status == VpnStatus.CONNECTING
 
-    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(isConnected) {
-        while (isConnected) {
-            nowMs = System.currentTimeMillis()
-            delay(1000)
-        }
-    }
-
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -634,7 +628,6 @@ private fun HomeTab(
                 AnimatedVisibility(visible = isConnected) {
                     Column {
                         Spacer(modifier = Modifier.height(16.dp))
-                        val uptimeSec = ((nowMs - vpnState.connectedSinceMs) / 1000L).coerceAtLeast(0L)
                         val dnsHitPct = if (vpnState.dnsQueries > 0) {
                             ((vpnState.dnsCacheHits * 100L) / vpnState.dnsQueries).coerceIn(0L, 100L)
                         } else 0L
@@ -698,7 +691,11 @@ private fun HomeTab(
                                     if (vpnState.dnsQueries > 0) "${vpnState.dnsQueries} (${dnsHitPct}%)" else "0",
                                     c.textPrimary
                                 )
-                                MetricItem(strings.metricUptime, formatUptime(uptimeSec), c.textPrimary)
+                                UptimeMetricItem(
+                                    connectedSinceMs = vpnState.connectedSinceMs,
+                                    label = strings.metricUptime,
+                                    valueColor = c.textPrimary
+                                )
                             }
                         }
                     }
@@ -1428,7 +1425,6 @@ private fun SettingsTab(
 @Composable
 private fun ToolsTab(
     strings: AppStrings,
-    logs: List<LogEntry>,
     updateStatusMsg: String?,
     onCheckUpdates: () -> Unit,
     onCopyLogs: () -> Unit,
@@ -1436,6 +1432,7 @@ private fun ToolsTab(
     onOpenGithub: () -> Unit
 ) {
     val c = LocalRyanDpiColors.current
+    val logs by LogRepository.entries.collectAsStateWithLifecycle()
 
     Column(
         modifier = Modifier
@@ -2052,6 +2049,11 @@ private fun LiveTrafficSparkline(
     txColor: Color,
     gridColor: Color
 ) {
+    val rxPath = remember { Path() }
+    val txPath = remember { Path() }
+    val rxStroke = remember { Stroke(width = 3.2f, cap = StrokeCap.Round, join = StrokeJoin.Round) }
+    val txStroke = remember { Stroke(width = 2.5f, cap = StrokeCap.Round, join = StrokeJoin.Round) }
+
     Canvas(
         modifier = Modifier
             .fillMaxWidth()
@@ -2071,9 +2073,9 @@ private fun LiveTrafficSparkline(
             1024L
         ).toFloat()
 
-        fun drawSeries(points: List<Long>, color: Color, strokeWidth: Float) {
+        fun drawSeries(points: List<Long>, path: Path, color: Color, stroke: Stroke) {
             if (points.size < 2) return
-            val path = Path()
+            path.reset()
             val stepX = w / (points.size - 1).coerceAtLeast(1)
             points.forEachIndexed { idx, v ->
                 val x = idx * stepX
@@ -2081,16 +2083,28 @@ private fun LiveTrafficSparkline(
                 val y = h - 3f - ratio * (h - 6f)
                 if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
             }
-            drawPath(
-                path = path,
-                color = color,
-                style = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round)
-            )
+            drawPath(path = path, color = color, style = stroke)
         }
 
-        drawSeries(txHistory, txColor.copy(alpha = 0.85f), 2.5f)
-        drawSeries(rxHistory, rxColor, 3.2f)
+        drawSeries(txHistory, txPath, txColor.copy(alpha = 0.85f), txStroke)
+        drawSeries(rxHistory, rxPath, rxColor, rxStroke)
     }
+}
+
+@Composable
+private fun UptimeMetricItem(connectedSinceMs: Long, label: String, valueColor: Color) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(connectedSinceMs, lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                nowMs = System.currentTimeMillis()
+                delay(1000)
+            }
+        }
+    }
+    val uptimeSec = ((nowMs - connectedSinceMs) / 1000L).coerceAtLeast(0L)
+    MetricItem(label, formatUptime(uptimeSec), valueColor)
 }
 
 @Composable

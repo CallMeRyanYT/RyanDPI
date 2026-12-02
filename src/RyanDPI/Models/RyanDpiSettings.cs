@@ -208,6 +208,11 @@ namespace RyanDPI.Models
             return $"\\\"{hostExePath}\\\" --service-usque \\\"{usqueExePath}\\\" \\\"{usqueConfigPath}\\\" {UsqueSocksPort}";
         }
 
+        public static string BuildPsiphonScBinPathValue(string hostExePath, string psiphonExePath, string psiphonDataDir)
+        {
+            return $"\\\"{hostExePath}\\\" --service-psiphon \\\"{psiphonExePath}\\\" \\\"{psiphonDataDir}\\\" {UsqueSocksPort}";
+        }
+
         public static RyanDpiSettings Load()
         {
             try

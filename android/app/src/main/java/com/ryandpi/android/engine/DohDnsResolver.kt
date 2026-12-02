@@ -9,6 +9,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.util.Locale
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
@@ -16,8 +18,9 @@ import java.util.concurrent.atomic.AtomicLong
  * High-speed RFC 8484 Encrypted DNS-over-HTTPS (DoH) resolver with:
  * - Zero bootstrap DNS dependency (uses pure IP HTTPS endpoints: 1.1.1.1, 8.8.8.8, 9.9.9.9, 94.140.14.14)
  * - HTTP/2 persistent connection pooling for sub-30ms lookups
- * - Thread-safe TTL-aware LRU cache (<0.1ms cache hits)
- * - Automatic multi-provider failover + optional fallback through local ciadpi SOCKS5 proxy
+ * - Thread-safe TTL-aware LRU cache (<0.05ms inline cache hits, zero thread dispatch)
+ * - In-flight query coalescing (deduplicates concurrent lookups for the same domain)
+ * - Fast offline circuit-breaker so cellular/Wi-Fi handoffs never stall worker threads
  */
 class DohDnsResolver(
     private val endpoints: List<String>,
@@ -28,6 +31,7 @@ class DohDnsResolver(
         private const val MAX_CACHE_ENTRIES = 1024
         private const val MIN_TTL_SEC = 30L
         private const val MAX_TTL_SEC = 3600L
+        private const val OFFLINE_COOLDOWN_MS = 2500L
     }
 
     private data class CacheEntry(
@@ -42,32 +46,58 @@ class DohDnsResolver(
         }
     }
 
+    private val inFlight = ConcurrentHashMap<String, CompletableFuture<ByteArray>>()
+    private val offlineCooldownUntilMs = AtomicLong(0L)
+
     private val totalQueries = AtomicLong(0)
     private val cacheHits = AtomicLong(0)
 
     private val directClient: OkHttpClient = OkHttpClient.Builder()
         .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
-        .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
-        .connectTimeout(3500, TimeUnit.MILLISECONDS)
-        .readTimeout(4000, TimeUnit.MILLISECONDS)
-        .writeTimeout(3500, TimeUnit.MILLISECONDS)
-        .retryOnConnectionFailure(true)
+        .connectionPool(ConnectionPool(4, 3, TimeUnit.MINUTES))
+        .connectTimeout(1800, TimeUnit.MILLISECONDS)
+        .readTimeout(2000, TimeUnit.MILLISECONDS)
+        .writeTimeout(1800, TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(false)
         .build()
 
     private val socksFallbackClient: OkHttpClient? = fallbackSocksPort?.let { port ->
         OkHttpClient.Builder()
             .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", port)))
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
-            .connectionPool(ConnectionPool(4, 3, TimeUnit.MINUTES))
-            .connectTimeout(4000, TimeUnit.MILLISECONDS)
-            .readTimeout(4500, TimeUnit.MILLISECONDS)
-            .writeTimeout(4000, TimeUnit.MILLISECONDS)
-            .retryOnConnectionFailure(true)
+            .connectionPool(ConnectionPool(2, 2, TimeUnit.MINUTES))
+            .connectTimeout(2200, TimeUnit.MILLISECONDS)
+            .readTimeout(2500, TimeUnit.MILLISECONDS)
+            .writeTimeout(2200, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
             .build()
     }
 
     fun getTotalQueries(): Long = totalQueries.get()
     fun getCacheHits(): Long = cacheHits.get()
+
+    /**
+     * Ultra-fast lock-light cache lookup for the NIO UDP relay thread.
+     * Returns a TXID-patched DNS response on cache hit (recording stats), or null on cache miss.
+     */
+    fun lookupCached(query: ByteArray): ByteArray? {
+        if (query.size < 12) return null
+        val cacheKey = extractCacheKey(query) ?: return null
+        val now = System.currentTimeMillis()
+        val cached = synchronized(cacheLock) {
+            val entry = cache[cacheKey]
+            if (entry != null && entry.expiresAtMs > now) entry else {
+                if (entry != null) cache.remove(cacheKey)
+                null
+            }
+        }
+        if (cached != null) {
+            totalQueries.incrementAndGet()
+            cacheHits.incrementAndGet()
+            return patchTransactionId(cached.responseWire, query[0], query[1])
+        }
+        return null
+    }
 
     /**
      * Resolves a raw DNS wire-format query and returns a raw DNS wire-format response.
@@ -92,29 +122,64 @@ class DohDnsResolver(
                 cacheHits.incrementAndGet()
                 return patchTransactionId(cached.responseWire, query[0], query[1])
             }
-        }
 
-        // 1. Try direct encrypted DoH endpoints in priority order (fast path, zero extra hops)
-        for (url in endpoints) {
-            val resp = executeDohPost(directClient, url, query)
-            if (resp != null && resp.size >= 12) {
-                cacheIfValid(cacheKey, resp)
-                return patchTransactionId(resp, query[0], query[1])
+            // Coalesce duplicate concurrent in-flight lookups for the exact same domain/qtype
+            val newFuture = CompletableFuture<ByteArray>()
+            val existing = inFlight.putIfAbsent(cacheKey, newFuture)
+            if (existing != null) {
+                val shared = runCatching { existing.get(4500L, TimeUnit.MILLISECONDS) }.getOrNull()
+                if (shared != null && shared.size >= 12) {
+                    return patchTransactionId(shared, query[0], query[1])
+                }
+                return buildServFail(query)
+            }
+
+            return try {
+                val resolved = resolveNetwork(cacheKey, query)
+                newFuture.complete(resolved)
+                patchTransactionId(resolved, query[0], query[1])
+            } catch (_: Exception) {
+                val sf = buildServFail(query)
+                newFuture.complete(sf)
+                sf
+            } finally {
+                inFlight.remove(cacheKey, newFuture)
             }
         }
 
-        // 2. Fallback: route DoH through local ciadpi SOCKS5 engine if ISP blocks direct 1.1.1.1:443 TLS
+        return resolveNetwork(null, query)
+    }
+
+    private fun resolveNetwork(cacheKey: String?, query: ByteArray): ByteArray {
+        val now = System.currentTimeMillis()
+        val inCooldown = now < offlineCooldownUntilMs.get()
+
+        // During a brief offline cooldown, only probe the primary endpoint once to detect recovery without stalling
+        val directList = if (inCooldown) endpoints.take(1) else endpoints
+        for (url in directList) {
+            val resp = executeDohPost(directClient, url, query)
+            if (resp != null && resp.size >= 12) {
+                offlineCooldownUntilMs.set(0L)
+                cacheIfValid(cacheKey, resp)
+                return resp
+            }
+        }
+
+        // Fallback: route DoH through local ciadpi SOCKS5 engine if ISP blocks direct 1.1.1.1:443 TLS
         val proxyClient = socksFallbackClient
-        if (proxyClient != null) {
+        if (proxyClient != null && !inCooldown) {
             for (url in endpoints.take(2)) {
                 val resp = executeDohPost(proxyClient, url, query)
                 if (resp != null && resp.size >= 12) {
+                    offlineCooldownUntilMs.set(0L)
                     cacheIfValid(cacheKey, resp)
-                    return patchTransactionId(resp, query[0], query[1])
+                    return resp
                 }
             }
         }
 
+        // Enter brief cooldown if all endpoints failed (e.g., phone briefly lost Wi-Fi/cellular)
+        offlineCooldownUntilMs.set(System.currentTimeMillis() + OFFLINE_COOLDOWN_MS)
         return buildServFail(query)
     }
 
@@ -151,11 +216,13 @@ class DohDnsResolver(
     }
 
     fun onNetworkChanged() {
+        offlineCooldownUntilMs.set(0L)
         runCatching { directClient.connectionPool.evictAll() }
         runCatching { socksFallbackClient?.connectionPool?.evictAll() }
     }
 
     fun close() {
+        inFlight.clear()
         runCatching { directClient.dispatcher.executorService.shutdown() }
         runCatching { directClient.connectionPool.evictAll() }
         runCatching { socksFallbackClient?.dispatcher?.executorService?.shutdown() }

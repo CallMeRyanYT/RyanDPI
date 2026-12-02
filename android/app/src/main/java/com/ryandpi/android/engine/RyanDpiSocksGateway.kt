@@ -1,36 +1,39 @@
 package com.ryandpi.android.engine
 
-import java.io.BufferedInputStream
-import java.io.DataInputStream
 import java.io.EOFException
 import java.io.IOException
-import java.io.InputStream
-import java.io.OutputStream
-import java.net.DatagramPacket
-import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.ServerSocket
-import java.net.Socket
 import java.net.SocketAddress
+import java.net.StandardSocketOptions
+import java.nio.ByteBuffer
+import java.nio.channels.DatagramChannel
+import java.nio.channels.SelectionKey
+import java.nio.channels.Selector
+import java.nio.channels.ServerSocketChannel
+import java.nio.channels.SocketChannel
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Local RFC 1928 SOCKS5 gateway listening on 127.0.0.1:1080 in front of ciadpi (127.0.0.1:1081).
+ * Ultra-low-CPU non-blocking NIO RFC 1928 SOCKS5 gateway on 127.0.0.1:1080 in front of ciadpi (127.0.0.1:1081).
  *
- * - Intercepts ALL DNS traffic (UDP/53 and TCP/53, including virtual 10.10.10.2:53 and public 1.1.1.1:53)
- *   and resolves it over Encrypted HTTPS DoH (bypassing Turkish ISP UDP/53 blocks & DNS poisoning).
- * - Immediately refuses non-53 probes to virtual DNS IP 10.10.10.2 (e.g., Android Private DNS port 853 probe)
- *   so Android switches to encrypted DoH in <1ms without waiting for a timeout.
- * - Relays all other TCP and UDP traffic directly to local ciadpi at loopback wire speed.
+ * Performance architecture (v3.2.1):
+ * - 1 single NIO Selector thread (`ryandpi-nio-tcp`) multiplexes ALL active TCP streams on the phone
+ *   using a single reusable 32 KB DirectByteBuffer (zero per-connection threads, zero GC churn).
+ * - 1 single NIO Selector thread (`ryandpi-nio-udp`) multiplexes ALL active UDP associations (including
+ *   control-channel EOF monitoring and upstream ciadpi UDP relays) using a single reusable 8 KB DirectByteBuffer.
+ * - DNS cache hits (UDP/53) resolve inline in <0.05ms with zero thread dispatch; cache misses run on a
+ *   bounded 4-thread pool with in-flight deduplication.
+ * - ISP-throttled QUIC UDP/443 packets are dropped in O(1) without creating upstream sockets or threads.
+ * - Android Private DNS probes to 10.10.10.2:853 are refused in <1ms.
  */
 class RyanDpiSocksGateway(
     private val listenPort: Int,
@@ -39,69 +42,83 @@ class RyanDpiSocksGateway(
     private val blockQuicUdp443: Boolean = true
 ) {
     companion object {
-        private const val BUFFER_SIZE = 16 * 1024
-        private const val POOL_MAX_BUFFERS = 24
+        private const val TCP_DIRECT_BUF_SIZE = 32 * 1024
+        private const val UDP_DIRECT_BUF_SIZE = 8 * 1024
+        private const val TCP_IDLE_TIMEOUT_NS = 180_000_000_000L // 180s
+        private const val UDP_IDLE_TIMEOUT_NS = 30_000_000_000L  // 30s
+        private const val SWEEP_INTERVAL_NS = 10_000_000_000L    // 10s
         private const val VIRTUAL_DNS_IP = RyanDpiSettings.VIRTUAL_DNS_IPV4
     }
 
     private val running = AtomicBoolean(false)
-    private var serverSocket: ServerSocket? = null
+    private var serverChannel: ServerSocketChannel? = null
     private var acceptThread: Thread? = null
 
-    // On-demand shrinking thread pools: 0 idle threads when resting, high ceiling (512) without CallerRunsPolicy
-    // so acceptThread NEVER stalls accepting new connections even under heavy multi-tab + Discord load!
-    private val ioExecutor: ExecutorService = ThreadPoolExecutor(
-        0, 512, 30L, TimeUnit.SECONDS, SynchronousQueue(),
-        { r -> Thread(r, "ryandpi-io").apply { isDaemon = true } },
+    private var tcpSelector: Selector? = null
+    private var tcpRelayThread: Thread? = null
+    private val pendingTcpPairs = ConcurrentLinkedQueue<TcpRelayPair>()
+    private val activeTcpPairs = ConcurrentHashMap.newKeySet<TcpRelayPair>()
+
+    private var udpSelector: Selector? = null
+    private var udpRelayThread: Thread? = null
+    private val pendingUdpOps = ConcurrentLinkedQueue<() -> Unit>()
+    private val activeUdpSessions = ConcurrentHashMap.newKeySet<UdpRelaySession>()
+
+    // Transient short-lived handshake workers only (handshake takes <0.5ms on loopback, then hands off to NIO Selector)
+    private val handshakeExecutor: ExecutorService = ThreadPoolExecutor(
+        0, 32, 15L, TimeUnit.SECONDS, LinkedBlockingQueue(256),
+        { r -> Thread(r, "ryandpi-hs").apply { isDaemon = true } },
         ThreadPoolExecutor.AbortPolicy()
-    )
-    private val dnsExecutor: ExecutorService = ThreadPoolExecutor(
-        0, 4, 30L, TimeUnit.SECONDS, LinkedBlockingQueue(),
-        { r -> Thread(r, "ryandpi-doh").apply { isDaemon = true } }
     ).apply { allowCoreThreadTimeOut(true) }
 
-    private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
-    private val activeUdpSockets = ConcurrentHashMap.newKeySet<DatagramSocket>()
-    private val bufferPool = ArrayBlockingQueue<ByteArray>(POOL_MAX_BUFFERS)
-
-    private fun acquireBuffer(): ByteArray = bufferPool.poll() ?: ByteArray(BUFFER_SIZE)
-    private fun releaseBuffer(buf: ByteArray) {
-        bufferPool.offer(buf)
-    }
+    // Bounded DoH network lookup pool (only hit on DNS cache misses)
+    private val dnsExecutor: ExecutorService = ThreadPoolExecutor(
+        0, 4, 20L, TimeUnit.SECONDS, ArrayBlockingQueue(64),
+        { r -> Thread(r, "ryandpi-doh").apply { isDaemon = true } },
+        ThreadPoolExecutor.DiscardOldestPolicy()
+    ).apply { allowCoreThreadTimeOut(true) }
 
     val boundPort: Int
-        get() = serverSocket?.localPort ?: listenPort
+        get() = (serverChannel?.localAddress as? InetSocketAddress)?.port ?: listenPort
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
-        val ss = ServerSocket().apply {
-            reuseAddress = true
+
+        val tSel = Selector.open()
+        val uSel = Selector.open()
+        tcpSelector = tSel
+        udpSelector = uSel
+
+        val ssc = ServerSocketChannel.open().apply {
+            setOption(StandardSocketOptions.SO_REUSEADDR, true)
             bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), listenPort), 256)
+            configureBlocking(true)
         }
-        serverSocket = ss
+        serverChannel = ssc
+
+        tcpRelayThread = Thread({ runTcpSelectorLoop(tSel) }, "ryandpi-nio-tcp").apply {
+            isDaemon = true
+            start()
+        }
+        udpRelayThread = Thread({ runUdpSelectorLoop(uSel) }, "ryandpi-nio-udp").apply {
+            isDaemon = true
+            start()
+        }
 
         acceptThread = Thread({
             while (running.get()) {
                 val client = try {
-                    ss.accept()
+                    ssc.accept()
                 } catch (_: IOException) {
                     break
                 }
-                configureSocket(client)
-                activeSockets.add(client)
+                if (client == null) continue
+                configureTcpChannel(client, blocking = true)
                 try {
-                    ioExecutor.execute {
-                        try {
-                            handleClient(client)
-                        } catch (_: Exception) {
-                            // Normal close / reset
-                        } finally {
-                            activeSockets.remove(client)
-                            runCatching { client.close() }
-                        }
+                    handshakeExecutor.execute {
+                        handleClientHandshake(client)
                     }
                 } catch (_: Exception) {
-                    activeSockets.remove(client)
                     runCatching { client.close() }
                 }
             }
@@ -109,109 +126,137 @@ class RyanDpiSocksGateway(
             isDaemon = true
             start()
         }
-        LogRepository.info("Encrypted DoH SOCKS5 Gateway listening on 127.0.0.1:${ss.localPort} -> ciadpi:$upstreamCiadpiPort")
+
+        LogRepository.info("Zero-Lag NIO DoH SOCKS5 Gateway listening on 127.0.0.1:$boundPort -> ciadpi:$upstreamCiadpiPort")
     }
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
-        runCatching { serverSocket?.close() }
-        serverSocket = null
+        runCatching { serverChannel?.close() }
+        serverChannel = null
 
-        for (s in activeSockets) runCatching { s.close() }
-        activeSockets.clear()
+        pendingTcpPairs.clear()
+        for (pair in activeTcpPairs) pair.close()
+        activeTcpPairs.clear()
+        runCatching { tcpSelector?.wakeup() }
+        runCatching { tcpSelector?.close() }
+        tcpSelector = null
 
-        for (u in activeUdpSockets) runCatching { u.close() }
-        activeUdpSockets.clear()
+        pendingUdpOps.clear()
+        for (sess in activeUdpSessions) sess.close()
+        activeUdpSessions.clear()
+        runCatching { udpSelector?.wakeup() }
+        runCatching { udpSelector?.close() }
+        udpSelector = null
 
-        runCatching { ioExecutor.shutdownNow() }
+        runCatching { handshakeExecutor.shutdownNow() }
         runCatching { dnsExecutor.shutdownNow() }
         runCatching { dohResolver.close() }
     }
 
-    private fun configureSocket(s: Socket) {
-        runCatching { s.tcpNoDelay = true }
-        runCatching { s.soTimeout = 300_000 }
-        runCatching { s.receiveBufferSize = 65536 }
-        runCatching { s.sendBufferSize = 65536 }
-    }
-
-    private fun handleClient(client: Socket) {
-        val rawIn = BufferedInputStream(client.getInputStream(), 4096)
-        val input = DataInputStream(rawIn)
-        val output = client.getOutputStream()
-
-        // 1. SOCKS5 Method Negotiation
-        val ver = input.readUnsignedByte()
-        if (ver != 0x05) return
-        val nMethods = input.readUnsignedByte()
-        if (nMethods > 0) {
-            val methods = ByteArray(nMethods)
-            input.readFully(methods)
-        }
-        output.write(byteArrayOf(0x05, 0x00))
-        output.flush()
-
-        // 2. SOCKS5 Request Header
-        val reqVer = input.readUnsignedByte()
-        if (reqVer != 0x05) return
-        val cmd = input.readUnsignedByte()
-        val rsv = input.readUnsignedByte()
-        val atyp = input.readUnsignedByte()
-
-        val addrPayload: ByteArray
-        val dstHost: String
-        when (atyp) {
-            0x01 -> {
-                addrPayload = ByteArray(4)
-                input.readFully(addrPayload)
-                dstHost = InetAddress.getByAddress(addrPayload).hostAddress ?: ""
-            }
-            0x03 -> {
-                val len = input.readUnsignedByte()
-                val domainBytes = ByteArray(len)
-                input.readFully(domainBytes)
-                addrPayload = ByteArray(1 + len)
-                addrPayload[0] = len.toByte()
-                System.arraycopy(domainBytes, 0, addrPayload, 1, len)
-                dstHost = String(domainBytes, Charsets.US_ASCII)
-            }
-            0x04 -> {
-                addrPayload = ByteArray(16)
-                input.readFully(addrPayload)
-                dstHost = InetAddress.getByAddress(addrPayload).hostAddress ?: ""
-            }
-            else -> {
-                sendSocksReply(output, 0x08) // Address type not supported
-                return
-            }
-        }
-
-        val portHi = input.readUnsignedByte()
-        val portLo = input.readUnsignedByte()
-        val dstPort = (portHi shl 8) or portLo
-
-        when (cmd) {
-            0x01 -> handleTcpConnect(
-                client = client,
-                clientIn = rawIn,
-                clientOut = output,
-                rsv = rsv,
-                atyp = atyp,
-                addrPayload = addrPayload,
-                portHi = portHi,
-                portLo = portLo,
-                dstHost = dstHost,
-                dstPort = dstPort
-            )
-            0x03 -> handleUdpAssociate(client, input, output)
-            else -> sendSocksReply(output, 0x07) // Command not supported
+    private fun configureTcpChannel(ch: SocketChannel, blocking: Boolean) {
+        runCatching { ch.configureBlocking(blocking) }
+        runCatching { ch.setOption(StandardSocketOptions.TCP_NODELAY, true) }
+        runCatching { ch.setOption(StandardSocketOptions.SO_RCVBUF, 65536) }
+        runCatching { ch.setOption(StandardSocketOptions.SO_SNDBUF, 65536) }
+        if (blocking) {
+            runCatching { ch.socket().soTimeout = 5_000 }
         }
     }
 
-    private fun handleTcpConnect(
-        client: Socket,
-        clientIn: InputStream,
-        clientOut: OutputStream,
+    // --- Handshake Stage (exact byte reads, ZERO BufferedInputStream over-read!) ---
+
+    private fun readExact(ch: SocketChannel, dst: ByteArray, offset: Int = 0, len: Int = dst.size) {
+        val bb = ByteBuffer.wrap(dst, offset, len)
+        while (bb.hasRemaining()) {
+            val n = ch.read(bb)
+            if (n < 0) throw EOFException("Unexpected EOF during SOCKS5 handshake")
+        }
+    }
+
+    private fun writeFully(ch: SocketChannel, data: ByteArray) {
+        val bb = ByteBuffer.wrap(data)
+        while (bb.hasRemaining()) {
+            ch.write(bb)
+        }
+    }
+
+    private fun sendSocksReply(ch: SocketChannel, repCode: Int) {
+        writeFully(ch, byteArrayOf(0x05, repCode.toByte(), 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+    }
+
+    private fun handleClientHandshake(client: SocketChannel) {
+        var handedOff = false
+        try {
+            val hdr2 = ByteArray(2)
+            readExact(client, hdr2)
+            if ((hdr2[0].toInt() and 0xFF) != 0x05) return
+            val nMethods = hdr2[1].toInt() and 0xFF
+            if (nMethods > 0) {
+                readExact(client, ByteArray(nMethods))
+            }
+            writeFully(client, byteArrayOf(0x05, 0x00))
+
+            // Request header: VER CMD RSV ATYP
+            val reqHdr = ByteArray(4)
+            readExact(client, reqHdr)
+            if ((reqHdr[0].toInt() and 0xFF) != 0x05) return
+            val cmd = reqHdr[1].toInt() and 0xFF
+            val rsv = reqHdr[2].toInt() and 0xFF
+            val atyp = reqHdr[3].toInt() and 0xFF
+
+            val addrPayload: ByteArray
+            val dstHost: String
+            when (atyp) {
+                0x01 -> {
+                    addrPayload = ByteArray(4)
+                    readExact(client, addrPayload)
+                    dstHost = InetAddress.getByAddress(addrPayload).hostAddress ?: ""
+                }
+                0x03 -> {
+                    val lenBuf = ByteArray(1)
+                    readExact(client, lenBuf)
+                    val len = lenBuf[0].toInt() and 0xFF
+                    addrPayload = ByteArray(1 + len)
+                    addrPayload[0] = len.toByte()
+                    readExact(client, addrPayload, 1, len)
+                    dstHost = String(addrPayload, 1, len, Charsets.US_ASCII)
+                }
+                0x04 -> {
+                    addrPayload = ByteArray(16)
+                    readExact(client, addrPayload)
+                    dstHost = InetAddress.getByAddress(addrPayload).hostAddress ?: ""
+                }
+                else -> {
+                    sendSocksReply(client, 0x08)
+                    return
+                }
+            }
+
+            val portBuf = ByteArray(2)
+            readExact(client, portBuf)
+            val portHi = portBuf[0].toInt() and 0xFF
+            val portLo = portBuf[1].toInt() and 0xFF
+            val dstPort = (portHi shl 8) or portLo
+
+            when (cmd) {
+                0x01 -> handedOff = handleTcpConnectHandshake(
+                    client, rsv, atyp, addrPayload, portHi, portLo, dstHost, dstPort
+                )
+                0x03 -> handedOff = handleUdpAssociateHandshake(client)
+                else -> sendSocksReply(client, 0x07)
+            }
+        } catch (_: Exception) {
+            // Normal close / reset
+        } finally {
+            if (!handedOff) {
+                runCatching { client.close() }
+            }
+        }
+    }
+
+    private fun handleTcpConnectHandshake(
+        client: SocketChannel,
         rsv: Int,
         atyp: Int,
         addrPayload: ByteArray,
@@ -219,41 +264,36 @@ class RyanDpiSocksGateway(
         portLo: Int,
         dstHost: String,
         dstPort: Int
-    ) {
-        // Fast-refuse Android Private DNS probe on virtual DNS IP (e.g., 10.10.10.2:853) in <1ms
+    ): Boolean {
+        // Fast-refuse Android Private DNS probe on virtual DNS IP (10.10.10.2:853) in <1ms
         if (dstHost == VIRTUAL_DNS_IP && dstPort != 53) {
-            sendSocksReply(clientOut, 0x05) // Connection refused
-            return
+            sendSocksReply(client, 0x05)
+            return false
         }
 
-        // Intercept DNS-over-TCP (port 53) and resolve over Encrypted DoH
+        // DNS-over-TCP (rare fallback for truncated DNS responses > 512 bytes)
         if (dstPort == 53) {
-            sendSocksReply(clientOut, 0x00)
-            handleDnsOverTcp(clientIn, clientOut)
-            return
+            sendSocksReply(client, 0x00)
+            handleDnsOverTcp(client)
+            return false
         }
 
-        // Forward all regular TCP directly to local ciadpi SOCKS5 engine
-        val upstream = Socket()
-        configureSocket(upstream)
-        activeSockets.add(upstream)
+        val upstream = SocketChannel.open()
+        var handedOff = false
         try {
-            upstream.connect(InetSocketAddress("127.0.0.1", upstreamCiadpiPort), 5000)
-            val upOut = upstream.getOutputStream()
-            val upIn = BufferedInputStream(upstream.getInputStream(), 4096)
-            val upDataIn = DataInputStream(upIn)
+            configureTcpChannel(upstream, blocking = true)
+            upstream.socket().connect(InetSocketAddress("127.0.0.1", upstreamCiadpiPort), 4000)
 
-            // Upstream greeting
-            upOut.write(byteArrayOf(0x05, 0x01, 0x00))
-            upOut.flush()
-            val gVer = upDataIn.readUnsignedByte()
-            val gMethod = upDataIn.readUnsignedByte()
-            if (gVer != 0x05 || gMethod != 0x00) {
-                sendSocksReply(clientOut, 0x01)
-                return
+            // Upstream SOCKS5 greeting
+            writeFully(upstream, byteArrayOf(0x05, 0x01, 0x00))
+            val greet = ByteArray(2)
+            readExact(upstream, greet)
+            if ((greet[0].toInt() and 0xFF) != 0x05 || (greet[1].toInt() and 0xFF) != 0x00) {
+                sendSocksReply(client, 0x01)
+                return false
             }
 
-            // Replay exact SOCKS5 CONNECT request to ciadpi
+            // Forward exact SOCKS5 CONNECT request to ciadpi
             val reqBuf = ByteArray(4 + addrPayload.size + 2)
             reqBuf[0] = 0x05
             reqBuf[1] = 0x01
@@ -262,304 +302,606 @@ class RyanDpiSocksGateway(
             System.arraycopy(addrPayload, 0, reqBuf, 4, addrPayload.size)
             reqBuf[4 + addrPayload.size] = portHi.toByte()
             reqBuf[5 + addrPayload.size] = portLo.toByte()
-            upOut.write(reqBuf)
-            upOut.flush()
+            writeFully(upstream, reqBuf)
 
-            // Read upstream reply and mirror directly back to client
-            val repVer = upDataIn.readUnsignedByte()
-            val repCode = upDataIn.readUnsignedByte()
-            val repRsv = upDataIn.readUnsignedByte()
-            val repAtyp = upDataIn.readUnsignedByte()
+            // Read upstream reply header and mirror directly back to client
+            val repHdr = ByteArray(4)
+            readExact(upstream, repHdr)
+            val repCode = repHdr[1].toInt() and 0xFF
+            val repAtyp = repHdr[3].toInt() and 0xFF
             val repAddr: ByteArray = when (repAtyp) {
-                0x01 -> ByteArray(4).also { upDataIn.readFully(it) }
+                0x01 -> ByteArray(4).also { readExact(upstream, it) }
                 0x03 -> {
-                    val l = upDataIn.readUnsignedByte()
+                    val lb = ByteArray(1)
+                    readExact(upstream, lb)
+                    val l = lb[0].toInt() and 0xFF
                     ByteArray(1 + l).also {
                         it[0] = l.toByte()
-                        upDataIn.readFully(it, 1, l)
+                        readExact(upstream, it, 1, l)
                     }
                 }
-                0x04 -> ByteArray(16).also { upDataIn.readFully(it) }
+                0x04 -> ByteArray(16).also { readExact(upstream, it) }
                 else -> {
-                    sendSocksReply(clientOut, 0x01)
-                    return
+                    sendSocksReply(client, 0x01)
+                    return false
                 }
             }
-            val repPort = ByteArray(2).also { upDataIn.readFully(it) }
+            val repPort = ByteArray(2).also { readExact(upstream, it) }
 
             val replyOut = ByteArray(4 + repAddr.size + 2)
-            replyOut[0] = repVer.toByte()
-            replyOut[1] = repCode.toByte()
-            replyOut[2] = repRsv.toByte()
-            replyOut[3] = repAtyp.toByte()
+            System.arraycopy(repHdr, 0, replyOut, 0, 4)
             System.arraycopy(repAddr, 0, replyOut, 4, repAddr.size)
             replyOut[4 + repAddr.size] = repPort[0]
             replyOut[5 + repAddr.size] = repPort[1]
-            clientOut.write(replyOut)
-            clientOut.flush()
+            writeFully(client, replyOut)
 
-            if (repCode != 0x00) return
+            if (repCode != 0x00) return false
 
-            // Bidirectional full-speed loopback splice with proper TCP half-close
-            val downToUp = ioExecutor.submit {
-                pumpStream(clientIn, upOut)
-                runCatching { upstream.shutdownOutput() }
-            }
-            try {
-                pumpStream(upIn, clientOut)
-                runCatching { client.shutdownOutput() }
-            } finally {
-                runCatching { downToUp.get() }
-            }
+            // Switch both sockets to non-blocking mode and hand off to the single NIO TCP Selector thread!
+            client.socket().soTimeout = 0
+            upstream.socket().soTimeout = 0
+            client.configureBlocking(false)
+            upstream.configureBlocking(false)
+
+            val sel = tcpSelector ?: return false
+            if (!running.get()) return false
+
+            val pair = TcpRelayPair(client, upstream)
+            activeTcpPairs.add(pair)
+            pendingTcpPairs.add(pair)
+            sel.wakeup()
+            handedOff = true
+            return true
         } catch (_: Exception) {
-            runCatching { sendSocksReply(clientOut, 0x05) }
+            runCatching { sendSocksReply(client, 0x05) }
+            return false
         } finally {
-            activeSockets.remove(upstream)
-            runCatching { upstream.close() }
+            if (!handedOff) {
+                runCatching { upstream.close() }
+            }
         }
     }
 
-    private fun handleDnsOverTcp(clientIn: InputStream, clientOut: OutputStream) {
-        val dataIn = DataInputStream(clientIn)
+    private fun handleDnsOverTcp(client: SocketChannel) {
         try {
+            client.socket().soTimeout = 10_000
+            val lenBuf = ByteArray(2)
             while (running.get()) {
-                val len = try {
-                    dataIn.readUnsignedShort()
+                try {
+                    readExact(client, lenBuf)
                 } catch (_: EOFException) {
                     break
                 }
+                val len = ((lenBuf[0].toInt() and 0xFF) shl 8) or (lenBuf[1].toInt() and 0xFF)
                 if (len <= 0 || len > 65535) break
                 val query = ByteArray(len)
-                dataIn.readFully(query)
-                val response = dohResolver.resolveWireQuery(query)
+                readExact(client, query)
+                val response = dohResolver.lookupCached(query) ?: dohResolver.resolveWireQuery(query)
                 val framed = ByteArray(2 + response.size)
                 framed[0] = ((response.size ushr 8) and 0xFF).toByte()
                 framed[1] = (response.size and 0xFF).toByte()
                 System.arraycopy(response, 0, framed, 2, response.size)
-                clientOut.write(framed)
-                clientOut.flush()
+                writeFully(client, framed)
             }
         } catch (_: IOException) {
             // Client closed TCP DNS connection
         }
     }
 
-    private fun handleUdpAssociate(client: Socket, controlIn: DataInputStream, controlOut: OutputStream) {
-        val localUdp = DatagramSocket(0, InetAddress.getByName("127.0.0.1")).apply {
-            runCatching { receiveBufferSize = 262144 }
-            runCatching { sendBufferSize = 262144 }
+    // --- Single-Thread Non-Blocking NIO TCP Selector Loop ---
+
+    private inner class TcpRelayPair(
+        val client: SocketChannel,
+        val upstream: SocketChannel
+    ) {
+        var clientKey: SelectionKey? = null
+        var upstreamKey: SelectionKey? = null
+        var clientToUpPending: ByteBuffer? = null
+        var upToClientPending: ByteBuffer? = null
+        var clientEof: Boolean = false
+        var upEof: Boolean = false
+        var lastActivityNs: Long = System.nanoTime()
+        private val closed = AtomicBoolean(false)
+
+        fun isClosed(): Boolean = closed.get()
+
+        fun close() {
+            if (!closed.compareAndSet(false, true)) return
+            activeTcpPairs.remove(this)
+            runCatching { clientKey?.cancel() }
+            runCatching { upstreamKey?.cancel() }
+            runCatching { client.close() }
+            runCatching { upstream.close() }
+            clientToUpPending = null
+            upToClientPending = null
         }
-        activeUdpSockets.add(localUdp)
+    }
 
-        val relayPort = localUdp.localPort
-        val reply = byteArrayOf(
-            0x05, 0x00, 0x00, 0x01,
-            127, 0, 0, 1,
-            ((relayPort ushr 8) and 0xFF).toByte(),
-            (relayPort and 0xFF).toByte()
-        )
-        controlOut.write(reply)
-        controlOut.flush()
+    private class TcpEndpointTag(val pair: TcpRelayPair, val isClient: Boolean)
 
-        val assocAlive = AtomicBoolean(true)
-        var upstreamCtrlSocket: Socket? = null
-        var upstreamUdpSocket: DatagramSocket? = null
-        var upstreamRelayTarget: InetSocketAddress? = null
-        val upstreamLock = Any()
+    private fun runTcpSelectorLoop(sel: Selector) {
+        val sharedBuf = ByteBuffer.allocateDirect(TCP_DIRECT_BUF_SIZE)
+        var lastSweepNs = System.nanoTime()
 
-        val lastClientUdpAddr = AtomicReference<SocketAddress?>(null)
-
-        fun ensureUpstreamUdpRelay(): Pair<DatagramSocket, InetSocketAddress>? {
-            synchronized(upstreamLock) {
-                val existingSock = upstreamUdpSocket
-                val existingTarget = upstreamRelayTarget
-                if (existingSock != null && existingTarget != null && !existingSock.isClosed) {
-                    return existingSock to existingTarget
-                }
-                return try {
-                    val ctrl = Socket()
-                    configureSocket(ctrl)
-                    ctrl.connect(InetSocketAddress("127.0.0.1", upstreamCiadpiPort), 4000)
-                    val out = ctrl.getOutputStream()
-                    val inp = DataInputStream(BufferedInputStream(ctrl.getInputStream(), 1024))
-
-                    out.write(byteArrayOf(0x05, 0x01, 0x00))
-                    out.flush()
-                    if (inp.readUnsignedByte() != 0x05 || inp.readUnsignedByte() != 0x00) {
-                        ctrl.close()
-                        return null
-                    }
-                    // Send UDP ASSOCIATE 0.0.0.0:0 to ciadpi
-                    out.write(byteArrayOf(0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
-                    out.flush()
-
-                    val rVer = inp.readUnsignedByte()
-                    val rRep = inp.readUnsignedByte()
-                    inp.readUnsignedByte() // RSV
-                    val rAtyp = inp.readUnsignedByte()
-                    val bndIp: InetAddress = when (rAtyp) {
-                        0x01 -> InetAddress.getByAddress(ByteArray(4).also { inp.readFully(it) })
-                        0x04 -> InetAddress.getByAddress(ByteArray(16).also { inp.readFully(it) })
-                        0x03 -> {
-                            val l = inp.readUnsignedByte()
-                            val b = ByteArray(l).also { inp.readFully(it) }
-                            InetAddress.getByName(String(b, Charsets.US_ASCII))
-                        }
-                        else -> {
-                            ctrl.close()
-                            return null
-                        }
-                    }
-                    val bndPort = inp.readUnsignedShort()
-                    if (rVer != 0x05 || rRep != 0x00 || bndPort <= 0) {
-                        ctrl.close()
-                        return null
-                    }
-                    val resolvedIp = if (bndIp.isAnyLocalAddress) InetAddress.getByName("127.0.0.1") else bndIp
-                    val target = InetSocketAddress(resolvedIp, bndPort)
-
-                    val upUdp = DatagramSocket(0, InetAddress.getByName("127.0.0.1")).apply {
-                        runCatching { receiveBufferSize = 262144 }
-                        runCatching { sendBufferSize = 262144 }
-                    }
-                    activeSockets.add(ctrl)
-                    activeUdpSockets.add(upUdp)
-                    upstreamCtrlSocket = ctrl
-                    upstreamUdpSocket = upUdp
-                    upstreamRelayTarget = target
-
-                    // Start reverse pump: ciadpi UDP replies -> hev-socks5-tunnel
-                    ioExecutor.execute {
-                        val buf = ByteArray(65535)
-                        val dp = DatagramPacket(buf, buf.size)
-                        while (assocAlive.get() && running.get() && !upUdp.isClosed) {
-                            try {
-                                dp.length = buf.size
-                                upUdp.receive(dp)
-                                val dest = lastClientUdpAddr.get() ?: continue
-                                val outPkt = DatagramPacket(dp.data, dp.offset, dp.length, dest)
-                                localUdp.send(outPkt)
-                            } catch (_: IOException) {
-                                break
-                            }
-                        }
-                    }
-
-                    upUdp to target
-                } catch (_: Exception) {
-                    null
-                }
-            }
-        }
-
-        // UDP receive worker
-        val udpWorker = ioExecutor.submit {
-            val buf = ByteArray(65535)
-            val pkt = DatagramPacket(buf, buf.size)
-            while (assocAlive.get() && running.get() && !localUdp.isClosed) {
+        while (running.get()) {
+            // Register newly handed-off TCP pairs
+            while (true) {
+                val pair = pendingTcpPairs.poll() ?: break
+                if (pair.isClosed()) continue
                 try {
-                    pkt.length = buf.size
-                    localUdp.receive(pkt)
-                    val len = pkt.length
-                    if (len < 10) continue
-                    val sender = pkt.socketAddress
-                    lastClientUdpAddr.set(sender)
+                    pair.clientKey = pair.client.register(sel, SelectionKey.OP_READ, TcpEndpointTag(pair, true))
+                    pair.upstreamKey = pair.upstream.register(sel, SelectionKey.OP_READ, TcpEndpointTag(pair, false))
+                } catch (_: Exception) {
+                    pair.close()
+                }
+            }
 
-                    // Parse RFC 1928 UDP header: RSV(2) + FRAG(1) + ATYP(1) + ADDR + PORT(2)
-                    val frag = buf[2].toInt() and 0xFF
-                    if (frag != 0) continue // Fragmented SOCKS5 UDP not supported
-                    val atyp = buf[3].toInt() and 0xFF
-                    val headerLen = when (atyp) {
-                        0x01 -> 4 + 4 + 2
-                        0x04 -> 4 + 16 + 2
-                        0x03 -> {
-                            val dLen = buf[4].toInt() and 0xFF
-                            4 + 1 + dLen + 2
+            val readyCount = try {
+                sel.select(5_000L)
+            } catch (_: Exception) {
+                if (!running.get()) break
+                continue
+            }
+
+            if (readyCount > 0) {
+                val it = sel.selectedKeys().iterator()
+                while (it.hasNext()) {
+                    val key = it.next()
+                    it.remove()
+                    if (!key.isValid) continue
+                    val tag = key.attachment() as? TcpEndpointTag ?: continue
+                    val pair = tag.pair
+                    if (pair.isClosed()) continue
+
+                    try {
+                        val readyOps = key.readyOps()
+                        if ((readyOps and SelectionKey.OP_READ) != 0) {
+                            relayTcpRead(pair, tag.isClient, sharedBuf)
                         }
-                        else -> continue
+                        if (!pair.isClosed() && key.isValid && (readyOps and SelectionKey.OP_WRITE) != 0) {
+                            relayTcpWrite(pair, tag.isClient)
+                        }
+                    } catch (_: Exception) {
+                        pair.close()
                     }
-                    if (len < headerLen) continue
-                    val dstPort = ((buf[headerLen - 2].toInt() and 0xFF) shl 8) or
-                        (buf[headerLen - 1].toInt() and 0xFF)
+                }
+            }
 
-                    if (dstPort == 53) {
-                        // Intercept DNS UDP packet asynchronously over Encrypted DoH
-                        val headerCopy = buf.copyOfRange(0, headerLen)
-                        val queryCopy = buf.copyOfRange(headerLen, len)
-                        dnsExecutor.execute {
-                            val dnsReply = dohResolver.resolveWireQuery(queryCopy)
-                            val respPacket = ByteArray(headerCopy.size + dnsReply.size)
-                            System.arraycopy(headerCopy, 0, respPacket, 0, headerCopy.size)
-                            System.arraycopy(dnsReply, 0, respPacket, headerCopy.size, dnsReply.size)
-                            runCatching {
-                                if (!localUdp.isClosed) {
-                                    localUdp.send(DatagramPacket(respPacket, respPacket.size, sender))
-                                }
+            val nowNs = System.nanoTime()
+            if (nowNs - lastSweepNs >= SWEEP_INTERVAL_NS) {
+                lastSweepNs = nowNs
+                for (pair in activeTcpPairs) {
+                    if (nowNs - pair.lastActivityNs > TCP_IDLE_TIMEOUT_NS) {
+                        pair.close()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun relayTcpRead(pair: TcpRelayPair, fromClient: Boolean, sharedBuf: ByteBuffer) {
+        val src = if (fromClient) pair.client else pair.upstream
+        val dst = if (fromClient) pair.upstream else pair.client
+        val srcKey = if (fromClient) pair.clientKey else pair.upstreamKey
+        val dstKey = if (fromClient) pair.upstreamKey else pair.clientKey
+
+        sharedBuf.clear()
+        val n = src.read(sharedBuf)
+        pair.lastActivityNs = System.nanoTime()
+
+        if (n < 0) {
+            if (fromClient) pair.clientEof = true else pair.upEof = true
+            if (srcKey != null && srcKey.isValid) {
+                srcKey.interestOps(srcKey.interestOps() and SelectionKey.OP_READ.inv())
+            }
+            val pendingToDst = if (fromClient) pair.clientToUpPending else pair.upToClientPending
+            if (pendingToDst == null) {
+                runCatching { dst.shutdownOutput() }
+                if (pair.clientEof && pair.upEof && pair.clientToUpPending == null && pair.upToClientPending == null) {
+                    pair.close()
+                }
+            }
+            return
+        }
+
+        if (n == 0) return
+
+        sharedBuf.flip()
+        dst.write(sharedBuf)
+        if (sharedBuf.hasRemaining()) {
+            // Backpressure: pause OP_READ on src and wait for OP_WRITE on dst
+            val rem = ByteBuffer.allocate(sharedBuf.remaining())
+            rem.put(sharedBuf)
+            rem.flip()
+            if (fromClient) pair.clientToUpPending = rem else pair.upToClientPending = rem
+            if (srcKey != null && srcKey.isValid) {
+                srcKey.interestOps(srcKey.interestOps() and SelectionKey.OP_READ.inv())
+            }
+            if (dstKey != null && dstKey.isValid) {
+                dstKey.interestOps(dstKey.interestOps() or SelectionKey.OP_WRITE)
+            }
+        }
+    }
+
+    private fun relayTcpWrite(pair: TcpRelayPair, toClient: Boolean) {
+        val dst = if (toClient) pair.client else pair.upstream
+        val srcKey = if (toClient) pair.upstreamKey else pair.clientKey
+        val dstKey = if (toClient) pair.clientKey else pair.upstreamKey
+        val pending = if (toClient) pair.upToClientPending else pair.clientToUpPending
+
+        if (pending == null) {
+            if (dstKey != null && dstKey.isValid) {
+                dstKey.interestOps(dstKey.interestOps() and SelectionKey.OP_WRITE.inv())
+            }
+            return
+        }
+
+        dst.write(pending)
+        pair.lastActivityNs = System.nanoTime()
+        if (!pending.hasRemaining()) {
+            if (toClient) pair.upToClientPending = null else pair.clientToUpPending = null
+            if (dstKey != null && dstKey.isValid) {
+                dstKey.interestOps(dstKey.interestOps() and SelectionKey.OP_WRITE.inv())
+            }
+            val srcEof = if (toClient) pair.upEof else pair.clientEof
+            if (srcEof) {
+                runCatching { dst.shutdownOutput() }
+                if (pair.clientEof && pair.upEof && pair.clientToUpPending == null && pair.upToClientPending == null) {
+                    pair.close()
+                }
+            } else if (srcKey != null && srcKey.isValid) {
+                srcKey.interestOps(srcKey.interestOps() or SelectionKey.OP_READ)
+            }
+        }
+    }
+
+    // --- Single-Thread Non-Blocking NIO UDP Selector Loop ---
+
+    private inner class UdpRelaySession(
+        val controlChannel: SocketChannel,
+        val localUdp: DatagramChannel
+    ) {
+        var controlKey: SelectionKey? = null
+        var localUdpKey: SelectionKey? = null
+        var upCtrl: SocketChannel? = null
+        var upCtrlKey: SelectionKey? = null
+        var upUdp: DatagramChannel? = null
+        var upUdpKey: SelectionKey? = null
+        @Volatile var upTarget: InetSocketAddress? = null
+        val connectingUpstream = AtomicBoolean(false)
+        val lastClientAddr = AtomicReference<SocketAddress?>(null)
+        val queuedInitialPackets = ConcurrentLinkedQueue<ByteArray>()
+        @Volatile var lastActivityNs: Long = System.nanoTime()
+        private val closed = AtomicBoolean(false)
+
+        fun isClosed(): Boolean = closed.get()
+
+        fun close() {
+            if (!closed.compareAndSet(false, true)) return
+            activeUdpSessions.remove(this)
+            queuedInitialPackets.clear()
+            runCatching { controlKey?.cancel() }
+            runCatching { localUdpKey?.cancel() }
+            runCatching { upCtrlKey?.cancel() }
+            runCatching { upUdpKey?.cancel() }
+            runCatching { controlChannel.close() }
+            runCatching { localUdp.close() }
+            runCatching { upCtrl?.close() }
+            runCatching { upUdp?.close() }
+        }
+    }
+
+    private enum class UdpChannelRole { CONTROL, LOCAL_UDP, UPSTREAM_CTRL, UPSTREAM_UDP }
+    private class UdpChannelTag(val session: UdpRelaySession, val role: UdpChannelRole)
+
+    private fun handleUdpAssociateHandshake(client: SocketChannel): Boolean {
+        val sel = udpSelector ?: return false
+        if (!running.get()) return false
+
+        val localUdp = DatagramChannel.open()
+        try {
+            localUdp.setOption(StandardSocketOptions.SO_RCVBUF, 32768)
+            localUdp.setOption(StandardSocketOptions.SO_SNDBUF, 32768)
+            localUdp.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0))
+            localUdp.configureBlocking(false)
+
+            val relayPort = (localUdp.localAddress as InetSocketAddress).port
+            writeFully(
+                client,
+                byteArrayOf(
+                    0x05, 0x00, 0x00, 0x01,
+                    127, 0, 0, 1,
+                    ((relayPort ushr 8) and 0xFF).toByte(),
+                    (relayPort and 0xFF).toByte()
+                )
+            )
+
+            client.socket().soTimeout = 0
+            client.configureBlocking(false)
+
+            val sess = UdpRelaySession(client, localUdp)
+            activeUdpSessions.add(sess)
+            pendingUdpOps.add {
+                if (!sess.isClosed()) {
+                    try {
+                        sess.controlKey = sess.controlChannel.register(
+                            sel, SelectionKey.OP_READ, UdpChannelTag(sess, UdpChannelRole.CONTROL)
+                        )
+                        sess.localUdpKey = sess.localUdp.register(
+                            sel, SelectionKey.OP_READ, UdpChannelTag(sess, UdpChannelRole.LOCAL_UDP)
+                        )
+                    } catch (_: Exception) {
+                        sess.close()
+                    }
+                }
+            }
+            sel.wakeup()
+            return true
+        } catch (_: Exception) {
+            runCatching { localUdp.close() }
+            return false
+        }
+    }
+
+    private fun runUdpSelectorLoop(sel: Selector) {
+        val sharedBuf = ByteBuffer.allocateDirect(UDP_DIRECT_BUF_SIZE)
+        val scratchCtrl = ByteBuffer.allocate(64)
+        var lastSweepNs = System.nanoTime()
+
+        while (running.get()) {
+            while (true) {
+                val op = pendingUdpOps.poll() ?: break
+                runCatching { op() }
+            }
+
+            val readyCount = try {
+                sel.select(5_000L)
+            } catch (_: Exception) {
+                if (!running.get()) break
+                continue
+            }
+
+            if (readyCount > 0) {
+                val it = sel.selectedKeys().iterator()
+                while (it.hasNext()) {
+                    val key = it.next()
+                    it.remove()
+                    if (!key.isValid) continue
+                    val tag = key.attachment() as? UdpChannelTag ?: continue
+                    val sess = tag.session
+                    if (sess.isClosed()) continue
+
+                    try {
+                        when (tag.role) {
+                            UdpChannelRole.CONTROL -> {
+                                scratchCtrl.clear()
+                                val n = sess.controlChannel.read(scratchCtrl)
+                                if (n < 0) sess.close()
+                            }
+                            UdpChannelRole.UPSTREAM_CTRL -> {
+                                scratchCtrl.clear()
+                                val n = sess.upCtrl?.read(scratchCtrl) ?: -1
+                                if (n < 0) sess.close()
+                            }
+                            UdpChannelRole.LOCAL_UDP -> {
+                                handleLocalUdpReadable(sess, sharedBuf)
+                            }
+                            UdpChannelRole.UPSTREAM_UDP -> {
+                                handleUpstreamUdpReadable(sess, sharedBuf)
                             }
                         }
-                    } else if (blockQuicUdp443 && dstPort == 443) {
-                        // Drop ISP-throttled HTTP/3 QUIC (UDP/443) so Chrome & YouTube app instantly fall back
-                        // to full-speed TCP/443 HTTP/2 through ciadpi (fixes Russia YouTube in browsers & app!)
-                        continue
-                    } else {
-                        // Zero-copy forward non-DNS UDP (Discord Voice, Roblox Game UDP) to ciadpi
-                        val relay = ensureUpstreamUdpRelay() ?: continue
-                        val (upSock, upTarget) = relay
-                        runCatching {
-                            upSock.send(DatagramPacket(buf, 0, len, upTarget))
-                        }
+                    } catch (_: Exception) {
+                        sess.close()
                     }
-                } catch (_: IOException) {
-                    break
                 }
             }
-        }
 
-        // Keep UDP association alive until the control TCP connection closes
-        try {
-            val drain = ByteArray(64)
-            while (running.get() && !client.isClosed) {
-                val read = controlIn.read(drain)
-                if (read < 0) break
-            }
-        } catch (_: IOException) {
-            // Control socket closed
-        } finally {
-            assocAlive.set(false)
-            activeUdpSockets.remove(localUdp)
-            runCatching { localUdp.close() }
-            synchronized(upstreamLock) {
-                upstreamUdpSocket?.let {
-                    activeUdpSockets.remove(it)
-                    runCatching { it.close() }
-                }
-                upstreamCtrlSocket?.let {
-                    activeSockets.remove(it)
-                    runCatching { it.close() }
+            val nowNs = System.nanoTime()
+            if (nowNs - lastSweepNs >= SWEEP_INTERVAL_NS) {
+                lastSweepNs = nowNs
+                for (sess in activeUdpSessions) {
+                    if (nowNs - sess.lastActivityNs > UDP_IDLE_TIMEOUT_NS) {
+                        sess.close()
+                    }
                 }
             }
-            runCatching { udpWorker.cancel(true) }
         }
     }
 
-    private fun pumpStream(input: InputStream, output: OutputStream) {
-        val buf = acquireBuffer()
-        try {
-            while (running.get()) {
-                val n = input.read(buf)
-                if (n <= 0) break
-                output.write(buf, 0, n)
-                output.flush()
+    private fun handleLocalUdpReadable(sess: UdpRelaySession, sharedBuf: ByteBuffer) {
+        sharedBuf.clear()
+        val sender = sess.localUdp.receive(sharedBuf) ?: return
+        sharedBuf.flip()
+        val len = sharedBuf.remaining()
+        if (len < 10) return
+
+        sess.lastActivityNs = System.nanoTime()
+        sess.lastClientAddr.set(sender)
+
+        // Parse RFC 1928 UDP header directly out of DirectByteBuffer (zero copy!)
+        val frag = sharedBuf.get(2).toInt() and 0xFF
+        if (frag != 0) return
+        val atyp = sharedBuf.get(3).toInt() and 0xFF
+        val headerLen = when (atyp) {
+            0x01 -> 4 + 4 + 2
+            0x04 -> 4 + 16 + 2
+            0x03 -> {
+                val dLen = sharedBuf.get(4).toInt() and 0xFF
+                4 + 1 + dLen + 2
             }
-        } catch (_: IOException) {
-            // Connection closed / reset
-        } finally {
-            releaseBuffer(buf)
+            else -> return
+        }
+        if (len < headerLen) return
+        val dstPort = ((sharedBuf.get(headerLen - 2).toInt() and 0xFF) shl 8) or
+            (sharedBuf.get(headerLen - 1).toInt() and 0xFF)
+
+        if (dstPort == 53) {
+            val headerCopy = ByteArray(headerLen)
+            val queryCopy = ByteArray(len - headerLen)
+            sharedBuf.get(headerCopy)
+            sharedBuf.get(queryCopy)
+
+            // Ultra-fast inline DNS cache hit (<0.05ms, zero thread dispatch!)
+            val cachedReply = dohResolver.lookupCached(queryCopy)
+            if (cachedReply != null) {
+                sendUdpDnsResponse(sess, sender, headerCopy, cachedReply)
+                return
+            }
+
+            // Cache miss: resolve asynchronously on bounded 4-thread DoH pool
+            dnsExecutor.execute {
+                if (sess.isClosed() || !running.get()) return@execute
+                val dnsReply = dohResolver.resolveWireQuery(queryCopy)
+                sendUdpDnsResponse(sess, sender, headerCopy, dnsReply)
+            }
+            return
+        }
+
+        if (blockQuicUdp443 && dstPort == 443) {
+            // Drop ISP-throttled HTTP/3 QUIC UDP/443 in O(1) with zero socket/thread allocation
+            return
+        }
+
+        // Non-DNS, non-QUIC UDP (Discord Voice, Roblox/Game UDP, STUN): forward to ciadpi
+        val upSock = sess.upUdp
+        val upTarget = sess.upTarget
+        if (upSock != null && upTarget != null && upSock.isOpen) {
+            runCatching { upSock.send(sharedBuf, upTarget) }
+            return
+        }
+
+        // Queue packet (capped at 8) and lazily establish upstream ciadpi UDP associate off the selector thread
+        if (sess.queuedInitialPackets.size < 8) {
+            val pktCopy = ByteArray(len)
+            sharedBuf.get(pktCopy)
+            sess.queuedInitialPackets.offer(pktCopy)
+        }
+        if (sess.connectingUpstream.compareAndSet(false, true)) {
+            runCatching {
+                handshakeExecutor.execute {
+                    establishUpstreamUdpRelay(sess)
+                }
+            }.onFailure {
+                sess.connectingUpstream.set(false)
+            }
         }
     }
 
-    private fun sendSocksReply(output: OutputStream, repCode: Int) {
-        output.write(byteArrayOf(0x05, repCode.toByte(), 0x00, 0x01, 0, 0, 0, 0, 0, 0))
-        output.flush()
+    private fun sendUdpDnsResponse(
+        sess: UdpRelaySession,
+        sender: SocketAddress,
+        headerCopy: ByteArray,
+        dnsReply: ByteArray
+    ) {
+        if (sess.isClosed()) return
+        val respPacket = ByteArray(headerCopy.size + dnsReply.size)
+        System.arraycopy(headerCopy, 0, respPacket, 0, headerCopy.size)
+        System.arraycopy(dnsReply, 0, respPacket, headerCopy.size, dnsReply.size)
+        runCatching {
+            if (sess.localUdp.isOpen) {
+                sess.localUdp.send(ByteBuffer.wrap(respPacket), sender)
+            }
+        }
+    }
+
+    private fun handleUpstreamUdpReadable(sess: UdpRelaySession, sharedBuf: ByteBuffer) {
+        val upSock = sess.upUdp ?: return
+        sharedBuf.clear()
+        upSock.receive(sharedBuf) ?: return
+        sharedBuf.flip()
+        if (!sharedBuf.hasRemaining()) return
+        sess.lastActivityNs = System.nanoTime()
+        val dest = sess.lastClientAddr.get() ?: return
+        runCatching {
+            if (sess.localUdp.isOpen) {
+                sess.localUdp.send(sharedBuf, dest)
+            }
+        }
+    }
+
+    private fun establishUpstreamUdpRelay(sess: UdpRelaySession) {
+        if (sess.isClosed() || !running.get()) return
+        val ctrl = SocketChannel.open()
+        var upUdp: DatagramChannel? = null
+        var ok = false
+        try {
+            configureTcpChannel(ctrl, blocking = true)
+            ctrl.socket().connect(InetSocketAddress("127.0.0.1", upstreamCiadpiPort), 4000)
+
+            writeFully(ctrl, byteArrayOf(0x05, 0x01, 0x00))
+            val greet = ByteArray(2)
+            readExact(ctrl, greet)
+            if ((greet[0].toInt() and 0xFF) != 0x05 || (greet[1].toInt() and 0xFF) != 0x00) return
+
+            writeFully(ctrl, byteArrayOf(0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+            val repHdr = ByteArray(4)
+            readExact(ctrl, repHdr)
+            if ((repHdr[0].toInt() and 0xFF) != 0x05 || (repHdr[1].toInt() and 0xFF) != 0x00) return
+            val atyp = repHdr[3].toInt() and 0xFF
+            val bndIp: InetAddress = when (atyp) {
+                0x01 -> InetAddress.getByAddress(ByteArray(4).also { readExact(ctrl, it) })
+                0x04 -> InetAddress.getByAddress(ByteArray(16).also { readExact(ctrl, it) })
+                0x03 -> {
+                    val lb = ByteArray(1)
+                    readExact(ctrl, lb)
+                    val l = lb[0].toInt() and 0xFF
+                    val db = ByteArray(l).also { readExact(ctrl, it) }
+                    InetAddress.getByName(String(db, Charsets.US_ASCII))
+                }
+                else -> return
+            }
+            val portBuf = ByteArray(2).also { readExact(ctrl, it) }
+            val bndPort = ((portBuf[0].toInt() and 0xFF) shl 8) or (portBuf[1].toInt() and 0xFF)
+            if (bndPort <= 0) return
+
+            val resolvedIp = if (bndIp.isAnyLocalAddress) InetAddress.getByName("127.0.0.1") else bndIp
+            val target = InetSocketAddress(resolvedIp, bndPort)
+
+            val udp = DatagramChannel.open().apply {
+                setOption(StandardSocketOptions.SO_RCVBUF, 32768)
+                setOption(StandardSocketOptions.SO_SNDBUF, 32768)
+                bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0))
+                configureBlocking(false)
+            }
+            upUdp = udp
+            ctrl.socket().soTimeout = 0
+            ctrl.configureBlocking(false)
+
+            val sel = udpSelector ?: return
+            if (sess.isClosed() || !running.get()) return
+
+            sess.upCtrl = ctrl
+            sess.upUdp = udp
+            sess.upTarget = target
+
+            pendingUdpOps.add {
+                if (sess.isClosed()) {
+                    runCatching { ctrl.close() }
+                    runCatching { udp.close() }
+                } else {
+                    try {
+                        sess.upCtrlKey = ctrl.register(sel, SelectionKey.OP_READ, UdpChannelTag(sess, UdpChannelRole.UPSTREAM_CTRL))
+                        sess.upUdpKey = udp.register(sel, SelectionKey.OP_READ, UdpChannelTag(sess, UdpChannelRole.UPSTREAM_UDP))
+                        while (true) {
+                            val pkt = sess.queuedInitialPackets.poll() ?: break
+                            runCatching { udp.send(ByteBuffer.wrap(pkt), target) }
+                        }
+                    } catch (_: Exception) {
+                        sess.close()
+                    }
+                }
+            }
+            sel.wakeup()
+            ok = true
+        } catch (_: Exception) {
+            // Upstream UDP relay unavailable
+        } finally {
+            if (!ok) {
+                runCatching { ctrl.close() }
+                runCatching { upUdp?.close() }
+                sess.queuedInitialPackets.clear()
+                sess.connectingUpstream.set(false)
+            }
+        }
     }
 }

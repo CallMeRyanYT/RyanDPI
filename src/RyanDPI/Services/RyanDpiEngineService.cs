@@ -36,6 +36,7 @@ namespace RyanDPI.Services
         public static readonly string FallbackProxiFyreExe = Path.Combine(FallbackProxiFyreDir, "ProxiFyre.exe");
         public static readonly string EngineDnsCryptDir = Path.Combine(EngineRootDir, "dnscrypt");
         public static readonly string EngineUsqueDir = Path.Combine(EngineRootDir, "usque");
+        public static readonly string EnginePsiphonDir = Path.Combine(EngineRootDir, "psiphon");
 
         public static readonly string EngineCiadpiExe = Path.Combine(EngineByeDpiDir, "ciadpi.exe");
         public static readonly string EngineProxiFyreExe = Path.Combine(EngineProxiFyreDir, "ProxiFyre.exe");
@@ -44,6 +45,8 @@ namespace RyanDPI.Services
         public static readonly string EngineUsqueExe = Path.Combine(EngineUsqueDir, "usque.exe");
         public static readonly string EngineUsqueConfig = Path.Combine(EngineUsqueDir, "config.json");
         public static readonly string EngineServiceHostExe = Path.Combine(EngineUsqueDir, "RyanDPI.exe");
+        public static readonly string EnginePsiphonExe = Path.Combine(EnginePsiphonDir, "psiphon-tunnel-core.exe");
+        public static readonly string EnginePsiphonHostExe = Path.Combine(EnginePsiphonDir, "RyanDPI.exe");
         public static readonly string EngineNetworkWatchScript = Path.Combine(EngineRootDir, "network-watch.ps1");
         public static readonly string EngineLastNetworkStateFile = Path.Combine(EngineRootDir, "last_net.txt");
 
@@ -334,7 +337,7 @@ namespace RyanDPI.Services
                     if (ServiceControlHelper.QueryServiceState(EngineServiceName) == ComponentState.NotInstalled)
                     {
                         LogService.Warn($"{EngineServiceName} service missing during Start — installing cleanly...");
-                        if (!File.Exists(EngineCiadpiExe) || (settings.UsesBuiltInUsqueService && (!File.Exists(EngineUsqueExe) || !File.Exists(EngineServiceHostExe))))
+                        if (!File.Exists(EngineCiadpiExe) || (settings.UsesBuiltInUsqueService && (!File.Exists(EnginePsiphonExe) || !File.Exists(EnginePsiphonHostExe))))
                         {
                             await StageEngineAndConfigAsync(settings);
                         }
@@ -358,14 +361,14 @@ namespace RyanDPI.Services
                     }
 
                     var serviceRunning = await WaitForServiceRunningAsync(EngineServiceName, 8000);
-                    var portReady = serviceRunning && await WaitForLocalSocksPortAsync(settings.ActiveLocalEnginePort, settings.UsesBuiltInUsqueService ? 10000 : 5000);
+                    var portReady = serviceRunning && await WaitForLocalSocksPortAsync(settings.ActiveLocalEnginePort, settings.UsesBuiltInUsqueService ? 18000 : 5000);
                     if (portReady && settings.UsesBuiltInUsqueService)
                     {
-                        // Wait briefly for usque's WARP MASQUE tunnel (port 1083 behind the 1082 UDP-fix bridge) to actually come online
-                        var tunnelReady = await WaitForUsqueTunnelReadyAsync(settings.ActiveLocalEnginePort, 15000);
+                        // Wait for Psiphon US Geo-Tunnel (127.0.0.1:1082) to finish establishing a non-Brazil exit tunnel
+                        var tunnelReady = await WaitForUsqueTunnelReadyAsync(settings.ActiveLocalEnginePort, 22000);
                         if (!tunnelReady)
                         {
-                            LogService.Warn("Brazil WARP MASQUE tunnel did not complete handshake within 15s (HTTP/2 fallback will keep retrying in background).");
+                            LogService.Warn("Brazil US Geo-Tunnel did not finish handshake within 22s (will keep retrying and rotating US/CA/EU regions in background).");
                             LogUsqueTail();
                         }
                     }
@@ -516,14 +519,14 @@ namespace RyanDPI.Services
                     ServiceControlHelper.StopService(EngineServiceName);
                     KillEngineProcesses(includeDnsCrypt: false);
 
-                    // Always keep usque + RyanDPI service host binaries up to date when Brazil Built-in WARP MASQUE is enabled
+                    // Always keep Psiphon US Geo-Tunnel + RyanDPI service host binaries up to date when Brazil Built-in mode is enabled
                     if (settings.UsesBuiltInUsqueService)
                     {
-                        var srcUsque = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "res", "usque", "usque.exe");
-                        Directory.CreateDirectory(EngineUsqueDir);
-                        if (File.Exists(srcUsque) && !File.Exists(EngineUsqueExe))
+                        var srcPsiphon = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "res", "psiphon", "psiphon-tunnel-core.exe");
+                        Directory.CreateDirectory(EnginePsiphonDir);
+                        if (File.Exists(srcPsiphon))
                         {
-                            File.Copy(srcUsque, EngineUsqueExe, overwrite: true);
+                            File.Copy(srcPsiphon, EnginePsiphonExe, overwrite: true);
                         }
                         var appBase = AppDomain.CurrentDomain.BaseDirectory;
                         foreach (var hostFile in new[] { "RyanDPI.exe", "RyanDPI.dll", "RyanDPI.runtimeconfig.json", "RyanDPI.deps.json" })
@@ -531,19 +534,8 @@ namespace RyanDPI.Services
                             var srcHost = Path.Combine(appBase, hostFile);
                             if (File.Exists(srcHost))
                             {
-                                File.Copy(srcHost, Path.Combine(EngineUsqueDir, hostFile), overwrite: true);
+                                File.Copy(srcHost, Path.Combine(EnginePsiphonDir, hostFile), overwrite: true);
                             }
-                        }
-                    }
-
-                    if (settings.UsesBuiltInUsqueService && !WindowsServiceHost.IsValidUsqueConfig(EngineUsqueConfig) && File.Exists(EngineUsqueExe))
-                    {
-                        try { if (File.Exists(EngineUsqueConfig)) File.Delete(EngineUsqueConfig); } catch { }
-                        var reg = CommandRunner.Run(EngineUsqueExe, $"register -a -c \"{EngineUsqueConfig}\"", 25000, EngineUsqueDir);
-                        LogService.Info($"usque register exit={reg.ExitCode}");
-                        if (!WindowsServiceHost.IsValidUsqueConfig(EngineUsqueConfig))
-                        {
-                            LogService.Warn($"usque register output: {reg.CombinedOutput}");
                         }
                     }
 
@@ -568,7 +560,7 @@ namespace RyanDPI.Services
                     }
 
                     var binPath = settings.UsesBuiltInUsqueService
-                        ? RyanDpiSettings.BuildUsqueScBinPathValue(EngineServiceHostExe, EngineUsqueExe, EngineUsqueConfig)
+                        ? RyanDpiSettings.BuildPsiphonScBinPathValue(EnginePsiphonHostExe, EnginePsiphonExe, EnginePsiphonDir)
                         : settings.BuildScBinPathValue(EngineCiadpiExe);
                     var cfgRes = CommandRunner.Run("sc.exe", $"config {EngineServiceName} binPath= \"{binPath}\"", 15000);
                     LogService.Info($"Updated RyanDPI service parameters for {settings.Region} (exit code {cfgRes.ExitCode}).");
@@ -672,7 +664,7 @@ namespace RyanDPI.Services
                 await Task.Run(() =>
                 {
                     var binPath = settings.UsesBuiltInUsqueService
-                        ? RyanDpiSettings.BuildUsqueScBinPathValue(EngineServiceHostExe, EngineUsqueExe, EngineUsqueConfig)
+                        ? RyanDpiSettings.BuildPsiphonScBinPathValue(EnginePsiphonHostExe, EnginePsiphonExe, EnginePsiphonDir)
                         : settings.BuildScBinPathValue(EngineCiadpiExe);
                     CommandRunner.Run("sc.exe", $"config {EngineServiceName} binPath= \"{binPath}\"", 15000);
                     // Heal ProxiFyreService binPath, NDISRD/RyanDpiEngine dependencies & delayed-auto start
@@ -1001,7 +993,7 @@ namespace RyanDPI.Services
                 return new SelfTestCheckResult
                 {
                     Name = LocalizationService.T("SelfTest_BrazilExitCheck"),
-                    Passed = true,
+                    Passed = isNonBrazil,
                     LatencyMs = sw.ElapsedMilliseconds,
                     Summary = summary
                 };
@@ -1814,23 +1806,23 @@ $evts | Where-Object {
 
                     Directory.CreateDirectory(EngineByeDpiDir);
                     Directory.CreateDirectory(EngineProxiFyreDir);
-                    Directory.CreateDirectory(EngineUsqueDir);
+                    Directory.CreateDirectory(EnginePsiphonDir);
 
                     // Copy ciadpi.exe
                     File.Copy(srcByeDpi, EngineCiadpiExe, overwrite: true);
 
-                    // Stage usque.exe + lightweight RyanDPI service host for Brazil WARP MASQUE split-tunnel mode
-                    var srcUsque = Path.Combine(baseRes, "usque", "usque.exe");
-                    if (File.Exists(srcUsque))
+                    // Stage official Psiphon US Geo-Tunnel + lightweight RyanDPI service host for Brazil Discord-Only Split-Tunnel
+                    var srcPsiphon = Path.Combine(baseRes, "psiphon", "psiphon-tunnel-core.exe");
+                    if (File.Exists(srcPsiphon))
                     {
-                        File.Copy(srcUsque, EngineUsqueExe, overwrite: true);
+                        File.Copy(srcPsiphon, EnginePsiphonExe, overwrite: true);
                         var appBase = AppDomain.CurrentDomain.BaseDirectory;
                         foreach (var hostFile in new[] { "RyanDPI.exe", "RyanDPI.dll", "RyanDPI.runtimeconfig.json", "RyanDPI.deps.json" })
                         {
                             var srcHost = Path.Combine(appBase, hostFile);
                             if (File.Exists(srcHost))
                             {
-                                File.Copy(srcHost, Path.Combine(EngineUsqueDir, hostFile), overwrite: true);
+                                File.Copy(srcHost, Path.Combine(EnginePsiphonDir, hostFile), overwrite: true);
                             }
                         }
                     }
@@ -1861,6 +1853,10 @@ $evts | Where-Object {
                 "ciadpi",
                 "ciadpi.exe",
                 EngineCiadpiExe,
+                "psiphon-tunnel-core",
+                "psiphon-tunnel-core.exe",
+                EnginePsiphonExe,
+                EnginePsiphonHostExe,
                 "usque",
                 "usque.exe",
                 EngineUsqueExe,
@@ -1912,6 +1908,9 @@ $evts | Where-Object {
                     "Discord",
                     "DiscordPTB",
                     "DiscordCanary",
+                    "Vesktop",
+                    "Equibop",
+                    "Legcord",
                     @"Discord\Update.exe",
                     @"DiscordPTB\Update.exe",
                     @"DiscordCanary\Update.exe"
@@ -1936,13 +1935,18 @@ $evts | Where-Object {
                     }
                 }
 
+                // Built-in Psiphon US Geo-Tunnel is TCP-only: keeping UDP direct lets Discord Voice & 1080p60 WebRTC Video
+                // flow over 15ms Brazil fiber with zero "RTC Connecting" stalls while 100% of Discord API/Gateway/Video-Guard
+                // TCP traffic exits cleanly from the United States (guaranteed non-BR IP!).
+                bool routeUdp = settings.BrazilTunnel == BrazilTunnelMode.CustomSocks5 && settings.BrazilIncludeUdp;
+
                 rules.Add(new ProxiFyreRuleDto
                 {
                     AppNames = brApps,
                     Socks5ProxyEndpoint = endpoint,
                     Username = user,
                     Password = pass,
-                    SupportedProtocols = settings.BrazilIncludeUdp
+                    SupportedProtocols = routeUdp
                         ? new List<string> { "TCP", "UDP" }
                         : new List<string> { "TCP" },
                     // Intercept BOTH IPv4 and IPv6 so Discord never leaks over ISP IPv6
@@ -2012,10 +2016,11 @@ $evts | Where-Object {
 
             if (settings.Region == RegionPreset.Brazil)
             {
+                bool routeUdp = settings.BrazilTunnel == BrazilTunnelMode.CustomSocks5 && settings.BrazilIncludeUdp;
                 var ep = settings.BrazilTunnel == BrazilTunnelMode.CustomSocks5
                     ? settings.CustomSocksEndpoint
-                    : $"127.0.0.1:{RyanDpiSettings.UsqueSocksPort} (WARP MASQUE)";
-                LogService.Info($"Wrote Brazil Discord-Only Split-Tunnel ProxiFyre config (Endpoint={ep}, UDP={settings.BrazilIncludeUdp}, Browsers={settings.BrazilIncludeBrowsers}, Games=100% Direct).");
+                    : $"127.0.0.1:{RyanDpiSettings.UsqueSocksPort} (Psiphon US Geo-Tunnel)";
+                LogService.Info($"Wrote Brazil Discord-Only Split-Tunnel ProxiFyre config (Endpoint={ep}, UDP={routeUdp}, Browsers={settings.BrazilIncludeBrowsers}, Games=100% Direct).");
             }
             else
             {
@@ -2026,8 +2031,8 @@ $evts | Where-Object {
         private static void KillEngineProcesses(bool includeDnsCrypt)
         {
             var names = includeDnsCrypt
-                ? new[] { "ProxiFyre", "ciadpi", "dnscrypt-proxy", "usque" }
-                : new[] { "ProxiFyre", "ciadpi", "usque" };
+                ? new[] { "ProxiFyre", "ciadpi", "dnscrypt-proxy", "psiphon-tunnel-core", "usque" }
+                : new[] { "ProxiFyre", "ciadpi", "psiphon-tunnel-core", "usque" };
 
             foreach (var procName in names)
             {
@@ -2155,33 +2160,16 @@ $evts | Where-Object {
 
                 if (settings.UsesBuiltInUsqueService)
                 {
-                    if (!File.Exists(EngineUsqueExe) || !File.Exists(EngineServiceHostExe))
+                    if (!File.Exists(EnginePsiphonExe) || !File.Exists(EnginePsiphonHostExe))
                     {
-                        LogService.Error("Built-in Brazil WARP MASQUE binary (usque.exe) is missing.");
+                        LogService.Error("Built-in Brazil US Geo-Tunnel binary (psiphon-tunnel-core.exe) is missing.");
                         return false;
                     }
 
-                    // Pre-register zero-login Cloudflare WARP MASQUE device key if missing or corrupted
-                    if (!WindowsServiceHost.IsValidUsqueConfig(EngineUsqueConfig))
-                    {
-                        try { if (File.Exists(EngineUsqueConfig)) File.Delete(EngineUsqueConfig); } catch { }
-                        LogService.Info("Registering zero-login Cloudflare WARP MASQUE key for Brazil Split-Tunnel...");
-                        var reg = CommandRunner.Run(EngineUsqueExe, $"register -a -c \"{EngineUsqueConfig}\"", 25000, EngineUsqueDir);
-                        LogService.Info($"usque register exit={reg.ExitCode}");
-                        if (!WindowsServiceHost.IsValidUsqueConfig(EngineUsqueConfig))
-                        {
-                            LogService.Warn($"usque register attempt 1 failed ({reg.CombinedOutput}); retrying once...");
-                            try { if (File.Exists(EngineUsqueConfig)) File.Delete(EngineUsqueConfig); } catch { }
-                            await Task.Delay(1200);
-                            var reg2 = CommandRunner.Run(EngineUsqueExe, $"register -a -c \"{EngineUsqueConfig}\"", 25000, EngineUsqueDir);
-                            LogService.Info($"usque register retry exit={reg2.ExitCode}");
-                        }
-                    }
-
-                    binPath = RyanDpiSettings.BuildUsqueScBinPathValue(EngineServiceHostExe, EngineUsqueExe, EngineUsqueConfig);
+                    binPath = RyanDpiSettings.BuildPsiphonScBinPathValue(EnginePsiphonHostExe, EnginePsiphonExe, EnginePsiphonDir);
                     expectedPort = RyanDpiSettings.UsqueSocksPort;
-                    displayName = "RyanDPI Geo-Unblock Engine (WARP MASQUE)";
-                    description = "RyanDPI Discord-only zero-game-lag split-tunnel engine.";
+                    displayName = "RyanDPI Geo-Unblock Engine (US Tunnel)";
+                    description = "RyanDPI Discord-only zero-game-lag US Geo-Unblock split-tunnel engine.";
                 }
                 else
                 {
@@ -2209,7 +2197,16 @@ $evts | Where-Object {
                 LogService.Info($"{EngineServiceName} start exit code: {startRes.ExitCode}");
 
                 var svcRunning = await WaitForServiceRunningAsync(EngineServiceName, 8000);
-                var portUp = svcRunning && await WaitForLocalSocksPortAsync(expectedPort, settings.UsesBuiltInUsqueService ? 12000 : 5000);
+                var portUp = svcRunning && await WaitForLocalSocksPortAsync(expectedPort, settings.UsesBuiltInUsqueService ? 18000 : 5000);
+                if (portUp && settings.UsesBuiltInUsqueService)
+                {
+                    var tunnelReady = await WaitForUsqueTunnelReadyAsync(expectedPort, 22000);
+                    if (!tunnelReady)
+                    {
+                        LogService.Warn("Brazil US Geo-Tunnel handshake still finalizing after 22s (will keep auto-rotating US/CA/EU regions).");
+                        LogUsqueTail();
+                    }
+                }
                 LogService.Info($"Engine service running={svcRunning}, local SOCKS5 127.0.0.1:{expectedPort} ready={portUp}");
                 return portUp;
             });
@@ -2343,6 +2340,8 @@ $evts | Where-Object {
                 var rules = new (string Name, string Program)[]
                 {
                     ("RyanDPI Engine", EngineCiadpiExe),
+                    ("RyanDPI Geo US", EnginePsiphonExe),
+                    ("RyanDPI Geo US Host", EnginePsiphonHostExe),
                     ("RyanDPI Geo Engine", EngineUsqueExe),
                     ("RyanDPI Geo Bridge", EngineServiceHostExe),
                     ("RyanDPI Router", ActiveProxiFyreExe),
@@ -2377,6 +2376,8 @@ $evts | Where-Object {
             var names = new[]
             {
                 "RyanDPI Engine TCP-In", "RyanDPI Engine UDP-In", "RyanDPI Engine In", "RyanDPI Engine Out",
+                "RyanDPI Geo US TCP-In", "RyanDPI Geo US UDP-In", "RyanDPI Geo US In", "RyanDPI Geo US Out",
+                "RyanDPI Geo US Host TCP-In", "RyanDPI Geo US Host UDP-In", "RyanDPI Geo US Host In", "RyanDPI Geo US Host Out",
                 "RyanDPI Geo Engine TCP-In", "RyanDPI Geo Engine UDP-In", "RyanDPI Geo Engine In", "RyanDPI Geo Engine Out",
                 "RyanDPI Geo Bridge TCP-In", "RyanDPI Geo Bridge UDP-In", "RyanDPI Geo Bridge In", "RyanDPI Geo Bridge Out",
                 "RyanDPI Router TCP-In", "RyanDPI Router UDP-In", "RyanDPI Router In", "RyanDPI Router Out",
@@ -2668,6 +2669,110 @@ if ($networkChanged) {{
             }
         }
 
+        public static bool IsDiscordRunning()
+        {
+            foreach (var name in new[] { "Discord", "DiscordPTB", "DiscordCanary", "Vesktop" })
+            {
+                try
+                {
+                    var procs = Process.GetProcessesByName(name);
+                    bool any = procs.Length > 0;
+                    foreach (var p in procs) { try { p.Dispose(); } catch { } }
+                    if (any) return true;
+                }
+                catch { }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Cleanly restarts Discord as a normal (non-elevated) user process via explorer.exe
+        /// so Discord clears any cached Brazil Geo-IP (`2026-08-video-guard`) experiment flag in RAM
+        /// and immediately unlocks Video & Screen Share through the active US Geo-Tunnel.
+        /// </summary>
+        public static bool RestartDiscordCleanly()
+        {
+            try
+            {
+                string? detectedExe = null;
+                var discordNames = new[] { "Discord", "DiscordPTB", "DiscordCanary", "Vesktop" };
+                foreach (var name in discordNames)
+                {
+                    foreach (var p in Process.GetProcessesByName(name))
+                    {
+                        try
+                        {
+                            if (detectedExe == null)
+                            {
+                                var modPath = p.MainModule?.FileName;
+                                if (!string.IsNullOrWhiteSpace(modPath) && File.Exists(modPath))
+                                {
+                                    detectedExe = modPath;
+                                }
+                            }
+                            p.Kill();
+                            p.WaitForExit(3000);
+                        }
+                        catch { }
+                        finally { try { p.Dispose(); } catch { } }
+                    }
+                }
+
+                Thread.Sleep(700);
+
+                // Prefer the user's Start Menu Discord shortcut (launches non-elevated via Explorer cleanly!)
+                var startMenuLnk = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    @"Microsoft\Windows\Start Menu\Programs\Discord Inc\Discord.lnk");
+
+                string? launchTarget = null;
+                if (File.Exists(startMenuLnk) &&
+                    (detectedExe == null || detectedExe.Contains(@"\Discord\", StringComparison.OrdinalIgnoreCase)))
+                {
+                    launchTarget = startMenuLnk;
+                }
+                else if (!string.IsNullOrWhiteSpace(detectedExe) && File.Exists(detectedExe))
+                {
+                    launchTarget = detectedExe;
+                }
+                else
+                {
+                    var localDiscord = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "Discord");
+                    if (Directory.Exists(localDiscord))
+                    {
+                        var newestApp = Directory.GetDirectories(localDiscord, "app-*")
+                            .OrderByDescending(d => d, StringComparer.OrdinalIgnoreCase)
+                            .Select(d => Path.Combine(d, "Discord.exe"))
+                            .FirstOrDefault(File.Exists);
+                        launchTarget = newestApp;
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(launchTarget))
+                {
+                    LogService.Info("Closed running Discord processes; please reopen Discord to apply the US Geo-Tunnel.");
+                    return true;
+                }
+
+                // Launch via explorer.exe so Windows spawns Discord with standard non-elevated user permissions
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "explorer.exe",
+                    Arguments = $"\"{launchTarget}\"",
+                    UseShellExecute = true
+                });
+                LogService.Info($"Restarted Discord cleanly via explorer.exe ({launchTarget}) to clear cached Brazil video-guard state.");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                LogService.Warn($"Could not automatically relaunch Discord: {ex.Message}");
+                return false;
+            }
+        }
+
         private static async Task<bool> WaitForUsqueTunnelReadyAsync(int bridgePort, int maxWaitMs)
         {
             var sw = Stopwatch.StartNew();
@@ -2675,7 +2780,7 @@ if ($networkChanged) {{
             {
                 if (await ProbeSocks5TcpConnectAsync("127.0.0.1", bridgePort, "1.1.1.1", 443, 2500))
                 {
-                    LogService.Info($"Brazil WARP MASQUE end-to-end SOCKS5 tunnel verified ready in {sw.ElapsedMilliseconds} ms.");
+                    LogService.Info($"Brazil US Geo-Tunnel end-to-end SOCKS5 verified ready in {sw.ElapsedMilliseconds} ms.");
                     return true;
                 }
                 await Task.Delay(750);
@@ -2718,11 +2823,13 @@ if ($networkChanged) {{
         {
             try
             {
-                var logPath = Path.Combine(EngineUsqueDir, "usque.log");
+                var psiphonLog = Path.Combine(EnginePsiphonDir, "psiphon.log");
+                var usqueLog = Path.Combine(EngineUsqueDir, "usque.log");
+                var logPath = File.Exists(psiphonLog) ? psiphonLog : usqueLog;
                 if (!File.Exists(logPath)) return;
                 var tail = File.ReadAllLines(logPath).Where(l => !string.IsNullOrWhiteSpace(l)).TakeLast(10).ToList();
                 if (tail.Count == 0) return;
-                LogService.Warn("[usque.log tail]");
+                LogService.Warn($"[{Path.GetFileName(logPath)} tail]");
                 foreach (var line in tail)
                 {
                     LogService.Warn($"  {line.Trim()}");

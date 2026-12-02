@@ -16,7 +16,18 @@ namespace RyanDPI
 
         protected override void OnStartup(StartupEventArgs e)
         {
-            // Headless Windows Service mode for Brazil WARP MASQUE split-tunnel engine (no GUI / no mutex)
+            // Headless Windows Service mode for Brazil US Geo-Unblock (Psiphon US) split-tunnel engine (no GUI / no mutex)
+            if (e.Args.Length >= 1 && e.Args[0].Equals("--service-psiphon", StringComparison.OrdinalIgnoreCase))
+            {
+                var psiphonExe = e.Args.Length >= 2 ? e.Args[1] : RyanDpiEngineService.EnginePsiphonExe;
+                var psiphonDir = e.Args.Length >= 3 ? e.Args[2] : RyanDpiEngineService.EnginePsiphonDir;
+                int port = (e.Args.Length >= 4 && int.TryParse(e.Args[3], out var p)) ? p : RyanDpiSettings.UsqueSocksPort;
+                int rc = WindowsServiceHost.RunPsiphonService(psiphonExe, psiphonDir, port);
+                Environment.Exit(rc);
+                return;
+            }
+
+            // Headless Windows Service mode for legacy WARP MASQUE split-tunnel engine (no GUI / no mutex)
             if (e.Args.Length >= 1 && e.Args[0].Equals("--service-usque", StringComparison.OrdinalIgnoreCase))
             {
                 var usqueExe = e.Args.Length >= 2 ? e.Args[1] : RyanDpiEngineService.EngineUsqueExe;

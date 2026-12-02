@@ -4,6 +4,8 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
 
 namespace RyanDPI.Services
 {
@@ -74,6 +76,9 @@ namespace RyanDPI.Services
         private static string _usqueConfigPath = string.Empty;
         private static int _usquePort = 1082;
         private static int _internalUsquePort = 1083;
+        private static bool _runAsPsiphonMode = false;
+        private static string _psiphonExePath = string.Empty;
+        private static string _psiphonDataDir = string.Empty;
         private static Process? _childProcess;
         private static readonly object ChildLock = new();
         private static readonly object LogLock = new();
@@ -82,8 +87,63 @@ namespace RyanDPI.Services
         private static long _lastNetChangeTick = 0;
         private static volatile bool _networkRebindRequested = false;
 
+        private static readonly string[] PsiphonNonBrRegions = { "US", "CA", "GB", "NL", "DE" };
+
+        private const string PsiphonRemoteServerListPublicKey =
+            "MIICIDANBgkqhkiG9w0BAQEFAAOCAg0AMIICCAKCAgEAt7Ls+/39r+T6zNW7GiVpJfzq/xvL9SBH5rIFnk0RXYEYavax3WS6HOD35eTAqn8AniOwiH+DOkvgSKF2caqk/y1dfq47Pdymtwzp9ikpB1C5OfAysXzBiwVJlCdajBKvBZDerV1cMvRzCKvKwRmvDmHgphQQ7WfXIGbRbmmk6opMBh3roE42KcotLFtqp0RRwLtcBRNtCdsrVsjiI1Lqz/lH+T61sGjSjQ3CHMuZYSQJZo/KrvzgQXpkaCTdbObxHqb6/+i1qaVOfEsvjoiyzTxJADvSytVtcTjijhPEV6XskJVHE1Zgl+7rATr/pDQkw6DPCNBS1+Y6fy7GstZALQXwEDN/qhQI9kWkHijT8ns+i1vGg00Mk/6J75arLhqcodWsdeG/M/moWgqQAnlZAGVtJI1OgeF5fsPpXu4kctOfuZlGjVZXQNW34aOzm8r8S0eVZitPlbhcPiR4gT/aSMz/wd8lZlzZYsje/Jr8u/YtlwjjreZrGRmG8KMOzukV3lLmMppXFMvl4bxv6YFEmIuTsOhbLTwFgh7KYNjodLj/LsqRVfwz31PgWQFTEPICV7GCvgVlPRxnofqKSjgTWI4mxDhBpVcATvaoBl1L/6WLbFvBsoAUBItWwctO2xalKxF5szhGm8lccoc5MZr8kfE0uxMgsxz4er68iCID+rsCAQM=";
+
+        public static string BuildPsiphonConfigJson(string dataDir, int port, string egressRegion = "US")
+        {
+            var cfg = new Dictionary<string, object>
+            {
+                ["PropagationChannelId"] = "FFFFFFFFFFFFFFFF",
+                ["SponsorId"] = "FFFFFFFFFFFFFFFF",
+                ["ClientPlatform"] = "Windows",
+                ["ClientVersion"] = "1",
+                ["EgressRegion"] = string.IsNullOrWhiteSpace(egressRegion) ? "US" : egressRegion.Trim().ToUpperInvariant(),
+                ["LocalSocksProxyPort"] = port > 0 ? port : 1082,
+                ["DisableLocalHTTPProxy"] = true,
+                ["EmitDiagnosticNotices"] = false,
+                ["DataRootDirectory"] = dataDir,
+                ["RemoteServerListUrl"] = "https://s3.amazonaws.com//psiphon/web/mjr4-p23r-puwl/server_list_compressed",
+                ["RemoteServerListDownloadFilename"] = Path.Combine(dataDir, "server_list_compressed"),
+                ["RemoteServerListSignaturePublicKey"] = PsiphonRemoteServerListPublicKey,
+                ["EstablishTunnelTimeoutSeconds"] = 35
+            };
+            return JsonSerializer.Serialize(cfg, new JsonSerializerOptions { WriteIndented = true });
+        }
+
+        public static int RunPsiphonService(string psiphonExePath, string dataDir, int port)
+        {
+            _runAsPsiphonMode = true;
+            _psiphonExePath = psiphonExePath;
+            _psiphonDataDir = string.IsNullOrWhiteSpace(dataDir)
+                ? (Path.GetDirectoryName(psiphonExePath) ?? AppDomain.CurrentDomain.BaseDirectory)
+                : dataDir;
+            _usquePort = port > 0 ? port : 1082;
+            _usqueLogPath = Path.Combine(_psiphonDataDir, "psiphon.log");
+
+            _serviceMainRef = ServiceMain;
+            var table = new[]
+            {
+                new SERVICE_TABLE_ENTRY
+                {
+                    lpServiceName = RyanDpiEngineService.EngineServiceName,
+                    lpServiceProc = _serviceMainRef
+                },
+                new SERVICE_TABLE_ENTRY
+                {
+                    lpServiceName = null,
+                    lpServiceProc = null
+                }
+            };
+
+            return StartServiceCtrlDispatcher(table) ? 0 : Marshal.GetLastWin32Error();
+        }
+
         public static int RunUsqueService(string usqueExePath, string configPath, int port)
         {
+            _runAsPsiphonMode = false;
             _usqueExePath = usqueExePath;
             _usqueConfigPath = configPath;
             _usquePort = port > 0 ? port : 1082;
@@ -124,17 +184,22 @@ namespace RyanDPI.Services
             };
             SetServiceStatus(_statusHandle, ref _status);
 
-            try
+            if (!_runAsPsiphonMode)
             {
-                _bridge = new UsqueSocks5Bridge(_usquePort, _internalUsquePort, WriteUsqueLog);
-                _bridge.Start();
-            }
-            catch (Exception ex)
-            {
-                WriteUsqueLog($"[bridge] Failed to start local SOCKS5 UDP-fix bridge on 127.0.0.1:{_usquePort}: {ex.Message}");
+                try
+                {
+                    _bridge = new UsqueSocks5Bridge(_usquePort, _internalUsquePort, WriteUsqueLog);
+                    _bridge.Start();
+                }
+                catch (Exception ex)
+                {
+                    WriteUsqueLog($"[bridge] Failed to start local SOCKS5 UDP-fix bridge on 127.0.0.1:{_usquePort}: {ex.Message}");
+                }
             }
 
-            var workerThread = new Thread(SuperviseUsqueLoop) { IsBackground = true };
+            var workerThread = _runAsPsiphonMode
+                ? new Thread(SupervisePsiphonLoop) { IsBackground = true }
+                : new Thread(SuperviseUsqueLoop) { IsBackground = true };
             workerThread.Start();
 
             NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
@@ -229,6 +294,157 @@ namespace RyanDPI.Services
             if (now - prev >= 2500)
             {
                 _networkRebindRequested = true;
+            }
+        }
+
+        private static void SupervisePsiphonLoop()
+        {
+            var workDir = _psiphonDataDir;
+            Directory.CreateDirectory(workDir);
+            _usqueLogPath = Path.Combine(workDir, "psiphon.log");
+
+            try
+            {
+                if (File.Exists(_usqueLogPath) && new FileInfo(_usqueLogPath).Length > 65536)
+                {
+                    File.Delete(_usqueLogPath);
+                }
+            }
+            catch { }
+
+            WriteUsqueLog($"=== RyanDpiEngine Brazil US Geo-Unblock (Psiphon) started on 127.0.0.1:{_usquePort} ===");
+
+            int regionIndex = 0;
+            int consecutiveFailures = 0;
+
+            while (!StopEvent.IsSet)
+            {
+                try
+                {
+                    if (!File.Exists(_psiphonExePath))
+                    {
+                        WriteUsqueLog($"Missing Psiphon binary: {_psiphonExePath}");
+                        StopEvent.Wait(5000);
+                        continue;
+                    }
+
+                    var region = PsiphonNonBrRegions[regionIndex % PsiphonNonBrRegions.Length];
+                    var cfgPath = Path.Combine(workDir, "psiphon.config");
+                    var cfgJson = BuildPsiphonConfigJson(workDir, _usquePort, region);
+                    // CRITICAL: UTF-8 WITHOUT BOM — Go's json.Unmarshal rejects UTF-8 BOM!
+                    File.WriteAllText(cfgPath, cfgJson, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+
+                    WriteUsqueLog($"Launching Psiphon non-BR tunnel (EgressRegion={region}, SOCKS5=127.0.0.1:{_usquePort})...");
+
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = _psiphonExePath,
+                        Arguments = $"-config \"{cfgPath}\" -dataRootDirectory \"{workDir}\" -formatNotices",
+                        WorkingDirectory = workDir,
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        CreateNoWindow = true
+                    };
+
+                    int connectedFlag = 0;
+                    Process? proc;
+                    lock (ChildLock)
+                    {
+                        if (StopEvent.IsSet) break;
+                        proc = new Process { StartInfo = psi };
+                        void HandleNotice(string? line)
+                        {
+                            if (string.IsNullOrWhiteSpace(line)) return;
+                            if (line.Contains("Tunnels {\"count\":1}", StringComparison.OrdinalIgnoreCase) ||
+                                line.Contains("ConnectedServerRegion", StringComparison.OrdinalIgnoreCase))
+                            {
+                                Interlocked.Exchange(ref connectedFlag, 1);
+                                WriteUsqueLog($"[psiphon] {line}");
+                            }
+                            else if (line.Contains("Error", StringComparison.OrdinalIgnoreCase) ||
+                                     line.Contains("ActiveTunnel", StringComparison.OrdinalIgnoreCase) ||
+                                     line.Contains("ListeningSocksProxyPort", StringComparison.OrdinalIgnoreCase) ||
+                                     line.Contains("EstablishTunnelTimeout", StringComparison.OrdinalIgnoreCase))
+                            {
+                                WriteUsqueLog($"[psiphon] {line}");
+                            }
+                        }
+                        proc.OutputDataReceived += (_, e) => HandleNotice(e.Data);
+                        proc.ErrorDataReceived += (_, e) => HandleNotice(e.Data);
+                        proc.Start();
+                        proc.BeginOutputReadLine();
+                        proc.BeginErrorReadLine();
+                        _childProcess = proc;
+                    }
+
+                    if (proc != null)
+                    {
+                        var startTick = Environment.TickCount64;
+                        bool timedOut = false;
+                        bool restartedForNet = false;
+                        _networkRebindRequested = false;
+
+                        while (!StopEvent.IsSet && !proc.HasExited)
+                        {
+                            StopEvent.Wait(500);
+
+                            if (_networkRebindRequested &&
+                                Environment.TickCount64 - Volatile.Read(ref _lastNetChangeTick) >= 2000 &&
+                                Environment.TickCount64 - startTick >= 4000)
+                            {
+                                _networkRebindRequested = false;
+                                restartedForNet = true;
+                                WriteUsqueLog("Network / VPN route change detected — rebinding Psiphon US tunnel cleanly...");
+                                KillChildProcess();
+                                break;
+                            }
+
+                            if (Volatile.Read(ref connectedFlag) == 0 &&
+                                Environment.TickCount64 - startTick >= 28000)
+                            {
+                                timedOut = true;
+                                WriteUsqueLog($"Psiphon did not establish {region} tunnel within 28s — rotating to next non-Brazil region...");
+                                KillChildProcess();
+                                break;
+                            }
+                        }
+
+                        if (!StopEvent.IsSet)
+                        {
+                            var ranMs = Environment.TickCount64 - startTick;
+                            if (restartedForNet)
+                            {
+                                consecutiveFailures = 0;
+                            }
+                            else if (timedOut || Volatile.Read(ref connectedFlag) == 0)
+                            {
+                                consecutiveFailures++;
+                                regionIndex++;
+                            }
+                            else
+                            {
+                                consecutiveFailures = ranMs > 20000 ? 0 : consecutiveFailures + 1;
+                                if (consecutiveFailures >= 2) regionIndex++;
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    WriteUsqueLog($"Psiphon supervisor error: {ex.Message}");
+                    consecutiveFailures++;
+                    regionIndex++;
+                }
+                finally
+                {
+                    KillChildProcess();
+                }
+
+                if (!StopEvent.IsSet)
+                {
+                    StopEvent.Wait(Math.Min(8000, 1000 + consecutiveFailures * 1000));
+                }
             }
         }
 
