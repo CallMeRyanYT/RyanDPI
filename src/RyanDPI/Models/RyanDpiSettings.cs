@@ -65,23 +65,21 @@ namespace RyanDPI.Models
             "--auto=torst,redirect,ssl_err --oob 1+s --tlsrec 1+s " +
             "--auto=torst,redirect,ssl_err";
 
-        // Russia TSPU-first chain tuned for BOTH Discord (proven v3.1.6 --split 2 --disorder -1+s --tlsrec 1+s)
+        // Russia TSPU-first chain tuned for BOTH zero-breakage app launches (Discord/Steam/Telegram/browsers)
         // AND YouTube video streams (*.googlevideo.com GGC):
-        // - Dedicated --hosts :googlevideo.com fast-track FIRST (zero impact on Discord/Roblox/Instagram!):
-        //   double TLS record split (1+s & -5+se right inside google|video.com) + byte-2 split + disorder +
-        //   3-byte SNI multi-split (4:14:3+s) across the full 35-45 char rr*---sn-*.googlevideo.com hostname,
-        //   with safe OOB + TTL 3 + TTL 7 fallbacks.
-        // - General Russia TSPU chain (--auto=none): restores the exact v3.1.6 Discord-verified stages FIRST
-        //   (--split 2 --disorder -1+s --tlsrec 1+s, --oob 1+s --tlsrec 1+s, --tlsrec 1+s --split 1),
-        //   paired with IPv4+IPv6 ProxiFyre routing and automatic browser QUIC UDP/443 -> TCP/443 fallback!
+        // - Dedicated --hosts :googlevideo.com fast-track FIRST (zero impact on Discord or any other app!).
+        // - General Russia TSPU chain (--auto=none): starts with RFC-clean 0ms --tlsrec 1+s --split 1 --mod-http=h,d
+        //   (NEVER drops TTL=1 packets on fresh app launches / Squirrel Update.exe / Steam / non-blocked servers!),
+        //   then auto-escalates blocked IPs in <2s to --split 2 --disorder -1+s --tlsrec 1+s -> --oob 1+s -> fake-SNI
+        //   and caches the fastest winning stage per-IP for 24h (-u 86400 -L 3)!
         public const string RussiaTspuStrategy =
             "--hosts :googlevideo.com --tlsrec 1+s --tlsrec -5+se --split 2 --disorder 1+s --split 4:14:3+s " +
             "--auto=torst,redirect,ssl_err --hosts :googlevideo.com --split 2 --disoob 1+s --tlsrec -5+se --split 4:14:3+s " +
             "--auto=torst,redirect,ssl_err --hosts :googlevideo.com --fake -1 --ttl 3 --fake-sni www.wikipedia.org --fake-tls-mod=rand --tlsrec -5+se --disorder 1+s --split 4:14:3+s " +
             "--auto=torst,redirect,ssl_err --hosts :googlevideo.com --fake -1 --ttl 7 --fake-sni www.wikipedia.org --fake-tls-mod=rand --tlsrec -5+se --disorder 1+s --split 4:14:3+s " +
-            "--auto=none --split 2 --disorder -1+s --tlsrec 1+s --mod-http=h,d " +
+            "--auto=none --tlsrec 1+s --split 1 --mod-http=h,d " +
+            "--auto=torst,redirect,ssl_err --split 2 --disorder -1+s --tlsrec 1+s --mod-http=h,d " +
             "--auto=torst,redirect,ssl_err --oob 1+s --tlsrec 1+s " +
-            "--auto=torst,redirect,ssl_err --tlsrec 1+s --split 1 --mod-http=h,d " +
             "--auto=torst,redirect,ssl_err --fake -1 --ttl 5 --fake-sni www.wikipedia.org --fake-tls-mod=rand --disorder 3+s --tlsrec -5+se " +
             "--auto=torst,redirect,ssl_err --split 1 --disorder 3+s --tlsrec -5+se --mod-http=h,d " +
             "--auto=torst,redirect,ssl_err";
@@ -169,10 +167,6 @@ namespace RyanDPI.Models
             // -b 65536             : 64 KB socket buffer (saturates 2.5 Gbps while keeping RSS tiny)
             // -u 86400 -T 2 -L 3   : 24h per-IP strategy cache, fast 2s fallback trigger, adaptive sorting
             var baseFlags = $"-i 127.0.0.1 -p {DefaultSocksPort} -c 2048 -b 65536 -u 86400 -T 2 -L 3";
-            if (TunnelUdp)
-            {
-                baseFlags += " -a 3";
-            }
 
             var rawStrategy = Profile switch
             {
@@ -191,6 +185,22 @@ namespace RyanDPI.Models
                 rawStrategy.Replace("\r", " ").Replace("\n", " ")
                     .Split(' ', StringSplitOptions.RemoveEmptyEntries));
 
+            // Attach UDP fake (-a 1) to the general (--auto=none) group so Discord Voice UDP actually matches
+            // instead of being trapped inside Group 0 (--hosts :googlevideo.com)!
+            if (TunnelUdp && !sanitized.Contains(" -a ") && !sanitized.StartsWith("-a "))
+            {
+                const string autoNoneToken = "--auto=none ";
+                int idx = sanitized.IndexOf(autoNoneToken, StringComparison.Ordinal);
+                if (idx >= 0)
+                {
+                    sanitized = sanitized.Insert(idx + autoNoneToken.Length, "-a 1 ");
+                }
+                else
+                {
+                    baseFlags += " -a 1";
+                }
+            }
+
             return $"{baseFlags} {sanitized}";
         }
 
@@ -208,9 +218,9 @@ namespace RyanDPI.Models
             return $"\\\"{hostExePath}\\\" --service-usque \\\"{usqueExePath}\\\" \\\"{usqueConfigPath}\\\" {UsqueSocksPort}";
         }
 
-        public static string BuildPsiphonScBinPathValue(string hostExePath, string psiphonExePath, string psiphonDataDir)
+        public static string BuildPsiphonScBinPathValue(string hostExePath, string psiphonExePath, string usqueExePath, string psiphonDataDir)
         {
-            return $"\\\"{hostExePath}\\\" --service-psiphon \\\"{psiphonExePath}\\\" \\\"{psiphonDataDir}\\\" {UsqueSocksPort}";
+            return $"\\\"{hostExePath}\\\" --service-psiphon \\\"{psiphonExePath}\\\" \\\"{usqueExePath}\\\" \\\"{psiphonDataDir}\\\" {UsqueSocksPort}";
         }
 
         public static RyanDpiSettings Load()

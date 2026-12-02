@@ -14,9 +14,11 @@
     <AssemblyDescription>RyanDPI Unbound — Global zero-lag DPI bypass &amp; split-tunnel unblocker</AssemblyDescription>
     <AssemblyProduct>RyanDPI Unbound</AssemblyProduct>
     <AssemblyCompany>RyanDPI</AssemblyCompany>
-    <AssemblyVersion>3.2.1.0</AssemblyVersion>
-    <FileVersion>3.2.1.0</FileVersion>
-    <InformationalVersion>3.2.1</InformationalVersion>
+    <AssemblyVersion>3.2.2.0</AssemblyVersion>
+    <FileVersion>3.2.2.0</FileVersion>
+    <InformationalVersion>3.2.2</InformationalVersion>
+    <StartupObject>RyanDPI.Program</StartupObject>
+    <EnableDefaultApplicationDefinition>false</EnableDefaultApplicationDefinition>
     <PublishTrimmed>false</PublishTrimmed>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <DebugType>none</DebugType>

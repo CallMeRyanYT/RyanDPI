@@ -1,22 +1,22 @@
-# RyanDPI v3.2.1 — Unbound
+# RyanDPI v3.2.2 — Unbound
 
 **English** | [Türkçe](README.tr.md) | [Português (Brasil)](README.pt-BR.md) | [Русский](README.ru.md) | [فارسی](README.fa.md) | [Bahasa Indonesia](README.id.md) | [简体中文](README.zh.md) | [العربية](README.ar.md)
 
 **RyanDPI — Unbound** is a sleek, one-click **Windows, Android & iOS (iPhone / iPad)** global zero-lag DPI bypass & Discord split-tunnel tool built to unlock **Discord, Discord Screen Sharing & Video, Roblox, Roblox Studio, YouTube (Web + HD Video Streams), Instagram, Wattpad, and every blocked website/app worldwide** — **without increasing your gaming ping or cutting your internet speed**.
 
-With **v3.2.1 — Unbound**, RyanDPI upgrades **Brazil Discord Mode** to a built-in **guaranteed US Geo-Tunnel (`psiphon-tunnel-core`)** (TCP-only for Discord so Voice/1080p60 Video UDP & all games stay 100% direct at 0ms lag, plus 1-click Discord restart to clear cached `BR` video-guard), and overhauls **Android** with a **zero-lag non-blocking NIO SOCKS5 gateway** + zero-IPC background mode that slashes phone CPU usage and eliminates UI stutter. It also includes **native iOS / iPhone support**, **Russia YouTube HD video (`*.googlevideo.com`)** + **IPv4/IPv6 dual-stack**, and **8 built-in languages**.
+With **v3.2.2 — Unbound**, RyanDPI upgrades **Brazil Discord Mode** to a built-in **guaranteed US WARP MASQUE over Psiphon (`Full TCP + UDP + IPv4 + IPv6`)** engine with a pure headless Windows Service host (fixing Discord's HTTP/3 QUIC `UDP/443`, IPv6, and WebRTC video leaks so **Go Live / Screen Share & Camera** work reliably while **100% of games stay direct on Brazil fiber at 0ms lag**), fixes **Russia TSPU cold-launch / app-reopen hangs** via a **2-rule ProxiFyre engine** (Discord TCP+UDP, all other apps TCP-only) + **IPv4-locked encrypted DNS** + zero-breakage Stage 1, and includes the **Android zero-lag non-blocking NIO engine**, **native iOS / iPhone support**, and **8 built-in languages**.
 
 ---
 
-## Download & Quick Start (`v3.2.1 — Unbound`)
+## Download & Quick Start (`v3.2.2 — Unbound`)
 
-[![Download Windows Setup](https://img.shields.io/badge/Download-Windows%20Setup%20(.exe)-FF1E3C?style=for-the-badge&logo=windows)](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.1/RyanDPI-Setup-Windows-3.2.1.exe)
-[![Download Portable ZIP](https://img.shields.io/badge/Download-Windows%20Portable%20(.zip)-111116?style=for-the-badge&logo=windows)](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.1/RyanDPI-Portable-Windows-3.2.1.zip)
-[![Download Android APK](https://img.shields.io/badge/Download-Android%20APK%20(v3.2.1)-00C853?style=for-the-badge&logo=android&logoColor=white)](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.1/RyanDPI-Android-3.2.1.apk)
+[![Download Windows Setup](https://img.shields.io/badge/Download-Windows%20Setup%20(.exe)-FF1E3C?style=for-the-badge&logo=windows)](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.2/RyanDPI-Setup-Windows-3.2.2.exe)
+[![Download Portable ZIP](https://img.shields.io/badge/Download-Windows%20Portable%20(.zip)-111116?style=for-the-badge&logo=windows)](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.2/RyanDPI-Portable-Windows-3.2.2.zip)
+[![Download Android APK](https://img.shields.io/badge/Download-Android%20APK%20(v3.2.1)-00C853?style=for-the-badge&logo=android&logoColor=white)](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.2/RyanDPI-Android-3.2.1.apk)
 
-[![Download iOS Full VPN IPA](https://img.shields.io/badge/Download-iOS%20Full%20VPN%20(.ipa)-007AFF?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.1/RyanDPI-iOS-3.2.0.ipa)
-[![Download iOS Free Apple ID IPA](https://img.shields.io/badge/Download-iOS%20Free%20Apple%20ID%20(.ipa)-5856D6?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.1/RyanDPI-iOS-FreeAppleID-3.2.0.ipa)
-[![Download iOS Encrypted DNS Profile](https://img.shields.io/badge/Download-iOS%20Encrypted%20DNS%20(.mobileconfig)-00B8D4?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.1/RyanDPI-iOS-EncryptedDNS.mobileconfig)
+[![Download iOS Full VPN IPA](https://img.shields.io/badge/Download-iOS%20Full%20VPN%20(.ipa)-007AFF?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.2/RyanDPI-iOS-3.2.0.ipa)
+[![Download iOS Free Apple ID IPA](https://img.shields.io/badge/Download-iOS%20Free%20Apple%20ID%20(.ipa)-5856D6?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.2/RyanDPI-iOS-FreeAppleID-3.2.0.ipa)
+[![Download iOS Encrypted DNS Profile](https://img.shields.io/badge/Download-iOS%20Encrypted%20DNS%20(.mobileconfig)-00B8D4?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.2/RyanDPI-iOS-EncryptedDNS.mobileconfig)
 
 ---
 
@@ -28,10 +28,10 @@ On first startup (or anytime via the top-bar **Region Pill**), choose the mode t
 | :--- | :--- | :--- |
 | **Universal Global** *(Recommended)* | Turkey, Russia, Iran, Indonesia, Egypt/MENA & any DPI-censored ISP worldwide | Dedicated `googlevideo.com` YouTube video fast-track + zero-retransmit Stage 1 (`--tlsrec 1+s`) auto-escalating across strict ISPs with 24h per-IP caching + Encrypted DNS + IPv4/IPv6 routing. **Not a remote VPN — full native speed!** |
 | **Turkey — BTK Zero-Lag** | Discord, Roblox, Roblox Studio, Wattpad & all BTK-blocked sites | Zero-retransmit TLS splitting + Encrypted DNS (defeats Türk Telekom / Superonline / Vodafone / Turkcell UDP/53 blocks). Gaming UDP stays 100% direct at 0ms added ping. |
-| **Russia — TSPU Full Unblock** | YouTube (**Web + HD Videos `googlevideo.com`**), Discord (+ Voice), Instagram & Roblox | Dedicated `--hosts :googlevideo.com` double TLS-record split (`1+s` + `-5+se` right through `google\|video.com`) + 3-byte SNI chop + proven Discord `--split 2 --disorder -1+s --tlsrec 1+s` chain + automatic QUIC `UDP/443 → TCP/443` fallback + IPv4/IPv6 interception! |
-| **Brazil — Discord Screen Share & Video** | Restoring Discord **Go Live / Screen Sharing & Camera** restricted under Brazil's ANPD Geo-IP order | **Discord-Only US Geo-Tunnel (0ms lag in games & Voice!):** Routes **ONLY Discord TCP** (Discord, PTB, Canary, Vesktop, Equibop, Legcord) through a built-in zero-login **US Geo-Tunnel (Psiphon US → CA/GB/NL/DE fallback)** so Discord sees a guaranteed non-Brazil IP while **Discord Voice/Video UDP & all games stay 100% direct** — OR use your own Custom SOCKS5 Proxy. |
+| **Russia — TSPU Full Unblock** | YouTube (**Web + HD Videos `googlevideo.com`**), Discord (+ Voice), Instagram & Roblox | Dedicated `--hosts :googlevideo.com` double TLS-record split (`1+s` + `-5+se` right through `google\|video.com`) + **2-rule ProxiFyre** (Discord TCP+UDP, all other apps TCP-only to prevent UDP FD exhaustion on app reopen) + **IPv4-locked Encrypted DNS** + zero-TTL-drop Stage 1 auto-escalating on blocked IPs! |
+| **Brazil — Discord Screen Share & Video** | Restoring Discord **Go Live / Screen Sharing & Camera** restricted under Brazil's ANPD Geo-IP order | **Discord-Only US WARP MASQUE over Psiphon (0ms lag in games!):** Routes **ONLY Discord (`TCP + UDP + IPv4 + IPv6`)** (Discord, PTB, Canary, Vesktop, Equibop, Legcord, `Discord\Update.exe`) through a built-in zero-login **US WARP MASQUE tunnel bridged over Psiphon US (`US → CA/GB/NL/DE`)** so Discord's API, QUIC `UDP/443`, Voice & 1080p60 Video all exit cleanly in the **United States** while **100% of games stay direct** — OR use your own Custom SOCKS5 Proxy. |
 
-> **Important Note for Brazil Users:** Discord disables Video & Screen Share in Brazil based on your **public Geo-IP** (ANPD `2026-08-video-guard`), not ISP DPI. On Windows, **v3.2.1** routes ONLY Discord TCP through a guaranteed **US Geo-Tunnel** (fixing São Paulo `BR` exits from Anycast WARP) while leaving Discord Voice/Video UDP and all games (`Valorant`, `CS2`, `Roblox`, etc.) 100% direct with 0ms added lag. If Discord was already open in your tray, click **Yes** when RyanDPI offers to restart Discord cleanly so the cached `BR` flag clears immediately.
+> **Important Note for Brazil Users:** Discord disables Video & Screen Share in Brazil based on your **public Geo-IP** (ANPD `2026-08-video-guard`), not ISP DPI. On Windows, **v3.2.2** chains **Cloudflare WARP MASQUE (`usque --http2`) inside Psiphon US** via a pure headless Windows Service host, tunneling **100% of Discord's TCP + UDP + IPv4 + IPv6** (closing HTTP/3 QUIC `UDP/443`, IPv6, and WebRTC `BR` leaks) out of a guaranteed **United States** IP while leaving **all games (`Valorant`, `CS2`, `Roblox`, etc.) and browsers 100% direct with 0ms added lag**. If Discord was already open in your tray, click **Yes** when RyanDPI offers to restart Discord cleanly so the cached `BR` flag clears immediately.
 
 ---
 
@@ -49,13 +49,13 @@ On first startup (or anytime via the top-bar **Region Pill**), choose the mode t
 ## Quick Start
 
 ### Windows (10 & 11 x64)
-1. Download and run **[RyanDPI-Setup-Windows-3.2.1.exe](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.1/RyanDPI-Setup-Windows-3.2.1.exe)** (or extract [RyanDPI-Portable-Windows-3.2.1.zip](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.1/RyanDPI-Portable-Windows-3.2.1.zip) and run `RyanDPI.exe`).
+1. Download and run **[RyanDPI-Setup-Windows-3.2.2.exe](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.2/RyanDPI-Setup-Windows-3.2.2.exe)** (or extract [RyanDPI-Portable-Windows-3.2.2.zip](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.2/RyanDPI-Portable-Windows-3.2.2.zip) and run `RyanDPI.exe`).
 2. Pick your country mode (**Universal Global**, **Turkey**, **Russia**, or **Brazil**) on first launch — or change it anytime from the top bar.
 3. Click the **Language button (`EN`)** in the top bar to switch to any of the 8 supported languages in 1 click.
 4. Click **"Install & Enable RyanDPI"** and then **"Run Test"** to verify unlocked services and live ping.
 
 ### Android (Android 10–16, No Root Required)
-1. Download **[RyanDPI-Android-3.2.1.apk](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.1/RyanDPI-Android-3.2.1.apk)** on your phone and tap to install *(allow "Install unknown apps" if prompted)*.
+1. Download **[RyanDPI-Android-3.2.1.apk](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.2/RyanDPI-Android-3.2.1.apk)** on your phone and tap to install *(allow "Install unknown apps" if prompted)*.
 2. Pick your region (**Universal Global**, **Turkey**, **Russia**, or **Brazil**), tap **"Connect & Unlock"**, and approve Android's local VPN prompt.
 3. Tap **"Run Test"** to verify unlocked services, exit country, and ping. Add the **RyanDPI Quick Settings Tile** for 1-tap toggling anywhere.
 
@@ -63,14 +63,14 @@ On first startup (or anytime via the top-bar **Region Pill**), choose the mode t
 Pick the option that fits your iPhone:
 
 1. **Option 1 — Full System-Wide VPN (`RyanDPI-iOS-3.2.0.ipa`)** *(Best — unlocks Discord, YouTube, Roblox & ALL apps on Wi-Fi + 5G)*
-   - Download **[RyanDPI-iOS-3.2.0.ipa](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.1/RyanDPI-iOS-3.2.0.ipa)** and install via **TrollStore**, **ESign / Feather / KravaSign / MapleSign**, or **Xcode / Sideloadly** with an Apple Developer certificate (which supports Apple's `NetworkExtension` entitlement).
+   - Download **[RyanDPI-iOS-3.2.0.ipa](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.2/RyanDPI-iOS-3.2.0.ipa)** and install via **TrollStore**, **ESign / Feather / KravaSign / MapleSign**, or **Xcode / Sideloadly** with an Apple Developer certificate (which supports Apple's `NetworkExtension` entitlement).
    - Open **RyanDPI**, select your region, tap the power orb, and approve the local VPN prompt.
 2. **Option 2 — Free Apple ID Sideload (`RyanDPI-iOS-FreeAppleID-3.2.0.ipa`)** *(Works with ANY Free Apple ID via AltStore / SideStore / Sideloadly!)*
    - Apple blocks `NetworkExtension` on free 7-day signing certificates, so this edition runs the exact same native `ciadpi` + Encrypted DoH engine as a local HTTP/HTTPS & SOCKS5 proxy inside the app.
-   - Install **[RyanDPI-iOS-FreeAppleID-3.2.0.ipa](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.1/RyanDPI-iOS-FreeAppleID-3.2.0.ipa)** with AltStore, SideStore, or Sideloadly.
+   - Install **[RyanDPI-iOS-FreeAppleID-3.2.0.ipa](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.2/RyanDPI-iOS-FreeAppleID-3.2.0.ipa)** with AltStore, SideStore, or Sideloadly.
    - Open **RyanDPI**, tap **Connect**, then set **Settings → Wi-Fi → (i) → Configure Proxy → Manual → Server: `127.0.0.1`, Port: `8080`**.
 3. **Option 3 — 10-Second Zero-Sideload Encrypted DNS (`RyanDPI-iOS-EncryptedDNS.mobileconfig`)** *(No PC, no sideloading, works on every iPhone!)*
-   - Open **[RyanDPI-iOS-EncryptedDNS.mobileconfig](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.1/RyanDPI-iOS-EncryptedDNS.mobileconfig)** directly in Safari on your iPhone, tap **Allow**, then go to **Settings → General → VPN & Device Management → RyanDPI Encrypted DNS → Install**.
+   - Open **[RyanDPI-iOS-EncryptedDNS.mobileconfig](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.2/RyanDPI-iOS-EncryptedDNS.mobileconfig)** directly in Safari on your iPhone, tap **Allow**, then go to **Settings → General → VPN & Device Management → RyanDPI Encrypted DNS → Install**.
 
 ---
 

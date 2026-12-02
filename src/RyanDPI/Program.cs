@@ -1,0 +1,50 @@
+using System;
+using RyanDPI.Models;
+using RyanDPI.Services;
+
+namespace RyanDPI
+{
+    internal static class Program
+    {
+        [STAThread]
+        public static int Main(string[] args)
+        {
+            // Pure headless Windows Service entry points BEFORE touching WPF/XAML/DirectX/Fonts.
+            // Guarantees instant, zero-crash startup in Windows Session 0 (LocalSystem).
+            if (args.Length >= 1 && args[0].Equals("--service-psiphon", StringComparison.OrdinalIgnoreCase))
+            {
+                // Supports both 5-arg v3.2.2 form (--service-psiphon <psiphonExe> <usqueExe> <dataDir> <port>)
+                // and legacy 4-arg v3.2.1 form (--service-psiphon <psiphonExe> <dataDir> <port>).
+                string psiphonExe = args.Length >= 2 ? args[1] : RyanDpiEngineService.EnginePsiphonExe;
+                string usqueExe;
+                string dataDir;
+                int port;
+                if (args.Length >= 5)
+                {
+                    usqueExe = args[2];
+                    dataDir = args[3];
+                    port = int.TryParse(args[4], out var p5) ? p5 : RyanDpiSettings.UsqueSocksPort;
+                }
+                else
+                {
+                    usqueExe = RyanDpiEngineService.EnginePsiphonUsqueExe;
+                    dataDir = args.Length >= 3 ? args[2] : RyanDpiEngineService.EnginePsiphonDir;
+                    port = (args.Length >= 4 && int.TryParse(args[3], out var p4)) ? p4 : RyanDpiSettings.UsqueSocksPort;
+                }
+                return WindowsServiceHost.RunPsiphonService(psiphonExe, usqueExe, dataDir, port);
+            }
+
+            if (args.Length >= 1 && args[0].Equals("--service-usque", StringComparison.OrdinalIgnoreCase))
+            {
+                var usqueExe = args.Length >= 2 ? args[1] : RyanDpiEngineService.EngineUsqueExe;
+                var usqueCfg = args.Length >= 3 ? args[2] : RyanDpiEngineService.EngineUsqueConfig;
+                int port = (args.Length >= 4 && int.TryParse(args[3], out var p)) ? p : RyanDpiSettings.UsqueSocksPort;
+                return WindowsServiceHost.RunUsqueService(usqueExe, usqueCfg, port);
+            }
+
+            var app = new App();
+            app.InitializeComponent();
+            return app.Run();
+        }
+    }
+}

@@ -413,10 +413,10 @@ netprobe_address = '1.1.1.1:53'
 
 
 ## Immediately respond to IPv6-related queries with an empty response
-## This makes things faster when there is no IPv6 connectivity, but can
-## also cause reliability issues with some stub resolvers.
+## Keeps 100% of blocked domains (YouTube/googlevideo, Discord, Roblox) on fast IPv4 through ProxiFyre+ciadpi
+## and prevents IPv6 leaks or IPv6 proxy startup hangs on dual-stack ISPs.
 
-block_ipv6 = false
+block_ipv6 = true
 
 
 ## Immediately respond to A and AAAA queries for host names without a domain name

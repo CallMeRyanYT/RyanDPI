@@ -16,13 +16,15 @@ namespace RyanDPI
 
         protected override void OnStartup(StartupEventArgs e)
         {
-            // Headless Windows Service mode for Brazil US Geo-Unblock (Psiphon US) split-tunnel engine (no GUI / no mutex)
+            // Fallback service dispatch (Program.Main already handles headless Session 0 before WPF loads)
             if (e.Args.Length >= 1 && e.Args[0].Equals("--service-psiphon", StringComparison.OrdinalIgnoreCase))
             {
                 var psiphonExe = e.Args.Length >= 2 ? e.Args[1] : RyanDpiEngineService.EnginePsiphonExe;
-                var psiphonDir = e.Args.Length >= 3 ? e.Args[2] : RyanDpiEngineService.EnginePsiphonDir;
-                int port = (e.Args.Length >= 4 && int.TryParse(e.Args[3], out var p)) ? p : RyanDpiSettings.UsqueSocksPort;
-                int rc = WindowsServiceHost.RunPsiphonService(psiphonExe, psiphonDir, port);
+                var usqueExe = e.Args.Length >= 5 ? e.Args[2] : RyanDpiEngineService.EnginePsiphonUsqueExe;
+                var psiphonDir = e.Args.Length >= 5 ? e.Args[3] : (e.Args.Length >= 3 ? e.Args[2] : RyanDpiEngineService.EnginePsiphonDir);
+                int port = (e.Args.Length >= 5 && int.TryParse(e.Args[4], out var p5)) ? p5
+                    : (e.Args.Length >= 4 && int.TryParse(e.Args[3], out var p4)) ? p4 : RyanDpiSettings.UsqueSocksPort;
+                int rc = WindowsServiceHost.RunPsiphonService(psiphonExe, usqueExe, psiphonDir, port);
                 Environment.Exit(rc);
                 return;
             }

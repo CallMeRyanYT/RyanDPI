@@ -6,6 +6,7 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace RyanDPI.Services
 {
@@ -76,16 +77,26 @@ namespace RyanDPI.Services
         private static string _usqueConfigPath = string.Empty;
         private static int _usquePort = 1082;
         private static int _internalUsquePort = 1083;
+        private static int _psiphonSocksPort = 1084;
+        private static int _psiphonH2ForwardPort = 1085;
         private static bool _runAsPsiphonMode = false;
         private static string _psiphonExePath = string.Empty;
+        private static string _psiphonUsqueExePath = string.Empty;
         private static string _psiphonDataDir = string.Empty;
         private static Process? _childProcess;
+        private static Process? _usqueChainProcess;
         private static readonly object ChildLock = new();
+        private static readonly object UsqueChainLock = new();
         private static readonly object LogLock = new();
         private static string _usqueLogPath = string.Empty;
         private static UsqueSocks5Bridge? _bridge;
+        private static PsiphonTcpForwarder? _h2Forwarder;
+        private static readonly ManualResetEventSlim PsiphonConnectedEvent = new(false);
         private static long _lastNetChangeTick = 0;
         private static volatile bool _networkRebindRequested = false;
+
+        private const string CloudflareMasqueH2Ipv4 = "162.159.198.2";
+        private const int CloudflareMasqueH2Port = 443;
 
         private static readonly string[] PsiphonNonBrRegions = { "US", "CA", "GB", "NL", "DE" };
 
@@ -113,14 +124,36 @@ namespace RyanDPI.Services
             return JsonSerializer.Serialize(cfg, new JsonSerializerOptions { WriteIndented = true });
         }
 
-        public static int RunPsiphonService(string psiphonExePath, string dataDir, int port)
+        public static bool PatchUsqueConfigForLocalH2(string configPath)
+        {
+            try
+            {
+                if (!File.Exists(configPath)) return false;
+                var node = JsonNode.Parse(File.ReadAllText(configPath));
+                if (node is not JsonObject obj) return false;
+                obj["endpoint_h2_v4"] = "127.0.0.1";
+                var json = obj.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+                File.WriteAllText(configPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static int RunPsiphonService(string psiphonExePath, string usqueExePath, string dataDir, int port)
         {
             _runAsPsiphonMode = true;
             _psiphonExePath = psiphonExePath;
+            _psiphonUsqueExePath = usqueExePath;
             _psiphonDataDir = string.IsNullOrWhiteSpace(dataDir)
                 ? (Path.GetDirectoryName(psiphonExePath) ?? AppDomain.CurrentDomain.BaseDirectory)
                 : dataDir;
             _usquePort = port > 0 ? port : 1082;
+            _internalUsquePort = _usquePort + 1;
+            _psiphonSocksPort = _usquePort + 2;
+            _psiphonH2ForwardPort = _usquePort + 3;
             _usqueLogPath = Path.Combine(_psiphonDataDir, "psiphon.log");
 
             _serviceMainRef = ServiceMain;
@@ -184,7 +217,9 @@ namespace RyanDPI.Services
             };
             SetServiceStatus(_statusHandle, ref _status);
 
-            if (!_runAsPsiphonMode)
+            bool useUsMasqueChain = _runAsPsiphonMode && !string.IsNullOrWhiteSpace(_psiphonUsqueExePath) && File.Exists(_psiphonUsqueExePath);
+
+            if (!_runAsPsiphonMode || useUsMasqueChain)
             {
                 try
                 {
@@ -197,10 +232,30 @@ namespace RyanDPI.Services
                 }
             }
 
+            if (useUsMasqueChain)
+            {
+                try
+                {
+                    _h2Forwarder = new PsiphonTcpForwarder(_psiphonH2ForwardPort, _psiphonSocksPort, CloudflareMasqueH2Ipv4, CloudflareMasqueH2Port);
+                    _h2Forwarder.Start();
+                }
+                catch (Exception ex)
+                {
+                    WriteUsqueLog($"[h2-fwd] Failed to start Psiphon->Cloudflare MASQUE forwarder on 127.0.0.1:{_psiphonH2ForwardPort}: {ex.Message}");
+                }
+            }
+
             var workerThread = _runAsPsiphonMode
-                ? new Thread(SupervisePsiphonLoop) { IsBackground = true }
+                ? new Thread(() => SupervisePsiphonLoop(useUsMasqueChain)) { IsBackground = true }
                 : new Thread(SuperviseUsqueLoop) { IsBackground = true };
             workerThread.Start();
+
+            Thread? usqueChainThread = null;
+            if (useUsMasqueChain)
+            {
+                usqueChainThread = new Thread(SuperviseUsqueOverPsiphonLoop) { IsBackground = true };
+                usqueChainThread.Start();
+            }
 
             NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
 
@@ -219,8 +274,11 @@ namespace RyanDPI.Services
             SetServiceStatus(_statusHandle, ref _status);
 
             try { _bridge?.Stop(); } catch { }
+            try { _h2Forwarder?.Stop(); } catch { }
+            KillUsqueChainProcess();
             KillChildProcess();
             workerThread.Join(3000);
+            usqueChainThread?.Join(2000);
 
             _status.dwCurrentState = SERVICE_STOPPED;
             _status.dwWaitHint = 0;
@@ -235,6 +293,8 @@ namespace RyanDPI.Services
                 case SERVICE_CONTROL_SHUTDOWN:
                     StopEvent.Set();
                     try { _bridge?.Stop(); } catch { }
+                    try { _h2Forwarder?.Stop(); } catch { }
+                    KillUsqueChainProcess();
                     KillChildProcess();
                     return 0;
                 case SERVICE_CONTROL_INTERROGATE:
@@ -297,7 +357,7 @@ namespace RyanDPI.Services
             }
         }
 
-        private static void SupervisePsiphonLoop()
+        private static void SupervisePsiphonLoop(bool useUsMasqueChain)
         {
             var workDir = _psiphonDataDir;
             Directory.CreateDirectory(workDir);
@@ -312,13 +372,17 @@ namespace RyanDPI.Services
             }
             catch { }
 
-            WriteUsqueLog($"=== RyanDpiEngine Brazil US Geo-Unblock (Psiphon) started on 127.0.0.1:{_usquePort} ===");
+            int activePsiphonPort = useUsMasqueChain ? _psiphonSocksPort : _usquePort;
+            WriteUsqueLog(useUsMasqueChain
+                ? $"=== RyanDpiEngine Brazil Guaranteed US Full TCP+UDP+IPv6 (Psiphon US :{activePsiphonPort} -> H2Fwd :{_psiphonH2ForwardPort} -> WARP MASQUE :{_internalUsquePort} -> Bridge :{_usquePort}) started ==="
+                : $"=== RyanDpiEngine Brazil US Geo-Unblock (Psiphon) started on 127.0.0.1:{activePsiphonPort} ===");
 
             int regionIndex = 0;
             int consecutiveFailures = 0;
 
             while (!StopEvent.IsSet)
             {
+                PsiphonConnectedEvent.Reset();
                 try
                 {
                     if (!File.Exists(_psiphonExePath))
@@ -330,11 +394,11 @@ namespace RyanDPI.Services
 
                     var region = PsiphonNonBrRegions[regionIndex % PsiphonNonBrRegions.Length];
                     var cfgPath = Path.Combine(workDir, "psiphon.config");
-                    var cfgJson = BuildPsiphonConfigJson(workDir, _usquePort, region);
+                    var cfgJson = BuildPsiphonConfigJson(workDir, activePsiphonPort, region);
                     // CRITICAL: UTF-8 WITHOUT BOM — Go's json.Unmarshal rejects UTF-8 BOM!
                     File.WriteAllText(cfgPath, cfgJson, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
 
-                    WriteUsqueLog($"Launching Psiphon non-BR tunnel (EgressRegion={region}, SOCKS5=127.0.0.1:{_usquePort})...");
+                    WriteUsqueLog($"Launching Psiphon non-BR tunnel (EgressRegion={region}, SOCKS5=127.0.0.1:{activePsiphonPort})...");
 
                     var psi = new ProcessStartInfo
                     {
@@ -360,6 +424,7 @@ namespace RyanDPI.Services
                                 line.Contains("ConnectedServerRegion", StringComparison.OrdinalIgnoreCase))
                             {
                                 Interlocked.Exchange(ref connectedFlag, 1);
+                                PsiphonConnectedEvent.Set();
                                 WriteUsqueLog($"[psiphon] {line}");
                             }
                             else if (line.Contains("Error", StringComparison.OrdinalIgnoreCase) ||
@@ -395,7 +460,8 @@ namespace RyanDPI.Services
                             {
                                 _networkRebindRequested = false;
                                 restartedForNet = true;
-                                WriteUsqueLog("Network / VPN route change detected — rebinding Psiphon US tunnel cleanly...");
+                                WriteUsqueLog("Network / VPN route change detected — rebinding Psiphon US + WARP MASQUE chain cleanly...");
+                                KillUsqueChainProcess();
                                 KillChildProcess();
                                 break;
                             }
@@ -438,12 +504,147 @@ namespace RyanDPI.Services
                 }
                 finally
                 {
+                    PsiphonConnectedEvent.Reset();
+                    KillUsqueChainProcess();
                     KillChildProcess();
                 }
 
                 if (!StopEvent.IsSet)
                 {
                     StopEvent.Wait(Math.Min(8000, 1000 + consecutiveFailures * 1000));
+                }
+            }
+        }
+
+        private static void SuperviseUsqueOverPsiphonLoop()
+        {
+            var workDir = _psiphonDataDir;
+            var usqueCfgPath = Path.Combine(workDir, "usque-us.json");
+
+            while (!StopEvent.IsSet)
+            {
+                try
+                {
+                    // Wait until Psiphon US establishes its tunnel before launching usque --http2
+                    while (!StopEvent.IsSet && !PsiphonConnectedEvent.IsSet)
+                    {
+                        StopEvent.Wait(300);
+                    }
+                    if (StopEvent.IsSet) break;
+
+                    if (!IsValidUsqueConfig(usqueCfgPath))
+                    {
+                        WriteUsqueLog("[usque-us] Registering zero-login Cloudflare WARP key for US MASQUE chain...");
+                        RunUsqueRegistrationCustom(_psiphonUsqueExePath, usqueCfgPath, workDir);
+                    }
+
+                    if (!IsValidUsqueConfig(usqueCfgPath))
+                    {
+                        WriteUsqueLog("[usque-us] Registration failed; retrying in 3s...");
+                        StopEvent.Wait(3000);
+                        continue;
+                    }
+
+                    PatchUsqueConfigForLocalH2(usqueCfgPath);
+
+                    WriteUsqueLog($"[usque-us] Launching WARP MASQUE HTTP/2 through Psiphon US (127.0.0.1:{_psiphonH2ForwardPort} -> Cloudflare US, SOCKS5=127.0.0.1:{_internalUsquePort})...");
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = _psiphonUsqueExePath,
+                        Arguments = $"socks -c \"{usqueCfgPath}\" -b 127.0.0.1 -p {_internalUsquePort} -P {_psiphonH2ForwardPort} --http2 --insecure --always-reconnect -k 10s --udp-timeout 180s",
+                        WorkingDirectory = workDir,
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        CreateNoWindow = true
+                    };
+
+                    Process? proc;
+                    lock (UsqueChainLock)
+                    {
+                        if (StopEvent.IsSet) break;
+                        proc = new Process { StartInfo = psi };
+                        proc.OutputDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) WriteUsqueLog($"[usque-us] {e.Data}"); };
+                        proc.ErrorDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) WriteUsqueLog($"[usque-us] {e.Data}"); };
+                        proc.Start();
+                        proc.BeginOutputReadLine();
+                        proc.BeginErrorReadLine();
+                        _usqueChainProcess = proc;
+                    }
+
+                    while (!StopEvent.IsSet && proc != null && !proc.HasExited)
+                    {
+                        StopEvent.Wait(500);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    WriteUsqueLog($"[usque-us] supervisor error: {ex.Message}");
+                }
+                finally
+                {
+                    KillUsqueChainProcess();
+                }
+
+                if (!StopEvent.IsSet)
+                {
+                    StopEvent.Wait(1500);
+                }
+            }
+        }
+
+        private static void RunUsqueRegistrationCustom(string exePath, string cfgPath, string workDir)
+        {
+            try { if (File.Exists(cfgPath)) File.Delete(cfgPath); } catch { }
+            try
+            {
+                var regPsi = new ProcessStartInfo
+                {
+                    FileName = exePath,
+                    Arguments = $"register -a -c \"{cfgPath}\"",
+                    WorkingDirectory = workDir,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                };
+                using var regProc = new Process { StartInfo = regPsi };
+                regProc.OutputDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) WriteUsqueLog($"[usque-reg] {e.Data}"); };
+                regProc.ErrorDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) WriteUsqueLog($"[usque-reg] {e.Data}"); };
+                regProc.Start();
+                regProc.BeginOutputReadLine();
+                regProc.BeginErrorReadLine();
+                if (!regProc.WaitForExit(20000))
+                {
+                    try { regProc.Kill(entireProcessTree: true); } catch { }
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteUsqueLog($"[usque-reg] exception: {ex.Message}");
+            }
+        }
+
+        private static void KillUsqueChainProcess()
+        {
+            lock (UsqueChainLock)
+            {
+                if (_usqueChainProcess != null)
+                {
+                    try
+                    {
+                        if (!_usqueChainProcess.HasExited)
+                        {
+                            _usqueChainProcess.Kill(entireProcessTree: true);
+                            _usqueChainProcess.WaitForExit(2500);
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        try { _usqueChainProcess.Dispose(); } catch { }
+                        _usqueChainProcess = null;
+                    }
                 }
             }
         }
@@ -669,6 +870,115 @@ namespace RyanDPI.Services
                         _childProcess = null;
                     }
                 }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Lightweight local TCP-to-SOCKS5 forwarder that tunnels usque's HTTP/2 MASQUE TLS connection
+    /// through Psiphon US (127.0.0.1:1084 -> 162.159.198.2:443) so Cloudflare WARP enters at a US edge
+    /// (loc=US, warp=on) and exposes a guaranteed US full TCP + UDP + IPv4 + IPv6 SOCKS5 proxy.
+    /// </summary>
+    public sealed class PsiphonTcpForwarder : IDisposable
+    {
+        private readonly int _listenPort;
+        private readonly int _socksPort;
+        private readonly string _targetIpv4;
+        private readonly int _targetPort;
+        private TcpListener? _listener;
+        private CancellationTokenSource? _cts;
+
+        public PsiphonTcpForwarder(int listenPort, int socksPort, string targetIpv4, int targetPort)
+        {
+            _listenPort = listenPort;
+            _socksPort = socksPort;
+            _targetIpv4 = targetIpv4;
+            _targetPort = targetPort;
+        }
+
+        public void Start()
+        {
+            _cts = new CancellationTokenSource();
+            _listener = new TcpListener(IPAddress.Loopback, _listenPort);
+            _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            _listener.Start(64);
+            _ = AcceptLoopAsync(_cts.Token);
+        }
+
+        public void Stop()
+        {
+            try { _cts?.Cancel(); } catch { }
+            try { _listener?.Stop(); } catch { }
+        }
+
+        public void Dispose()
+        {
+            Stop();
+            try { _cts?.Dispose(); } catch { }
+        }
+
+        private async Task AcceptLoopAsync(CancellationToken ct)
+        {
+            while (!ct.IsCancellationRequested && _listener != null)
+            {
+                try
+                {
+                    var client = await _listener.AcceptTcpClientAsync(ct);
+                    client.NoDelay = true;
+                    _ = Task.Run(() => ForwardClientAsync(client, ct), ct);
+                }
+                catch (OperationCanceledException) { break; }
+                catch (ObjectDisposedException) { break; }
+                catch { if (!ct.IsCancellationRequested) await Task.Delay(50, ct).ConfigureAwait(false); }
+            }
+        }
+
+        private async Task ForwardClientAsync(TcpClient client, CancellationToken ct)
+        {
+            using (client)
+            using (var upstream = new TcpClient())
+            {
+                try
+                {
+                    upstream.NoDelay = true;
+                    using var connCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    connCts.CancelAfter(10000);
+                    await upstream.ConnectAsync(IPAddress.Loopback, _socksPort, connCts.Token);
+                    var us = upstream.GetStream();
+
+                    // SOCKS5 No-Auth greeting
+                    await us.WriteAsync(new byte[] { 0x05, 0x01, 0x00 }, connCts.Token);
+                    var greet = new byte[2];
+                    int gn = await us.ReadAsync(greet, connCts.Token);
+                    if (gn < 2 || greet[0] != 0x05 || greet[1] != 0x00) return;
+
+                    // SOCKS5 CONNECT targetIpv4:targetPort
+                    var ipBytes = IPAddress.Parse(_targetIpv4).GetAddressBytes();
+                    var req = new byte[10];
+                    req[0] = 0x05; req[1] = 0x01; req[2] = 0x00; req[3] = 0x01;
+                    Buffer.BlockCopy(ipBytes, 0, req, 4, 4);
+                    req[8] = (byte)(_targetPort >> 8);
+                    req[9] = (byte)(_targetPort & 0xFF);
+                    await us.WriteAsync(req, connCts.Token);
+
+                    var rep = new byte[10];
+                    int rn = await us.ReadAsync(rep, connCts.Token);
+                    if (rn < 2 || rep[0] != 0x05 || rep[1] != 0x00) return;
+
+                    var cs = client.GetStream();
+                    var c2u = Task.Run(async () =>
+                    {
+                        try { await cs.CopyToAsync(us, 32768, ct); } catch { }
+                        try { upstream.Client.Shutdown(SocketShutdown.Send); } catch { }
+                    }, ct);
+                    var u2c = Task.Run(async () =>
+                    {
+                        try { await us.CopyToAsync(cs, 32768, ct); } catch { }
+                        try { client.Client.Shutdown(SocketShutdown.Send); } catch { }
+                    }, ct);
+                    await Task.WhenAll(c2u, u2c);
+                }
+                catch { }
             }
         }
     }
