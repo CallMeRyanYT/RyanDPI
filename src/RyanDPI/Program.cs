@@ -55,6 +55,13 @@ namespace RyanDPI
                 return RunHeadlessVpnDaemon(profileOverride);
             }
 
+            // Headless Host RyanDPI install/repair + 5-point Discord/Phoenix diagnostics (elevated CLI)
+            if (args.Length >= 1 && args[0].Equals("--repair-dpi", StringComparison.OrdinalIgnoreCase))
+            {
+                string? reportPath = args.Length >= 2 ? args[1] : null;
+                return RunHeadlessRepairDpi(reportPath);
+            }
+
             var app = new App();
             app.InitializeComponent();
             return app.Run();
@@ -111,6 +118,54 @@ namespace RyanDPI
             exitEvent.Wait();
             vpn.EmergencyStopAllSync();
             return 0;
+        }
+
+        private static int RunHeadlessRepairDpi(string? reportPath)
+        {
+            LogService.Initialize();
+            var lines = new System.Collections.Generic.List<string>();
+            try
+            {
+                var settings = RyanDpiSettings.Load();
+                settings.VmVpnHarmonyMode = true;
+                settings.DiscordScreenShareSafeMode = true;
+                settings.Save();
+
+                var engine = new RyanDpiEngineService();
+                var res = engine.InstallAndEnableAsync(settings).GetAwaiter().GetResult();
+                var st = engine.GetStatusAsync().GetAwaiter().GetResult();
+
+                lines.Add($"REPAIR_OK={res.Success}");
+                lines.Add($"REPAIR_MSG={res.Message}");
+                lines.Add($"DPI_ACTIVE={st.IsFullyActive}");
+                lines.Add($"DPI_ENGINE={st.EngineState}");
+                lines.Add($"DPI_ROUTER={st.RouterState}");
+                lines.Add($"DPI_DNS={st.DnsProxyState}");
+                lines.Add($"HARMONY_MODE={settings.VmVpnHarmonyMode}");
+                lines.Add($"DISCORD_SAFE_MODE={settings.DiscordScreenShareSafeMode}");
+
+                var diag = DiscordCompatibilityService.RunDiscordScreenShareDiagnosticAsync(settings).GetAwaiter().GetResult();
+                foreach (var item in diag)
+                {
+                    lines.Add($"DISCORD_DIAG|{(item.Passed ? "PASS" : "FAIL")}|{item.Name}|{item.LatencyMs}ms|{item.Detail}");
+                }
+
+                if (!string.IsNullOrWhiteSpace(reportPath))
+                {
+                    System.IO.File.WriteAllLines(reportPath, lines, System.Text.Encoding.UTF8);
+                }
+                return res.Success ? 0 : 1;
+            }
+            catch (Exception ex)
+            {
+                lines.Add($"REPAIR_OK=False");
+                lines.Add($"REPAIR_ERR={ex.Message}");
+                if (!string.IsNullOrWhiteSpace(reportPath))
+                {
+                    try { System.IO.File.WriteAllLines(reportPath, lines, System.Text.Encoding.UTF8); } catch { }
+                }
+                return 1;
+            }
         }
     }
 }
