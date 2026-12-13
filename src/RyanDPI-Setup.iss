@@ -3,7 +3,7 @@
 
 #define MyAppName "RyanPrivacy"
 #ifndef MyAppVersion
-  #define MyAppVersion "4.0.0"
+  #define MyAppVersion "4.1.0"
 #endif
 #define MyAppPublisher "RyanPrivacy"
 #define MyAppURL "https://github.com/CallMeRyanYT/RyanDPI"
@@ -171,6 +171,16 @@ begin
   Exec('sc.exe', 'delete ' + ServiceName, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Result := '';
+  // Pause 24/7 RyanVPN service cleanly before replacing RyanPrivacy.exe binaries
+  Exec('sc.exe', 'stop RyanPrivacyVpn', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(500);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
@@ -195,6 +205,7 @@ begin
       WizardForm.StatusLabel.Caption := CustomMessage('UninstallProgress');
 
     // Stop and remove RyanDPI and any legacy services
+    StopAndDeleteService('RyanPrivacyVpn');
     StopAndDeleteService('ProxiFyreService');
     StopAndDeleteService('RyanDpiEngine');
     StopAndDeleteService('RyanDPI');

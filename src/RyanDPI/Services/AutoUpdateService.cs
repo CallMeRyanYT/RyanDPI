@@ -660,6 +660,16 @@ try {{
     $proc = Get-Process -Id {parentPid} -ErrorAction SilentlyContinue
     if ($proc) {{ $proc.WaitForExit(15000) | Out-Null }}
 }} catch {{}}
+$vpnWasRunning = $false
+try {{
+    $vpnSvc = Get-Service -Name 'RyanPrivacyVpn' -ErrorAction SilentlyContinue
+    if ($vpnSvc -and $vpnSvc.Status -eq 'Running') {{
+        $vpnWasRunning = $true
+        Write-ULog 'Pausing 24/7 RyanPrivacyVpn service while updating binaries...'
+        Stop-Service -Name 'RyanPrivacyVpn' -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 900
+    }}
+}} catch {{}}
 Start-Sleep -Milliseconds 600
 
 $installer = '{EscapePsSingleQuoted(installerPath)}'
@@ -688,6 +698,12 @@ try {{
     }}
 }} catch {{}}
 
+if ($vpnWasRunning) {{
+    try {{
+        Write-ULog 'Restarting 24/7 RyanPrivacyVpn service after update...'
+        Start-Service -Name 'RyanPrivacyVpn' -ErrorAction SilentlyContinue
+    }} catch {{}}
+}}
 if (Test-Path $launchExe) {{
     try {{ Start-Process -FilePath 'ie4uinit.exe' -ArgumentList '-show' -WindowStyle Hidden -ErrorAction SilentlyContinue }} catch {{}}
     if ($exitCode -eq 0) {{
@@ -723,6 +739,16 @@ try {{
     $proc = Get-Process -Id {parentPid} -ErrorAction SilentlyContinue
     if ($proc) {{ $proc.WaitForExit(15000) | Out-Null }}
 }} catch {{}}
+$vpnWasRunning = $false
+try {{
+    $vpnSvc = Get-Service -Name 'RyanPrivacyVpn' -ErrorAction SilentlyContinue
+    if ($vpnSvc -and $vpnSvc.Status -eq 'Running') {{
+        $vpnWasRunning = $true
+        Write-ULog 'Pausing 24/7 RyanPrivacyVpn service while updating portable binaries...'
+        Stop-Service -Name 'RyanPrivacyVpn' -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 900
+    }}
+}} catch {{}}
 Start-Sleep -Milliseconds 700
 
 $updatedOk = $false
@@ -745,6 +771,12 @@ try {{
     Write-ULog ""Portable update failed: $($_.Exception.Message)""
 }}
 
+if ($vpnWasRunning) {{
+    try {{
+        Write-ULog 'Restarting 24/7 RyanPrivacyVpn service after portable update...'
+        Start-Service -Name 'RyanPrivacyVpn' -ErrorAction SilentlyContinue
+    }} catch {{}}
+}}
 $launchExe = Join-Path $target 'RyanPrivacy.exe'
 if (-not (Test-Path $launchExe)) {{ $launchExe = Join-Path $target 'RyanDPI.exe' }}
 if (-not (Test-Path $launchExe)) {{ $launchExe = '{EscapePsSingleQuoted(fallbackExe)}' }}

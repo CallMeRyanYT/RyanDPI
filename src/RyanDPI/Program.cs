@@ -42,6 +42,13 @@ namespace RyanDPI
                 return WindowsServiceHost.RunUsqueService(usqueExe, usqueCfg, port);
             }
 
+            // Headless 24/7 Always-On RyanVPN Windows Service (Session 0 LocalSystem — survives GUI close, lock, sleep & reboot)
+            if (args.Length >= 1 && args[0].Equals("--service-vpn", StringComparison.OrdinalIgnoreCase))
+            {
+                string dataDir = args.Length >= 2 ? args[1] : RyanDpiSettings.RyanPrivacyDataDirectory;
+                return WindowsServiceHost.RunVpnService(dataDir);
+            }
+
             // Headless Userspace Smart Firefox Bridge mode (Mode C ONLY: 127.0.0.1:25344, ZERO admin/TUN/DPI touch!)
             if (args.Length >= 1 && args[0].Equals("--bridge-daemon", StringComparison.OrdinalIgnoreCase))
             {

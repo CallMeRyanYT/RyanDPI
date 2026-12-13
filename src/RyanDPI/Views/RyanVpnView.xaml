@@ -451,6 +451,19 @@
                                Foreground="{DynamicResource TextPrimaryBrush}"
                                Margin="0,0,0,10"/>
 
+                    <!-- Always-On 24/7 Windows Service Toggle -->
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                            <TextBlock Text="24/7 Always-On Service (Auto-Start &amp; Auto-Reconnect)" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}"/>
+                            <TextBlock Text="ON by default. Runs RyanVPN as a background Windows Service so it stays connected 24/7 after closing this window, sleeping, switching networks, or rebooting." FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+                        </StackPanel>
+                        <CheckBox x:Name="ChkAlwaysOn24x7" Grid.Column="1" Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center" Checked="VpnOption_Changed" Unchecked="VpnOption_Changed"/>
+                    </Grid>
+
                     <!-- Kill Switch + IPv6 Leak Protection -->
                     <Grid Margin="0,0,0,8">
                         <Grid.ColumnDefinitions>

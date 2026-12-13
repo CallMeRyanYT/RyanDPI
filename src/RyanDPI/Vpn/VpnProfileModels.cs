@@ -122,11 +122,36 @@ namespace RyanDPI.Vpn
         [JsonPropertyName("amneziaObfuscationEnabled")]
         public bool AmneziaObfuscationEnabled { get; set; } = false;
 
+        [JsonPropertyName("alwaysOn24x7")]
+        public bool AlwaysOn24x7 { get; set; } = true;
+
+        [JsonPropertyName("vpnEnabled")]
+        public bool VpnEnabled { get; set; } = false;
+
         [JsonPropertyName("splitTunnelApps")]
         public List<string> SplitTunnelApps { get; set; } = new();
 
         [JsonPropertyName("profiles")]
         public List<VpnProfileRecord> Profiles { get; set; } = new();
+    }
+
+    public sealed class VpnServiceStateDto
+    {
+        [JsonPropertyName("running")] public bool Running { get; set; }
+        [JsonPropertyName("servicePid")] public int ServicePid { get; set; }
+        [JsonPropertyName("singBoxPid")] public int SingBoxPid { get; set; }
+        [JsonPropertyName("apiPort")] public int ApiPort { get; set; } = 19090;
+        [JsonPropertyName("apiSecret")] public string ApiSecret { get; set; } = string.Empty;
+        [JsonPropertyName("profileId")] public string ProfileId { get; set; } = string.Empty;
+        [JsonPropertyName("activeNodeRole")] public string ActiveNodeRole { get; set; } = "Primary";
+        [JsonPropertyName("activeNodeName")] public string ActiveNodeName { get; set; } = string.Empty;
+        [JsonPropertyName("activeEndpoint")] public string ActiveEndpoint { get; set; } = string.Empty;
+        [JsonPropertyName("lanShareAddress")] public string LanShareAddress { get; set; } = string.Empty;
+        [JsonPropertyName("mode")] public VpnTunnelMode Mode { get; set; } = VpnTunnelMode.FullTunnel;
+        [JsonPropertyName("connectedSinceUtc")] public DateTime? ConnectedSinceUtc { get; set; }
+        [JsonPropertyName("lastSwitchReason")] public string LastSwitchReason { get; set; } = string.Empty;
+        [JsonPropertyName("lastSwitchAtUtc")] public DateTime? LastSwitchAtUtc { get; set; }
+        [JsonPropertyName("updatedAtUtc")] public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
     }
 
     public sealed class ServerHealthResult

@@ -143,12 +143,27 @@ namespace RyanDPI
             if (!string.IsNullOrWhiteSpace(App.UpdatedToVersion))
             {
                 await HandlePostUpdateStartupAsync(App.UpdatedToVersion);
+                await EnsureAlwaysOnVpnRestoredAsync();
                 return;
             }
+
+            await EnsureAlwaysOnVpnRestoredAsync();
 
             if (_settings.AutoUpdateOnStartup && !App.SkipAutoUpdateCheck)
             {
                 await CheckAndApplyUpdateAsync(isManualCheck: false);
+            }
+        }
+
+        private async Task EnsureAlwaysOnVpnRestoredAsync()
+        {
+            var vs = _vpnController.Store.Settings;
+            if (vs.VpnEnabled && vs.AlwaysOn24x7 && !_vpnController.IsTunRunning && !string.IsNullOrWhiteSpace(vs.SelectedProfileId))
+            {
+                LogService.Info($"[RyanVPN-24x7] Restoring enabled 24/7 RyanVPN service for profile '{vs.SelectedProfileId}'...");
+                var (ok, msg) = await _vpnController.StartTunAsync(vs.SelectedProfileId, StopRyanDpiForMutualExclusionAsync);
+                LogService.Info($"[RyanVPN-24x7] Restore ok={ok}: {msg}");
+                PageVpn.RefreshUiFromStore();
             }
         }
 

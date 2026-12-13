@@ -22,6 +22,7 @@ namespace RyanDPI.Vpn
     /// </summary>
     public sealed class RyanVpnController : IDisposable
     {
+        public const string VpnServiceName = "RyanPrivacyVpn";
         private const int TunClashApiPort = 19090;
         private const int BridgeClashApiPort = 19091;
         private const string KillSwitchRulePrefix = "RyanPrivacy VPN KillSwitch";
@@ -62,24 +63,33 @@ namespace RyanDPI.Vpn
         private DateTime _prevSampleUtc = DateTime.UtcNow;
 
         public volatile bool UiVisible = true;
-        public bool IsTunRunning => IsProcessAlive(_tunProcess);
+        public bool IsLocalTunProcessAlive => IsProcessAlive(_tunProcess);
+        public bool IsVpnServiceRunning => !_isServiceHost && ServiceControlHelper.QueryServiceState(VpnServiceName) == ComponentState.Running;
+        public bool IsTunRunning => IsLocalTunProcessAlive || IsVpnServiceRunning;
         public bool IsSmartBridgeRunning => IsProcessAlive(_bridgeProcess) || _bridgeMonitorCts != null;
 
         public event Action<VpnTelemetrySnapshot>? TelemetryUpdated;
         public event Action<string>? StatusChanged;
 
         public string RuntimeDir => Path.Combine(Store.DataDirectory, "runtime");
+        public string ServiceStatePath => Path.Combine(RuntimeDir, "vpn-service-state.json");
 
         private readonly bool _bridgeOnlyNoFirewall;
+        private readonly bool _isServiceHost;
 
-        public RyanVpnController(VpnProfileStore? store = null, bool bridgeOnlyNoFirewall = false)
+        public RyanVpnController(VpnProfileStore? store = null, bool bridgeOnlyNoFirewall = false, bool isServiceHost = false)
         {
             Store = store ?? new VpnProfileStore();
             _bridgeOnlyNoFirewall = bridgeOnlyNoFirewall;
+            _isServiceHost = isServiceHost;
             Directory.CreateDirectory(RuntimeDir);
-            if (!_bridgeOnlyNoFirewall)
+            if (!_bridgeOnlyNoFirewall && (_isServiceHost || !IsVpnServiceRunning))
             {
                 RecoverFromPriorCrash();
+            }
+            if (!_isServiceHost && IsVpnServiceRunning)
+            {
+                EnsureTelemetryLoopRunning();
             }
         }
 
@@ -182,13 +192,142 @@ namespace RyanDPI.Vpn
                 return (false, $"Could not parse {primary.FileName}: {parseErr}");
             }
 
+            if (stopHostRyanDpiIfActive != null)
+            {
+                await stopHostRyanDpiIfActive();
+            }
+
+            Store.Settings.SelectedProfileId = primary.Id;
+            Store.Settings.VpnEnabled = true;
+            Store.Save();
+
+            // 24/7 Always-On Windows Service mode (survives GUI close, VM lock, sleep/wake & reboot!)
+            if (!_isServiceHost && Store.Settings.AlwaysOn24x7)
+            {
+                var svcRes = await InstallAndStartVpnServiceAsync(primary);
+                if (svcRes.Success)
+                {
+                    EnsureTelemetryLoopRunning();
+                    StatusChanged?.Invoke(svcRes.Message);
+                    PublishTelemetrySnapshot(0, 0, 0, 0, 0);
+                    return svcRes;
+                }
+                LogService.Warn($"24/7 Windows Service launch fallback ({svcRes.Message}) — falling back to in-process TUN...");
+            }
+
+            return await StartTunInProcessAsync(profileId, stopHostRyanDpiIfActive: null);
+        }
+
+        private async Task<(bool Success, string Message)> InstallAndStartVpnServiceAsync(VpnProfileRecord primary)
+        {
+            return await Task.Run(async () =>
+            {
+                try
+                {
+                    // Stop any local in-process TUN first so TUN interface & port 19090 are free
+                    StopProcessSafe(ref _tunProcess);
+
+                    var hostExe = Environment.ProcessPath;
+                    if (string.IsNullOrWhiteSpace(hostExe) || !File.Exists(hostExe))
+                    {
+                        hostExe = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "RyanPrivacy.exe");
+                    }
+                    if (!File.Exists(hostExe))
+                    {
+                        return (false, "RyanPrivacy.exe path not found for 24/7 service.");
+                    }
+
+                    // Stop existing service cleanly if running so fresh settings/profile apply immediately
+                    ServiceControlHelper.StopService(VpnServiceName, 8000);
+                    TryDeleteServiceStateFile();
+
+                    var cleanDataDir = Store.DataDirectory.TrimEnd('\\');
+                    var binPath = $"\\\"{hostExe}\\\" --service-vpn \\\"{cleanDataDir}\\\"";
+
+                    var state = ServiceControlHelper.QueryServiceState(VpnServiceName);
+                    if (state == ComponentState.NotInstalled)
+                    {
+                        var create = CommandRunner.Run("sc.exe",
+                            $"create {VpnServiceName} binPath= \"{binPath}\" start= auto DisplayName= \"RyanPrivacy 24/7 VPN Service\"",
+                            12000);
+                        if (create.ExitCode != 0)
+                        {
+                            return (false, $"sc create failed ({create.ExitCode}): {create.CombinedOutput.Trim()}");
+                        }
+                    }
+                    else
+                    {
+                        CommandRunner.Run("sc.exe", $"config {VpnServiceName} binPath= \"{binPath}\" start= auto", 10000);
+                    }
+
+                    CommandRunner.Run("sc.exe",
+                        $"failure {VpnServiceName} reset= 86400 actions= restart/3000/restart/5000/restart/10000", 10000);
+                    CommandRunner.Run("sc.exe",
+                        $"description {VpnServiceName} \"Keeps RyanVPN connected 24/7 with automatic crash recovery, sleep/wake rebind, and failover.\"",
+                        10000);
+
+                    var startRes = CommandRunner.Run("sc.exe", $"start {VpnServiceName}", 15000);
+                    if (startRes.ExitCode != 0 && !startRes.CombinedOutput.Contains("1056"))
+                    {
+                        return (false, $"sc start failed ({startRes.ExitCode}): {startRes.CombinedOutput.Trim()}");
+                    }
+
+                    // Wait up to 12s for the 24/7 service to bring up sing-box & Clash API
+                    var sw = Stopwatch.StartNew();
+                    while (sw.ElapsedMilliseconds < 12000)
+                    {
+                        if (await ProbeTcpConnectAsync("127.0.0.1", TunClashApiPort, 300, CancellationToken.None))
+                        {
+                            var modeDesc = Store.Settings.Mode == VpnTunnelMode.SplitTunnel
+                                ? $"Split Tunnel ({Store.Settings.SplitTunnelApps.Count} apps)"
+                                : "Full Tunnel";
+                            var lanInfo = Store.Settings.AllowLanClients
+                                ? $" | LAN Proxy: {DetectPrimaryLanIpv4()}:{Store.Settings.LanProxyPort}"
+                                : "";
+                            var msg = $"RyanVPN 24/7 Active ({modeDesc}): {primary.FlagEmoji} {primary.DisplayName}{lanInfo}";
+                            LogService.Info(msg);
+                            return (true, msg);
+                        }
+                        await Task.Delay(300);
+                    }
+
+                    return (false, "RyanPrivacyVpn service started but TUN engine did not become ready within 12s.");
+                }
+                catch (Exception ex)
+                {
+                    return (false, ex.Message);
+                }
+            });
+        }
+
+        public async Task<(bool Success, string Message)> StartTunInProcessAsync(
+            string profileId,
+            Func<Task>? stopHostRyanDpiIfActive = null)
+        {
+            var sbExe = ResolveSingBoxExePath();
+            if (!File.Exists(sbExe))
+            {
+                return (false, "sing-box.exe not found in res\\singbox\\. Run setup_deps.ps1 to download the verified official release.");
+            }
+
+            var primary = Store.FindById(profileId);
+            if (primary == null)
+            {
+                return (false, "Select or import a WireGuard .conf profile first.");
+            }
+
+            if (!Store.TryLoadParsedConfig(primary, out var primaryCfg, out var parseErr) || primaryCfg == null)
+            {
+                return (false, $"Could not parse {primary.FileName}: {parseErr}");
+            }
+
             // Phase 3 Mutual Exclusion Guard: NEVER run TUN RyanVPN simultaneously with RyanDPI on the same OS!
             if (stopHostRyanDpiIfActive != null)
             {
                 await stopHostRyanDpiIfActive();
             }
 
-            await StopTunAsync();
+            await StopLocalTunOnlyAsync();
 
             Store.Settings.SelectedProfileId = primary.Id;
             Store.Save();
@@ -218,8 +357,9 @@ namespace RyanDPI.Vpn
             _prevTxBytes = 0;
             _prevSampleUtc = DateTime.UtcNow;
 
+            WriteServiceStateFile();
             StartTunStandbyMonitorLoop();
-            EnsureTelemetryLoopRunning();
+            if (!_isServiceHost) EnsureTelemetryLoopRunning();
 
             var modeDesc = Store.Settings.Mode == VpnTunnelMode.SplitTunnel
                 ? $"Per-App Split Tunnel ({Store.Settings.SplitTunnelApps.Count} app rules)"
@@ -232,6 +372,34 @@ namespace RyanDPI.Vpn
             StatusChanged?.Invoke(msg);
             PublishTelemetrySnapshot(0, 0, 0, 0, 0);
             return (true, msg);
+        }
+
+        public async Task<bool> CheckActiveTunHealthAsync(CancellationToken ct)
+        {
+            if (!IsLocalTunProcessAlive) return false;
+            var (reachable, _) = await ProbeActiveTunnelViaClashOrHttpAsync(TunClashApiPort, _tunApiSecret, ct);
+            return reachable;
+        }
+
+        public async Task RestartActiveTunForRecoveryAsync(string reason)
+        {
+            if (_activeTunPrimary == null || _activeTunCurrentNode == null || _activeTunCurrentCfg == null)
+            {
+                StopProcessSafe(ref _tunProcess);
+                return;
+            }
+            _lastSwitchReason = reason;
+            _lastSwitchAtUtc = DateTime.UtcNow;
+            var res = await LaunchTunProcessAsync(_activeTunPrimary, _activeTunCurrentNode, _activeTunCurrentCfg);
+            if (res.Success)
+            {
+                WriteServiceStateFile();
+                LogService.Info($"[RyanVPN-24x7] Recovery succeeded ({reason}).");
+            }
+            else
+            {
+                LogService.Warn($"[RyanVPN-24x7] Recovery attempt failed ({reason}): {res.Message}");
+            }
         }
 
         private async Task<(bool Success, string Message)> LaunchTunProcessAsync(
@@ -332,7 +500,7 @@ namespace RyanDPI.Vpn
             return (true, $"Connected to {activeNode.DisplayName}");
         }
 
-        public async Task StopTunAsync()
+        private async Task StopLocalTunOnlyAsync()
         {
             await Task.Run(() =>
             {
@@ -342,6 +510,37 @@ namespace RyanDPI.Vpn
                 StopProcessSafe(ref _tunProcess);
                 RemoveKillSwitchRules();
                 RemoveLanShareFirewallRule();
+                TryDeleteServiceStateFile();
+
+                _activeTunPrimary = null;
+                _activeTunCurrentNode = null;
+                _activeTunCurrentCfg = null;
+                if (!IsSmartBridgeRunning) _connectedSinceUtc = null;
+            });
+        }
+
+        public async Task StopTunAsync()
+        {
+            if (!_isServiceHost)
+            {
+                Store.Settings.VpnEnabled = false;
+                Store.Save();
+            }
+
+            await Task.Run(() =>
+            {
+                if (!_isServiceHost)
+                {
+                    ServiceControlHelper.StopAndDeleteService(VpnServiceName, 8000);
+                }
+
+                try { _tunMonitorCts?.Cancel(); _tunMonitorCts?.Dispose(); } catch { }
+                _tunMonitorCts = null;
+
+                StopProcessSafe(ref _tunProcess);
+                RemoveKillSwitchRules();
+                RemoveLanShareFirewallRule();
+                TryDeleteServiceStateFile();
 
                 _activeTunPrimary = null;
                 _activeTunCurrentNode = null;
@@ -349,7 +548,7 @@ namespace RyanDPI.Vpn
                 if (!IsSmartBridgeRunning) _connectedSinceUtc = null;
             });
 
-            StatusChanged?.Invoke("RyanVPN TUN disconnected.");
+            StatusChanged?.Invoke("RyanVPN disconnected (24/7 service stopped).");
             PublishTelemetrySnapshot(0, 0, 0, 0, 0);
         }
 
@@ -436,6 +635,7 @@ namespace RyanDPI.Vpn
                                 _lastSwitchReason = decision.Reason;
                                 _lastSwitchAtUtc = DateTime.UtcNow;
                                 await LaunchTunProcessAsync(_activeTunPrimary, bak, bCfg);
+                                WriteServiceStateFile();
                                 StatusChanged?.Invoke($"Switched to Backup #{decision.TargetBackupIndex + 1}: {bak.DisplayName}");
                             }
                             continue;
@@ -455,6 +655,7 @@ namespace RyanDPI.Vpn
                                 _lastSwitchReason = fbDecision.Reason;
                                 _lastSwitchAtUtc = DateTime.UtcNow;
                                 await LaunchTunProcessAsync(_activeTunPrimary, _activeTunPrimary, pCfg);
+                                WriteServiceStateFile();
                                 StatusChanged?.Invoke($"Auto-failed back to Primary: {_activeTunPrimary.DisplayName}");
                             }
                         }
@@ -663,20 +864,85 @@ namespace RyanDPI.Vpn
             try { _tunMonitorCts?.Cancel(); } catch { }
             try { _bridgeMonitorCts?.Cancel(); } catch { }
 
-            StopProcessSafe(ref _tunProcess);
+            // If RyanVPN is running as the 24/7 Windows Service, closing the GUI MUST leave it running untouched!
+            bool keep24x7ServiceAlive = !_isServiceHost && IsVpnServiceRunning;
+
+            if (!keep24x7ServiceAlive)
+            {
+                StopProcessSafe(ref _tunProcess);
+            }
             StopProcessSafe(ref _bridgeProcess);
-            if (!_bridgeOnlyNoFirewall)
+
+            if (!_bridgeOnlyNoFirewall && !keep24x7ServiceAlive)
             {
                 RemoveKillSwitchRules();
                 RemoveLanShareFirewallRule();
+                TryDeleteServiceStateFile();
             }
 
+            if (!keep24x7ServiceAlive)
+            {
+                try
+                {
+                    var pidFile = Path.Combine(RuntimeDir, "active_pids.txt");
+                    if (File.Exists(pidFile)) File.Delete(pidFile);
+                }
+                catch { }
+            }
+        }
+
+        private void WriteServiceStateFile()
+        {
+            if (!_isServiceHost) return;
             try
             {
-                var pidFile = Path.Combine(RuntimeDir, "active_pids.txt");
-                if (File.Exists(pidFile)) File.Delete(pidFile);
+                Directory.CreateDirectory(RuntimeDir);
+                var role = _tunFailover.IsOnBackup
+                    ? $"24/7 Backup #{_tunFailover.ActiveBackupIndex + 1}"
+                    : (_activeTunPrimary?.FailoverStrategy == FailoverStrategy.SeamlessUrlTest ? "24/7 Auto" : "24/7 Always-On");
+                var dto = new VpnServiceStateDto
+                {
+                    Running = IsLocalTunProcessAlive,
+                    ServicePid = Environment.ProcessId,
+                    SingBoxPid = _tunProcess != null && !_tunProcess.HasExited ? _tunProcess.Id : 0,
+                    ApiPort = TunClashApiPort,
+                    ApiSecret = _tunApiSecret,
+                    ProfileId = _activeTunPrimary?.Id ?? Store.Settings.SelectedProfileId,
+                    ActiveNodeRole = role,
+                    ActiveNodeName = _activeTunCurrentNode != null
+                        ? $"{_activeTunCurrentNode.FlagEmoji} {_activeTunCurrentNode.DisplayName}"
+                        : "RyanVPN",
+                    ActiveEndpoint = _activeTunCurrentCfg?.EndpointDisplay ?? string.Empty,
+                    LanShareAddress = Store.Settings.AllowLanClients
+                        ? $"{DetectPrimaryLanIpv4()}:{Store.Settings.LanProxyPort}"
+                        : string.Empty,
+                    Mode = Store.Settings.Mode,
+                    ConnectedSinceUtc = _connectedSinceUtc,
+                    LastSwitchReason = _lastSwitchReason,
+                    LastSwitchAtUtc = _lastSwitchAtUtc,
+                    UpdatedAtUtc = DateTime.UtcNow
+                };
+                File.WriteAllText(ServiceStatePath, JsonSerializer.Serialize(dto), Utf8NoBom);
             }
             catch { }
+        }
+
+        private VpnServiceStateDto? ReadServiceStateFile()
+        {
+            try
+            {
+                if (!File.Exists(ServiceStatePath)) return null;
+                return JsonSerializer.Deserialize<VpnServiceStateDto>(File.ReadAllText(ServiceStatePath, Utf8NoBom));
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private void TryDeleteServiceStateFile()
+        {
+            try { if (File.Exists(ServiceStatePath)) File.Delete(ServiceStatePath); } catch { }
         }
 
         // ==================== LIVE TELEMETRY (CLASH API, PAUSED WHEN MINIMIZED) ====================
@@ -708,7 +974,9 @@ namespace RyanDPI.Vpn
                         }
 
                         int apiPort = IsTunRunning ? TunClashApiPort : BridgeClashApiPort;
-                        string secret = IsTunRunning ? _tunApiSecret : _bridgeApiSecret;
+                        string secret = IsLocalTunProcessAlive
+                            ? _tunApiSecret
+                            : (IsVpnServiceRunning ? (ReadServiceStateFile()?.ApiSecret ?? _tunApiSecret) : _bridgeApiSecret);
 
                         using var req = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{apiPort}/connections");
                         if (!string.IsNullOrEmpty(secret))
@@ -757,13 +1025,34 @@ namespace RyanDPI.Vpn
             string activeName = "Not connected";
             string activeEndpoint = "";
 
-            if (IsTunRunning && _activeTunCurrentNode != null)
+            string lanShareAddr = string.Empty;
+            DateTime? sinceUtc = _connectedSinceUtc;
+            string switchReason = _lastSwitchReason;
+            DateTime? switchAt = _lastSwitchAtUtc;
+            VpnTunnelMode tunMode = Store.Settings.Mode;
+
+            if (IsLocalTunProcessAlive && _activeTunCurrentNode != null)
             {
                 activeRole = _tunFailover.IsOnBackup
                     ? $"Backup #{_tunFailover.ActiveBackupIndex + 1}"
                     : (_activeTunPrimary?.FailoverStrategy == FailoverStrategy.SeamlessUrlTest ? "Auto (urltest)" : "Primary");
                 activeName = $"{_activeTunCurrentNode.FlagEmoji} {_activeTunCurrentNode.DisplayName}";
                 activeEndpoint = _activeTunCurrentCfg?.EndpointDisplay ?? "";
+                lanShareAddr = Store.Settings.AllowLanClients ? $"{DetectPrimaryLanIpv4()}:{Store.Settings.LanProxyPort}" : string.Empty;
+            }
+            else if (IsVpnServiceRunning)
+            {
+                var svcState = ReadServiceStateFile();
+                activeRole = svcState?.ActiveNodeRole ?? "24/7 Always-On";
+                activeName = !string.IsNullOrWhiteSpace(svcState?.ActiveNodeName)
+                    ? svcState!.ActiveNodeName
+                    : (Store.FindById(Store.Settings.SelectedProfileId)?.DisplayName ?? "RyanVPN 24/7");
+                activeEndpoint = svcState?.ActiveEndpoint ?? "";
+                lanShareAddr = svcState?.LanShareAddress ?? "";
+                sinceUtc = svcState?.ConnectedSinceUtc ?? _connectedSinceUtc;
+                switchReason = !string.IsNullOrWhiteSpace(svcState?.LastSwitchReason) ? svcState!.LastSwitchReason : "24/7 Windows Service Active";
+                switchAt = svcState?.LastSwitchAtUtc ?? _lastSwitchAtUtc;
+                if (svcState != null) tunMode = svcState.Mode;
             }
             else if (IsSmartBridgeRunning)
             {
@@ -782,15 +1071,11 @@ namespace RyanDPI.Vpn
                     : (_activeBridgeCurrentCfg?.EndpointDisplay ?? "");
             }
 
-            var lanShareAddr = (IsTunRunning && Store.Settings.AllowLanClients)
-                ? $"{DetectPrimaryLanIpv4()}:{Store.Settings.LanProxyPort}"
-                : string.Empty;
-
             TelemetryUpdated?.Invoke(new VpnTelemetrySnapshot
             {
                 TunRunning = IsTunRunning,
                 SmartBridgeRunning = IsSmartBridgeRunning,
-                TunMode = Store.Settings.Mode,
+                TunMode = tunMode,
                 ActiveNodeRole = activeRole,
                 ActiveNodeName = activeName,
                 ActiveEndpoint = activeEndpoint,
@@ -801,9 +1086,9 @@ namespace RyanDPI.Vpn
                 TotalRxBytes = totalRx,
                 TotalTxBytes = totalTx,
                 ActiveConnections = activeConns,
-                ConnectedSinceUtc = _connectedSinceUtc,
-                LastSwitchReason = _lastSwitchReason,
-                LastSwitchAtUtc = _lastSwitchAtUtc,
+                ConnectedSinceUtc = sinceUtc,
+                LastSwitchReason = switchReason,
+                LastSwitchAtUtc = switchAt,
                 LanShareAddress = lanShareAddr
             });
         }

@@ -98,6 +98,7 @@ namespace RyanDPI.Views
                 TxtLanAllowedHostIp.Text = s.LanAllowedClientIp;
 
                 TxtSmartBridgeVmEndpoint.Text = s.SmartBridgeVmProxyEndpoint;
+                ChkAlwaysOn24x7.IsChecked = s.AlwaysOn24x7;
                 ChkKillSwitch.IsChecked = s.KillSwitchEnabled;
                 ChkIpv6Leak.IsChecked = s.Ipv6LeakProtection;
                 TxtVpnMtu.Text = s.Mtu.ToString();
@@ -662,6 +663,7 @@ namespace RyanDPI.Views
             {
                 s.SmartBridgeFallbackProfileId = fbId;
             }
+            s.AlwaysOn24x7 = ChkAlwaysOn24x7.IsChecked == true;
             s.KillSwitchEnabled = ChkKillSwitch.IsChecked == true;
             s.Ipv6LeakProtection = ChkIpv6Leak.IsChecked == true;
             if (int.TryParse(TxtVpnMtu.Text, out int mtu))
