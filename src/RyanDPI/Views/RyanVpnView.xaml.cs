@@ -16,6 +16,8 @@ namespace RyanDPI.Views
         public string Id { get; init; } = string.Empty;
         public string TitleLine { get; init; } = string.Empty;
         public string SubtitleLine { get; init; } = string.Empty;
+        public string HealthLine { get; init; } = string.Empty;
+        public Visibility HealthVisibility { get; init; } = Visibility.Collapsed;
         public string FavLabel { get; init; } = "☆";
         public Brush HealthBrush { get; init; } = Brushes.Gray;
         public Brush CardBg { get; init; } = Brushes.Transparent;
@@ -145,7 +147,7 @@ namespace RyanDPI.Views
                 }
 
                 Brush healthBrush = new SolidColorBrush(Color.FromRgb(113, 113, 122));
-                string healthText = "";
+                string healthLine = "";
                 if (_healthByProfileId.TryGetValue(p.Id, out var h))
                 {
                     healthBrush = h.Grade switch
@@ -154,7 +156,7 @@ namespace RyanDPI.Views
                         ServerLoadGrade.ModerateLoad => new SolidColorBrush(Color.FromRgb(250, 204, 21)),
                         _ => new SolidColorBrush(Color.FromRgb(239, 68, 68))
                     };
-                    healthText = $" • {h.Summary}";
+                    healthLine = $"Test result: {h.Summary}";
                 }
 
                 string backupTag = p.BackupProfileIds.Count > 0 ? $" • {p.BackupProfileIds.Count} backup(s)" : "";
@@ -162,7 +164,9 @@ namespace RyanDPI.Views
                 {
                     Id = p.Id,
                     TitleLine = $"{p.FlagEmoji} {p.DisplayName}{(isSelected ? "  [SELECTED]" : "")}",
-                    SubtitleLine = $"{p.CountryName} ({p.CountryCode}) • {p.FileName} • {endpointText}{dualStackBadge}{backupTag}{healthText}",
+                    SubtitleLine = $"{p.CountryName} ({p.CountryCode}) • {p.FileName} • {endpointText}{dualStackBadge}{backupTag}",
+                    HealthLine = healthLine,
+                    HealthVisibility = string.IsNullOrEmpty(healthLine) ? Visibility.Collapsed : Visibility.Visible,
                     FavLabel = p.IsFavorite ? "★" : "☆",
                     HealthBrush = healthBrush,
                     CardBg = cardAlt,

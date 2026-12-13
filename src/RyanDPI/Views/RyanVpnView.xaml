@@ -211,7 +211,7 @@
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
-                            <TextBlock x:Name="TxtActiveEndpoint" Text="Endpoint: —" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis"/>
+                            <TextBlock x:Name="TxtActiveEndpoint" Text="Endpoint: —" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
                             <TextBlock x:Name="TxtLastSwitch" Text="Failover log: Ready" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap"/>
                         </StackPanel>
                         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
@@ -274,8 +274,9 @@
                                         </Grid.ColumnDefinitions>
                                         <Ellipse Grid.Column="0" Width="9" Height="9" Fill="{Binding HealthBrush}" VerticalAlignment="Center" Margin="0,0,9,0"/>
                                         <StackPanel Grid.Column="1" Margin="0,0,8,0">
-                                            <TextBlock Text="{Binding TitleLine}" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis"/>
-                                            <TextBlock Text="{Binding SubtitleLine}" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis"/>
+                                            <TextBlock Text="{Binding TitleLine}" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap"/>
+                                            <TextBlock Text="{Binding SubtitleLine}" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+                                            <TextBlock Text="{Binding HealthLine}" Visibility="{Binding HealthVisibility}" FontSize="11" FontWeight="SemiBold" Foreground="{Binding HealthBrush}" TextWrapping="Wrap" Margin="0,3,0,0"/>
                                         </StackPanel>
                                         <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                                             <Button Content="{Binding FavLabel}" Tag="{Binding Id}" Style="{StaticResource IconButtonStyle}" Width="26" Height="26" FontSize="12" ToolTip="Toggle Favorite" Click="BtnToggleFavorite_Click"/>
