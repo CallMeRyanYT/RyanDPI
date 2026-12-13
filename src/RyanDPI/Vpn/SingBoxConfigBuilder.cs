@@ -37,13 +37,13 @@ namespace RyanDPI.Vpn
             {
                 foreach (var (tag, cfg) in urlTestGroupNodes)
                 {
-                    endpoints.Add(BuildWireGuardEndpoint(tag, cfg, ClampMtu(vpnSettings.Mtu, cfg.Mtu)));
+                    endpoints.Add(BuildWireGuardEndpoint(tag, cfg, ClampMtu(vpnSettings.Mtu, cfg.Mtu), detour: "direct-wg"));
                     groupOutboundTags.Add(tag);
                 }
             }
             else
             {
-                endpoints.Add(BuildWireGuardEndpoint("wg-active", activeConfig, effectiveMtu));
+                endpoints.Add(BuildWireGuardEndpoint("wg-active", activeConfig, effectiveMtu, detour: "direct-wg"));
             }
 
             string mainVpnTag = useUrlTest ? "proxy-auto" : "wg-active";
@@ -66,6 +66,14 @@ namespace RyanDPI.Vpn
             {
                 ["type"] = "direct",
                 ["tag"] = "direct"
+            });
+            // Non-empty direct outbound for WireGuard ClientBind detour (sing-box 1.12+ rejects empty direct detours;
+            // using ClientBind avoids StdNetBind's `listen udp6 [::]` WSAEINVAL on IPv6-disabled Windows NICs!)
+            outbounds.Add(new Dictionary<string, object>
+            {
+                ["type"] = "direct",
+                ["tag"] = "direct-wg",
+                ["connect_timeout"] = "10s"
             });
 
             // Determine DNS server inside WireGuard tunnel (first IPv4 DNS from .conf, fallback 1.1.1.1)
@@ -189,6 +197,13 @@ namespace RyanDPI.Vpn
                 finalDnsServer = "vpn-dns";
             }
 
+            bool allPeerHostsAreIps = useUrlTest && urlTestGroupNodes != null
+                ? urlTestGroupNodes.All(n => System.Net.IPAddress.TryParse(n.Config.EndpointHost, out _))
+                : System.Net.IPAddress.TryParse(activeConfig.EndpointHost, out _);
+            string defaultDomainResolver = (finalDnsServer == "vpn-dns" && allPeerHostsAreIps)
+                ? "vpn-dns"
+                : "local-dns";
+
             var root = new Dictionary<string, object>
             {
                 ["log"] = new Dictionary<string, object>
@@ -230,7 +245,7 @@ namespace RyanDPI.Vpn
                 ["route"] = new Dictionary<string, object>
                 {
                     ["auto_detect_interface"] = true,
-                    ["default_domain_resolver"] = "local-dns",
+                    ["default_domain_resolver"] = defaultDomainResolver,
                     ["rules"] = routeRules,
                     ["final"] = finalOutbound
                 }
@@ -349,7 +364,7 @@ namespace RyanDPI.Vpn
                 },
                 ["endpoints"] = new object[]
                 {
-                    BuildWireGuardEndpoint("wg-bridge", activeConfig, ClampMtu(mtu, activeConfig.Mtu))
+                    BuildWireGuardEndpoint("wg-bridge", activeConfig, ClampMtu(mtu, activeConfig.Mtu), detour: "direct-wg")
                 },
                 ["outbounds"] = new object[]
                 {
@@ -360,6 +375,12 @@ namespace RyanDPI.Vpn
                         ["outbounds"] = new[] { "wg-bridge" },
                         ["default"] = "wg-bridge",
                         ["interrupt_exist_connections"] = false
+                    },
+                    new Dictionary<string, object>
+                    {
+                        ["type"] = "direct",
+                        ["tag"] = "direct-wg",
+                        ["connect_timeout"] = "10s"
                     }
                 },
                 ["route"] = new Dictionary<string, object>
@@ -427,7 +448,11 @@ namespace RyanDPI.Vpn
             return JsonSerializer.Serialize(root, JsonOpts);
         }
 
-        private static Dictionary<string, object> BuildWireGuardEndpoint(string tag, ParsedWireGuardConfig cfg, int mtu)
+        private static Dictionary<string, object> BuildWireGuardEndpoint(
+            string tag,
+            ParsedWireGuardConfig cfg,
+            int mtu,
+            string? detour = null)
         {
             var peer = new Dictionary<string, object>
             {
@@ -446,7 +471,7 @@ namespace RyanDPI.Vpn
                 peer["persistent_keepalive_interval"] = cfg.PersistentKeepalive.Value;
             }
 
-            return new Dictionary<string, object>
+            var endpoint = new Dictionary<string, object>
             {
                 ["type"] = "wireguard",
                 ["tag"] = tag,
@@ -455,6 +480,16 @@ namespace RyanDPI.Vpn
                 ["private_key"] = cfg.PrivateKey,
                 ["peers"] = new object[] { peer }
             };
+
+            // Explicit detour="direct" switches sing-box WireGuard to ClientBind, preventing
+            // Windows WSAEINVAL ("listen udp6 [::]:port: An invalid argument was supplied")
+            // when IPv6 (ms_tcpip6) is disabled on the physical NIC while auto_detect_interface=true!
+            if (!string.IsNullOrWhiteSpace(detour))
+            {
+                endpoint["detour"] = detour;
+            }
+
+            return endpoint;
         }
 
         public static string[] BuildAllowedLanSourceCidrs(string? explicitHostIp)
