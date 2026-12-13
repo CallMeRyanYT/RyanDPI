@@ -6,7 +6,7 @@
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <ApplicationIcon>Resources\ryandpi.ico</ApplicationIcon>
+    <ApplicationIcon>Resources\ryanprivacy.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AssemblyName>RyanPrivacy</AssemblyName>
     <RootNamespace>RyanDPI</RootNamespace>
@@ -29,6 +29,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Resource Include="Resources\ryanprivacy.ico" />
     <Resource Include="Resources\ryandpi.ico" />
     <Resource Include="Resources\Poppins-Regular.ttf" />
     <Resource Include="Resources\Poppins-Bold.ttf" />

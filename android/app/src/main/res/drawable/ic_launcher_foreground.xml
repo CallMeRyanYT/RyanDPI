@@ -4,39 +4,37 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Outer neon red glow halo -->
+    <!-- Soft pure-white outer glow halo -->
     <path
-        android:fillColor="#30FF1E3C"
-        android:pathData="M54,19.5 L80.5,30.5 L80.5,52.5 C80.5,69.5 69.2,82.5 54,88.5 C38.8,82.5 27.5,69.5 27.5,52.5 L27.5,30.5 Z" />
-    <!-- Obsidian-black shield body with crisp Neon Red border -->
+        android:fillColor="#28FFFFFF"
+        android:pathData="M54,18.5 L81.2,29.8 L81.2,52.5 C81.2,69.8 69.6,83.0 54,89.2 C38.4,83.0 26.8,69.8 26.8,52.5 L26.8,29.8 Z" />
+    <!-- Pure pitch-black shield body with crisp pure-white border -->
     <path
-        android:fillColor="#0B0A0F"
-        android:strokeColor="#FF1E3C"
-        android:strokeWidth="3.2"
+        android:fillColor="#070709"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.4"
         android:strokeLineJoin="round"
-        android:pathData="M54,22.5 L77.5,32.2 L77.5,52.2 C77.5,67.5 67.5,79.2 54,84.8 C40.5,79.2 30.5,67.5 30.5,52.2 L30.5,32.2 Z" />
-    <!-- Inner subtle crimson shield highlight -->
+        android:pathData="M54,22.0 L77.8,31.8 L77.8,52.2 C77.8,67.6 67.6,79.4 54,85.0 C40.4,79.4 30.2,67.6 30.2,52.2 L30.2,31.8 Z" />
+    <!-- Crisp inner white contour line -->
     <path
         android:fillColor="#00000000"
-        android:strokeColor="#66FF3B57"
+        android:strokeColor="#AAFFFFFF"
         android:strokeWidth="1.2"
         android:strokeLineJoin="round"
-        android:pathData="M54,27.0 L73.2,35.0 L73.2,52.0 C73.2,64.8 64.9,74.8 54,79.6 C43.1,74.8 34.8,64.8 34.8,52.0 L34.8,35.0 Z" />
-    <!-- Bold Neon-Red & White "DPI" emblem centered inside shield -->
-    <!-- Letter D -->
+        android:pathData="M54,26.8 L73.4,34.8 L73.4,52.0 C73.4,64.8 65.0,74.8 54,79.6 C43.0,74.8 34.6,64.8 34.6,52.0 L34.6,34.8 Z" />
+    <!-- Bold pure-white "RP" monogram centered inside shield -->
+    <!-- Letter R -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M37.5,45.5 H44.2 C48.4,45.5 51.0,48.3 51.0,53.0 C51.0,57.7 48.4,60.5 44.2,60.5 H37.5 Z M41.0,48.5 V57.5 H43.9 C46.1,57.5 47.4,55.8 47.4,53.0 C47.4,50.2 46.1,48.5 43.9,48.5 Z" />
+        android:fillType="evenOdd"
+        android:pathData="M39.0,42.5 H48.2 C52.2,42.5 54.6,44.7 54.6,48.1 C54.6,50.7 53.1,52.5 50.6,53.2 L55.0,60.5 H50.4 L46.6,53.8 H43.0 V60.5 H39.0 Z M43.0,45.8 V50.6 H47.6 C49.5,50.6 50.6,49.7 50.6,48.2 C50.6,46.7 49.5,45.8 47.6,45.8 Z" />
     <!-- Letter P -->
     <path
-        android:fillColor="#FF1E3C"
-        android:pathData="M53.2,45.5 H59.8 C63.2,45.5 65.4,47.4 65.4,50.4 C65.4,53.4 63.2,55.3 59.8,55.3 H56.7 V60.5 H53.2 Z M56.7,48.4 V52.4 H59.4 C61.0,52.4 61.9,51.6 61.9,50.4 C61.9,49.2 61.0,48.4 59.4,48.4 Z" />
-    <!-- Letter I -->
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M57.6,42.5 H66.2 C70.2,42.5 72.6,44.8 72.6,48.3 C72.6,51.8 70.2,54.1 66.2,54.1 H61.6 V60.5 H57.6 Z M61.6,45.8 V50.8 H65.8 C67.7,50.8 68.7,49.9 68.7,48.3 C68.7,46.7 67.7,45.8 65.8,45.8 Z" />
+    <!-- Crisp pure-white accent bar below RP -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M67.4,45.5 H71.0 V60.5 H67.4 Z" />
-    <!-- Accent bar below DPI -->
-    <path
-        android:fillColor="#FF1E3C"
-        android:pathData="M43.0,65.2 H65.0 V67.4 H43.0 Z" />
+        android:pathData="M43.0,65.4 H65.0 V67.8 H43.0 Z" />
 </vector>

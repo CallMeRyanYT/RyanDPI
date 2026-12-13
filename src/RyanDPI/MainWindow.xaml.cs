@@ -161,10 +161,10 @@ namespace RyanDPI
         private void ApplyNativeWindowIcons()
         {
             // Explicitly push BIG (taskbar / Alt-Tab) and SMALL (window) HICONs via WM_SETICON
-            // directly from the embedded ryandpi.ico so Windows 11 Taskbar never shows a stale cached icon.
+            // directly from the embedded ryanprivacy.ico so Windows 11 Taskbar never shows a stale cached icon.
             try
             {
-                var sri = Application.GetResourceStream(new Uri("pack://application:,,,/RyanPrivacy;component/Resources/ryandpi.ico", UriKind.Absolute));
+                var sri = Application.GetResourceStream(new Uri("pack://application:,,,/RyanPrivacy;component/Resources/ryanprivacy.ico", UriKind.Absolute));
                 if (sri == null) return;
 
                 byte[] icoBytes;
@@ -599,10 +599,21 @@ namespace RyanDPI
         {
             if (PageHome == null || PageVpn == null || PageSettings == null || PageTools == null) return;
 
+            bool isVpn = NavVpn.IsChecked == true;
             PageHome.Visibility = NavHome.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
-            PageVpn.Visibility = NavVpn.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+            PageVpn.Visibility = isVpn ? Visibility.Visible : Visibility.Collapsed;
             PageSettings.Visibility = NavSettings.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             PageTools.Visibility = NavTools.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+
+            // Keep RyanVPN visibly purple and RyanDPI its default Neon Red
+            if (TxtBrandBadge != null)
+            {
+                var key = isVpn ? "VpnAccentLightBrush" : "AccentCyanBrush";
+                if (TryFindResource(key) is Brush b)
+                {
+                    TxtBrandBadge.Foreground = b;
+                }
+            }
         }
 
         #endregion

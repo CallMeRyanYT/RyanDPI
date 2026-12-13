@@ -130,3 +130,88 @@ fun DpiShieldLogo(
         )
     }
 }
+
+/**
+ * Monochrome Black & White RyanPrivacy ("RP") Shield emblem for the top brand lockup.
+ * Pure pitch-black background with crisp white double-lined shield, "RP" letters, and white accent bar.
+ */
+@Composable
+fun PrivacyShieldLogo(
+    size: Dp,
+    modifier: Modifier = Modifier
+) {
+    val textSizeSp = (size.value * 0.30f).sp
+
+    Box(
+        modifier = modifier.size(size),
+        contentAlignment = Alignment.Center
+    ) {
+        Spacer(
+            modifier = Modifier
+                .size(size)
+                .drawWithCache {
+                    val w = this.size.width
+                    val h = this.size.height
+
+                    fun buildShieldPath(inset: Float): Path {
+                        val left = w * (0.14f + inset)
+                        val right = w * (0.86f - inset)
+                        val top = h * (0.08f + inset)
+                        val shoulderY = h * (0.23f + inset * 0.6f)
+                        val midY = h * 0.54f
+                        val bottom = h * (0.92f - inset)
+
+                        return Path().apply {
+                            moveTo(w * 0.5f, top)
+                            lineTo(right, shoulderY)
+                            lineTo(right, midY)
+                            cubicTo(
+                                right, h * 0.74f,
+                                w * 0.71f, h * 0.85f,
+                                w * 0.5f, bottom
+                            )
+                            cubicTo(
+                                w * 0.29f, h * 0.85f,
+                                left, h * 0.74f,
+                                left, midY
+                            )
+                            lineTo(left, shoulderY)
+                            close()
+                        }
+                    }
+
+                    val shieldPath = buildShieldPath(0f)
+                    val innerPath = buildShieldPath(0.065f)
+                    val center = Offset(w / 2f, h / 2f)
+                    val glowRadius = w * 0.52f
+                    val bodyBrush = Brush.linearGradient(
+                        colors = listOf(Color(0xFF121216), Color(0xFF040406)),
+                        start = Offset(0f, 0f),
+                        end = Offset(w, h)
+                    )
+                    val outerStroke = Stroke(width = w * 0.055f, join = StrokeJoin.Round)
+                    val innerStroke = Stroke(width = w * 0.018f, join = StrokeJoin.Round)
+                    val glowBrush = Brush.radialGradient(
+                        colors = listOf(Color(0x30FFFFFF), Color.Transparent),
+                        center = center,
+                        radius = glowRadius
+                    )
+
+                    onDrawBehind {
+                        drawCircle(brush = glowBrush, radius = glowRadius, center = center)
+                        drawPath(path = shieldPath, brush = bodyBrush)
+                        drawPath(path = shieldPath, color = Color.White, style = outerStroke)
+                        drawPath(path = innerPath, color = Color(0x99FFFFFF), style = innerStroke)
+                    }
+                }
+        )
+
+        Text(
+            text = "RP",
+            color = Color.White,
+            fontSize = textSizeSp,
+            fontWeight = FontWeight.Black,
+            letterSpacing = (size.value * 0.02f).sp
+        )
+    }
+}

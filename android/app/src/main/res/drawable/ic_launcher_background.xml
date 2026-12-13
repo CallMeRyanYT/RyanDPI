@@ -4,12 +4,12 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Deep pitch-black background -->
+    <!-- Pure pitch-black background -->
     <path
-        android:fillColor="#07070A"
+        android:fillColor="#050507"
         android:pathData="M0,0 H108 V108 H0 Z" />
-    <!-- Subtle crimson radial ambient ring -->
+    <!-- Subtle monochrome white radial ambient ring -->
     <path
-        android:fillColor="#18FF1E3C"
+        android:fillColor="#14FFFFFF"
         android:pathData="M54,18 A36,36 0 1,0 54,90 A36,36 0 1,0 54,18 Z" />
 </vector>

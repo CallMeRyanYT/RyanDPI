@@ -302,7 +302,7 @@ private fun TopHeaderBar(
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        DpiShieldLogo(size = 38.dp, active = false)
+        PrivacyShieldLogo(size = 38.dp)
         Spacer(modifier = Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {

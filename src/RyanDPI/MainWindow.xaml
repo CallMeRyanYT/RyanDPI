@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:views="clr-namespace:RyanDPI.Views"
         Title="RyanPrivacy"
-        Icon="pack://application:,,,/RyanPrivacy;component/Resources/ryandpi.ico"
+        Icon="pack://application:,,,/RyanPrivacy;component/Resources/ryanprivacy.ico"
         Width="640" Height="760"
         MinWidth="600" MinHeight="680"
         WindowStartupLocation="CenterScreen"
@@ -43,29 +43,39 @@
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
 
-                <!-- Brand Lockup: Black & Neon Red DPI Shield Logo -->
+                <!-- Brand Lockup: Black & White RyanPrivacy (RP) Shield Logo -->
                 <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                     <Border Width="34" Height="34" CornerRadius="9"
-                            Background="#070709"
-                            BorderBrush="#99FF1E3C"
-                            BorderThickness="1"
+                            Background="#050507"
+                            BorderBrush="#D9FFFFFF"
+                            BorderThickness="1.2"
                             Margin="0,0,10,0">
                         <Border.Effect>
-                            <DropShadowEffect Color="#FF1736" BlurRadius="10" ShadowDepth="0" Opacity="0.45"/>
+                            <DropShadowEffect Color="#FFFFFF" BlurRadius="8" ShadowDepth="0" Opacity="0.30"/>
                         </Border.Effect>
                         <Grid Width="26" Height="26" HorizontalAlignment="Center" VerticalAlignment="Center">
-                            <Path Data="M13,1.5 L23.5,5.5 C23.5,14 19.5,20.5 13,24.5 C6.5,20.5 2.5,14 2.5,5.5 Z"
-                                  Fill="#090507"
-                                  Stroke="#FF1E3C"
-                                  StrokeThickness="1.8"
+                            <Path Data="M13,1.5 L23.5,5.5 L23.5,12.8 C23.5,18.2 19.5,22.2 13,24.5 C6.5,22.2 2.5,18.2 2.5,12.8 L2.5,5.5 Z"
+                                  Fill="#08080A"
+                                  Stroke="#FFFFFF"
+                                  StrokeThickness="1.7"
                                   StrokeLineJoin="Round"/>
-                            <TextBlock Text="DPI"
+                            <Path Data="M13,3.8 L21.2,6.9 L21.2,12.7 C21.2,17.0 18.0,20.2 13,22.1 C8.0,20.2 4.8,17.0 4.8,12.7 L4.8,6.9 Z"
+                                  Fill="Transparent"
+                                  Stroke="#99FFFFFF"
+                                  StrokeThickness="0.65"
+                                  StrokeLineJoin="Round"/>
+                            <TextBlock Text="RP"
                                        FontFamily="{StaticResource FontBold}"
-                                       FontSize="7.8"
-                                       Foreground="#FF3352"
+                                       FontSize="8.6"
+                                       Foreground="#FFFFFF"
                                        HorizontalAlignment="Center"
                                        VerticalAlignment="Center"
-                                       Margin="0,-1,0,0"/>
+                                       Margin="0,-2.5,0,0"/>
+                            <Border Width="9" Height="1.3" CornerRadius="0.7"
+                                    Background="#FFFFFF"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Bottom"
+                                    Margin="0,0,0,5.2"/>
                         </Grid>
                     </Border>
                     <TextBlock Text="RyanPrivacy"
@@ -172,7 +182,7 @@
                 <UniformGrid Columns="4">
                     <RadioButton x:Name="NavHome" Content="RyanDPI" Style="{StaticResource NavTabStyle}"
                                  GroupName="MainNav" IsChecked="True" Checked="Nav_Checked"/>
-                    <RadioButton x:Name="NavVpn" Content="RyanVPN" Style="{StaticResource NavTabStyle}"
+                    <RadioButton x:Name="NavVpn" Content="RyanVPN" Style="{StaticResource VpnNavTabStyle}"
                                  GroupName="MainNav" Checked="Nav_Checked"/>
                     <RadioButton x:Name="NavSettings" Content="Settings" Style="{StaticResource NavTabStyle}"
                                  GroupName="MainNav" Checked="Nav_Checked"/>

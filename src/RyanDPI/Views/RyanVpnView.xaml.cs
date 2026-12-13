@@ -121,9 +121,9 @@ namespace RyanDPI.Views
             var s = _vpn.Store.Settings;
             _profileItems.Clear();
 
-            var cardAlt = (Brush)(TryFindResource("BgCardAltBrush") ?? Brushes.Black);
-            var borderSubtle = (Brush)(TryFindResource("BorderSubtleBrush") ?? Brushes.DimGray);
-            var accentBrush = (Brush)(TryFindResource("AccentCyanBrush") ?? Brushes.Crimson);
+            var cardAlt = (Brush)(TryFindResource("VpnCardAltBgBrush") ?? Brushes.Black);
+            var borderSubtle = (Brush)(TryFindResource("VpnBorderSubtleBrush") ?? Brushes.DimGray);
+            var accentBrush = (Brush)(TryFindResource("VpnAccentBrush") ?? Brushes.MediumPurple);
 
             // Country-grouped & favorite-sorted ordering
             var ordered = s.Profiles
@@ -233,8 +233,23 @@ namespace RyanDPI.Views
         private void UpdateConnectionButtons()
         {
             if (_vpn == null) return;
-            BtnVpnConnect.Content = _vpn.IsTunRunning ? "Disconnect RyanVPN" : "Connect RyanVPN";
+            bool tunActive = _vpn.IsTunRunning;
+            bool anyActive = tunActive || _vpn.IsSmartBridgeRunning;
+            BtnVpnConnect.Content = tunActive ? "Disconnect RyanVPN" : "Connect RyanVPN";
             BtnToggleSmartBridge.Content = _vpn.IsSmartBridgeRunning ? "Stop Firefox Bridge" : "Start Firefox Bridge";
+
+            // Purple RyanVPN shield glow (bright luminous purple when active, deep neon purple when standby)
+            var activePurple = Color.FromRgb(192, 132, 252); // #C084FC
+            var basePurple = Color.FromRgb(168, 85, 247);    // #A855F7
+            var emerald = Color.FromRgb(0, 230, 118);        // #00E676
+
+            VpnShieldOuter.BorderBrush = new SolidColorBrush(anyActive ? activePurple : basePurple);
+            VpnShieldPath.Stroke = new SolidColorBrush(anyActive ? activePurple : basePurple);
+            TxtVpnShieldLabel.Foreground = new SolidColorBrush(anyActive ? Colors.White : activePurple);
+            VpnShieldBar.Background = new SolidColorBrush(anyActive ? emerald : basePurple);
+            VpnShieldGlow.Color = anyActive ? activePurple : basePurple;
+            VpnShieldGlow.Opacity = anyActive ? 0.72 : 0.45;
+            TxtActiveNodeBadge.Foreground = new SolidColorBrush(anyActive ? emerald : activePurple);
         }
 
         private void OnTelemetryUpdated(VpnTelemetrySnapshot snap)
