@@ -1025,19 +1025,6 @@ namespace RyanDPI
             }
         }
 
-        private async void ChkDiscordSafeQuick_Click(object sender, RoutedEventArgs e)
-        {
-            if (_isUpdatingLanguage) return;
-            _settings.DiscordScreenShareSafeMode = ChkDiscordSafeHome.IsChecked == true;
-            ChkDiscordSafe.IsChecked = _settings.DiscordScreenShareSafeMode;
-            _settings.Save();
-            if (_currentStatus?.IsInstalled == true)
-            {
-                await _engine.ApplySettingsAndRestartAsync(_settings);
-                await RefreshStatusAsync();
-            }
-        }
-
         private async void BtnRunSelfTest_Click(object sender, RoutedEventArgs e)
         {
             if (_isBusy) return;
@@ -1108,8 +1095,6 @@ namespace RyanDPI
                 ChkTunnelUdp.IsChecked = _settings.TunnelUdp;
                 ChkVmHarmony.IsChecked = _settings.VmVpnHarmonyMode;
                 ChkVmHarmonyHome.IsChecked = _settings.VmVpnHarmonyMode;
-                ChkDiscordSafe.IsChecked = _settings.DiscordScreenShareSafeMode;
-                ChkDiscordSafeHome.IsChecked = _settings.DiscordScreenShareSafeMode;
                 ChkAutoUpdate.IsChecked = _settings.AutoUpdateOnStartup;
 
                 _excludedApps.Clear();
@@ -1354,9 +1339,7 @@ namespace RyanDPI
             _settings.BypassLan = ChkBypassLan.IsChecked == true;
             _settings.TunnelUdp = ChkTunnelUdp.IsChecked == true;
             _settings.VmVpnHarmonyMode = ChkVmHarmony.IsChecked == true;
-            _settings.DiscordScreenShareSafeMode = ChkDiscordSafe.IsChecked == true;
             ChkVmHarmonyHome.IsChecked = _settings.VmVpnHarmonyMode;
-            ChkDiscordSafeHome.IsChecked = _settings.DiscordScreenShareSafeMode;
             _settings.AutoUpdateOnStartup = ChkAutoUpdate.IsChecked == true;
             _settings.ExcludedApps = _excludedApps.ToList();
 

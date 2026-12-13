@@ -527,32 +527,19 @@
                         </StackPanel>
                     </Border>
 
-                    <!-- Quick Harmony & Discord Screen Share Safety Card (RyanDPI Tab) -->
+                    <!-- Quick VM / VPN Harmony Card (RyanDPI Tab) -->
                     <Border Style="{StaticResource CardBorderStyle}" Margin="0,14,0,0">
-                        <StackPanel>
-                            <Grid Margin="0,0,0,10">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="Auto"/>
-                                </Grid.ColumnDefinitions>
-                                <StackPanel Grid.Column="0" Margin="0,0,12,0">
-                                    <TextBlock Text="VM / VPN Harmony Mode" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}"/>
-                                    <TextBlock Text="Excludes WireGuard UDP (51820 + local profile ports), VM hypervisors &amp; Smart Firefox Bridge (127.0.0.1:25344) from DPI interference." FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
-                                </StackPanel>
-                                <CheckBox x:Name="ChkVmHarmonyHome" Grid.Column="1" Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center" Click="ChkHarmonyQuick_Click"/>
-                            </Grid>
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="Auto"/>
-                                </Grid.ColumnDefinitions>
-                                <StackPanel Grid.Column="0" Margin="0,0,12,0">
-                                    <TextBlock Text="Discord Screen Share &amp; Phoenix Safe Mode" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}"/>
-                                    <TextBlock Text="Protects Discord / Discord Phoenix (Rust) WebRTC video UDP (50000–65535) &amp; TURN UDP/443 from black-screen packet drops." FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
-                                </StackPanel>
-                                <CheckBox x:Name="ChkDiscordSafeHome" Grid.Column="1" Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center" Click="ChkDiscordSafeQuick_Click"/>
-                            </Grid>
-                        </StackPanel>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" Margin="0,0,12,0">
+                                <TextBlock Text="VM / VPN Harmony Mode" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}"/>
+                                <TextBlock Text="Excludes WireGuard UDP (51820 + local profile ports), VM hypervisors &amp; Smart Firefox Bridge (127.0.0.1:25344) from DPI interference." FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+                            </StackPanel>
+                            <CheckBox x:Name="ChkVmHarmonyHome" Grid.Column="1" Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center" Click="ChkHarmonyQuick_Click"/>
+                        </Grid>
                     </Border>
 
                 </StackPanel>
@@ -824,21 +811,6 @@
                                                    FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
                                     </StackPanel>
                                     <CheckBox Grid.Column="1" x:Name="ChkVmHarmony" Style="{StaticResource ToggleSwitchStyle}"
-                                              VerticalAlignment="Center"/>
-                                </Grid>
-
-                                <Grid Margin="0,0,0,12">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
-                                    <StackPanel Grid.Column="0" Margin="0,0,12,0">
-                                        <TextBlock Text="Discord Screen Share &amp; Phoenix Safe Mode" FontSize="13" FontWeight="SemiBold"
-                                                   Foreground="{DynamicResource TextPrimaryBrush}"/>
-                                        <TextBlock Text="Keeps Discord / Discord Phoenix WebRTC Go Live UDP media uncorrupted and scopes QUIC blocks to browsers only."
-                                                   FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
-                                    </StackPanel>
-                                    <CheckBox Grid.Column="1" x:Name="ChkDiscordSafe" Style="{StaticResource ToggleSwitchStyle}"
                                               VerticalAlignment="Center"/>
                                 </Grid>
 

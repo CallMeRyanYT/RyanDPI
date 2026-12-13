@@ -114,7 +114,12 @@ namespace RyanDPI.Models
         public bool BypassLan { get; set; } = true;
         public bool TunnelUdp { get; set; } = false;
         public bool VmVpnHarmonyMode { get; set; } = true;
-        public bool DiscordScreenShareSafeMode { get; set; } = true;
+        // Always-on built-in engine protection for Discord & Discord Phoenix WebRTC Go Live UDP media.
+        public bool DiscordScreenShareSafeMode
+        {
+            get => true;
+            set { }
+        }
         public string DismissedUpdateVersion { get; set; } = string.Empty;
         public List<string> ExcludedApps { get; set; } = new();
 
@@ -195,23 +200,9 @@ namespace RyanDPI.Models
                 rawStrategy.Replace("\r", " ").Replace("\n", " ")
                     .Split(' ', StringSplitOptions.RemoveEmptyEntries));
 
-            // Attach UDP fake (-a 1) ONLY when TunnelUdp is ON AND DiscordScreenShareSafeMode is OFF!
-            // In Discord Screen Share Safe Mode (default ON), we never inject corrupted UDP fake packets into
-            // WebRTC Go Live video streams (UDP 50000-65535), preventing outgoing/incoming black screens!
-            if (TunnelUdp && !DiscordScreenShareSafeMode && !sanitized.Contains(" -a ") && !sanitized.StartsWith("-a "))
-            {
-                const string autoNoneToken = "--auto=none ";
-                int idx = sanitized.IndexOf(autoNoneToken, StringComparison.Ordinal);
-                if (idx >= 0)
-                {
-                    sanitized = sanitized.Insert(idx + autoNoneToken.Length, "-a 1 ");
-                }
-                else
-                {
-                    baseFlags += " -a 1";
-                }
-            }
-
+            // Discord Screen Share & Phoenix Safe Mode is always ON by design:
+            // never inject -a 1 UDP fake packets into WebRTC Go Live video streams (UDP 50000-65535),
+            // preventing outgoing/incoming black screens on standard Discord and Discord Phoenix (Rust).
             return $"{baseFlags} {sanitized}";
         }
 
