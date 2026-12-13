@@ -21,6 +21,8 @@ namespace RyanDPI.Services
     {
         public string Name { get; init; } = string.Empty;
         public bool Passed { get; init; }
+        public bool IsWarning { get; init; }
+        public string? StatusLabel { get; init; }
         public long LatencyMs { get; init; }
         public string Detail { get; init; } = string.Empty;
     }
@@ -275,48 +277,55 @@ namespace RyanDPI.Services
             CancellationToken ct = default)
         {
             var results = new List<DiscordDiagnosticCheck>();
+            var detection = DetectInstalledAndRunningClients();
+
+            // Route HTTPS checks through local RyanDPI SOCKS5 engine when running (since RyanPrivacy.exe
+            // itself is excluded from ProxiFyre to prevent loops, direct UseProxy=false would bypass RyanDPI!).
+            int enginePort = settings.ActiveLocalEnginePort;
+            bool engineAlive = await IsLocalTcpPortOpenAsync("127.0.0.1", enginePort, 800, ct);
 
             using var handler = new SocketsHttpHandler
             {
                 AllowAutoRedirect = true,
                 ConnectTimeout = TimeSpan.FromSeconds(5),
-                UseProxy = false
+                UseProxy = engineAlive,
+                Proxy = engineAlive ? new WebProxy($"socks5://127.0.0.1:{enginePort}") : null
             };
             using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(7) };
             http.DefaultRequestHeaders.UserAgent.ParseAdd($"RyanPrivacy-DiscordDiag/{AutoUpdateService.GetCurrentVersionString()}");
 
             var httpTasks = await Task.WhenAll(
-                ProbeTlsEndpointAsync(http, "Discord API & Gateway (TLS)", "https://discord.com/api/v10/gateway", HttpMethod.Get, ct),
-                ProbeTlsEndpointAsync(http, "Phoenix Updater (updates.discord.com)", "https://updates.discord.com/distributions/app/manifests/latest?channel=stable&platform=win&arch=x64", HttpMethod.Head, ct),
-                ProbeTlsEndpointAsync(http, "Discord Media CDN (cdn.discordapp.com)", "https://cdn.discordapp.com/", HttpMethod.Head, ct),
+                ProbeTlsEndpointAsync(http, "Discord API & Gateway (TLS)", "https://discord.com/api/v10/gateway", HttpMethod.Get, detection.RunningProcesses, ct),
+                ProbeTlsEndpointAsync(http, "Phoenix Updater (updates.discord.com)", "https://updates.discord.com/distributions/app/manifests/latest?channel=stable&platform=win&arch=x64", HttpMethod.Head, detection.RunningProcesses, ct),
+                ProbeTlsEndpointAsync(http, "Discord Media CDN (cdn.discordapp.com)", "https://cdn.discordapp.com/", HttpMethod.Head, detection.RunningProcesses, ct),
                 ProbeUdpStunAndLargeMtuAsync(ct)
             );
 
             results.AddRange(httpTasks);
 
             // (d) Client detection + rule match verification
-            var detection = DetectInstalledAndRunningClients();
             var matchers = BuildProxiFyreDiscordAppMatchers(includeUpdaters: true);
             var clientParts = new List<string>();
             if (detection.PhoenixInstalled) clientParts.Add("Discord Phoenix (Rust)");
             if (detection.LegacyDiscordInstalled) clientParts.Add("Discord Desktop");
             if (clientParts.Count == 0) clientParts.Add("Not installed yet");
 
-            string runningSummary = detection.RunningProcesses.Count > 0
+            bool hasRunning = detection.RunningProcesses.Count > 0;
+            string runningSummary = hasRunning
                 ? $"Running: {string.Join(", ", detection.RunningProcesses)}"
-                : "No Discord process currently running";
+                : "No running Discord instance found";
 
             bool allRunningMatched = detection.RunningProcesses.All(r =>
                 matchers.Any(m => m.Equals(r, StringComparison.OrdinalIgnoreCase)));
 
-            string mediaMode = settings.DiscordScreenShareSafeMode
-                ? "Screen Share Safe Mode ON (UDP media uncorrupted)"
-                : "Screen Share Safe Mode OFF (UDP fake packets enabled)";
+            string mediaMode = "Screen Share Safe Mode ON (UDP media uncorrupted)";
 
             results.Add(new DiscordDiagnosticCheck
             {
                 Name = "Discord & Phoenix Client Match",
-                Passed = allRunningMatched,
+                Passed = hasRunning && allRunningMatched,
+                IsWarning = !hasRunning,
+                StatusLabel = !hasRunning ? "No Instance" : (allRunningMatched ? null : "Mismatch"),
                 LatencyMs = 1,
                 Detail = $"{string.Join(" + ", clientParts)} | {runningSummary} | {mediaMode}"
             });
@@ -324,8 +333,24 @@ namespace RyanDPI.Services
             return results;
         }
 
+        private static async Task<bool> IsLocalTcpPortOpenAsync(string host, int port, int timeoutMs, CancellationToken ct)
+        {
+            try
+            {
+                using var tcp = new TcpClient();
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                cts.CancelAfter(timeoutMs);
+                await tcp.ConnectAsync(host, port, cts.Token);
+                return tcp.Connected;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static async Task<DiscordDiagnosticCheck> ProbeTlsEndpointAsync(
-            HttpClient http, string name, string url, HttpMethod method, CancellationToken ct)
+            HttpClient http, string name, string url, HttpMethod method, List<string> runningDiscordProcs, CancellationToken ct)
         {
             var sw = Stopwatch.StartNew();
             try
@@ -339,27 +364,54 @@ namespace RyanDPI.Services
                 sw.Stop();
                 int code = (int)resp.StatusCode;
                 bool ok = code >= 200 && code < 500;
-                return new DiscordDiagnosticCheck
+                if (ok)
                 {
-                    Name = name,
-                    Passed = ok,
-                    LatencyMs = sw.ElapsedMilliseconds,
-                    Detail = ok ? $"Reachable (HTTP {code}, Rust/TLS OK)" : $"Unexpected HTTP {code}"
-                };
+                    string runTag = runningDiscordProcs.Count > 0 ? $" • Running ({runningDiscordProcs[0]})" : "";
+                    return new DiscordDiagnosticCheck
+                    {
+                        Name = name,
+                        Passed = true,
+                        LatencyMs = sw.ElapsedMilliseconds,
+                        Detail = $"Reachable (HTTP {code}, Rust/TLS OK){runTag}"
+                    };
+                }
+
+                return BuildSmartDiscordUnreachable(name, sw.ElapsedMilliseconds, $"Unexpected HTTP {code}", runningDiscordProcs);
             }
             catch (Exception ex)
             {
                 sw.Stop();
                 var err = ex.InnerException?.Message ?? ex.Message;
-                if (err.Length > 72) err = err[..72] + "...";
+                if (err.Length > 68) err = err[..68] + "...";
+                return BuildSmartDiscordUnreachable(name, sw.ElapsedMilliseconds, err, runningDiscordProcs);
+            }
+        }
+
+        private static DiscordDiagnosticCheck BuildSmartDiscordUnreachable(
+            string name, long latencyMs, string err, List<string> runningDiscordProcs)
+        {
+            if (runningDiscordProcs.Count == 0)
+            {
                 return new DiscordDiagnosticCheck
                 {
                     Name = name,
                     Passed = false,
-                    LatencyMs = sw.ElapsedMilliseconds,
-                    Detail = $"Blocked / Failed: {err}"
+                    IsWarning = true,
+                    StatusLabel = "No Instance",
+                    LatencyMs = latencyMs,
+                    Detail = "No running Discord instance found — couldn't reach endpoint"
                 };
             }
+
+            return new DiscordDiagnosticCheck
+            {
+                Name = name,
+                Passed = false,
+                IsWarning = false,
+                StatusLabel = "Blocked",
+                LatencyMs = latencyMs,
+                Detail = $"Discord running ({string.Join(", ", runningDiscordProcs)}) but connection failed — {err}"
+            };
         }
 
         /// <summary>

@@ -1010,6 +1010,10 @@ namespace RyanDPI
                 {
                     Name = d.Name,
                     Passed = d.Passed,
+                    StateOverride = d.Passed
+                        ? SelfTestState.Passed
+                        : (d.IsWarning ? SelfTestState.Warning : SelfTestState.Failed),
+                    StatusLabel = d.StatusLabel,
                     LatencyMs = d.LatencyMs,
                     Summary = d.Detail
                 }).ToList();
@@ -1070,18 +1074,31 @@ namespace RyanDPI
         {
             _selfTestItems.Clear();
             var okBrush = (Brush)FindResource("SuccessBrush");
+            var warnBrush = (Brush)FindResource("WarningBrush");
             var failBrush = (Brush)FindResource("DangerBrush");
 
             foreach (var r in results)
             {
+                var state = r.EffectiveState;
+                var brush = state switch
+                {
+                    SelfTestState.Passed => okBrush,
+                    SelfTestState.Warning => warnBrush,
+                    _ => failBrush
+                };
+                var label = state switch
+                {
+                    SelfTestState.Passed => r.LatencyMs <= 0 ? "<1 ms" : $"{r.LatencyMs} ms",
+                    SelfTestState.Warning => !string.IsNullOrWhiteSpace(r.StatusLabel) ? r.StatusLabel! : "No Instance",
+                    _ => !string.IsNullOrWhiteSpace(r.StatusLabel) ? r.StatusLabel! : LocalizationService.T("SelfTest_Failed")
+                };
+
                 _selfTestItems.Add(new SelfTestDisplayItem
                 {
                     Name = r.Name,
                     Summary = r.Summary,
-                    LatencyText = r.Passed
-                        ? (r.LatencyMs <= 0 ? "<1 ms" : $"{r.LatencyMs} ms")
-                        : LocalizationService.T("SelfTest_Failed"),
-                    StatusBrush = r.Passed ? okBrush : failBrush
+                    LatencyText = label,
+                    StatusBrush = brush
                 });
             }
         }

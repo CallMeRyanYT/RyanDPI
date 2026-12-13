@@ -813,22 +813,29 @@ namespace RyanDPI.Services
             sw.Stop();
 
             bool enginePassed = engineSvcRunning && routerSvcRunning && socksAlive;
+            bool noEngineInstance = !engineSvcRunning && !routerSvcRunning && !socksAlive;
             string engineSummary = enginePassed
                 ? (settings.Region == RegionPreset.Brazil
                     ? LocalizationService.Tf("SelfTest_BrazilEngineActive", $"{probeHost}:{probePort}")
                     : LocalizationService.Tf("SelfTest_LocalEngineActive", probePort))
-                : (!engineSvcRunning && socksAlive)
-                    ? LocalizationService.T("SelfTest_LocalEngineLegacy")
-                    : !engineSvcRunning
-                        ? LocalizationService.T("SelfTest_LocalEngineStopped")
-                        : !routerSvcRunning
-                            ? LocalizationService.T("SelfTest_LocalRouterStopped")
-                            : LocalizationService.Tf("SelfTest_LocalPortUnreachable", probePort);
+                : noEngineInstance
+                    ? "No running RyanDPI instance found — click Install & Enable first"
+                    : (!engineSvcRunning && socksAlive)
+                        ? LocalizationService.T("SelfTest_LocalEngineLegacy")
+                        : !engineSvcRunning
+                            ? LocalizationService.T("SelfTest_LocalEngineStopped")
+                            : !routerSvcRunning
+                                ? LocalizationService.T("SelfTest_LocalRouterStopped")
+                                : LocalizationService.Tf("SelfTest_LocalPortUnreachable", probePort);
 
             results.Add(new SelfTestCheckResult
             {
                 Name = LocalizationService.T("SelfTest_LocalEngine"),
                 Passed = enginePassed,
+                StateOverride = enginePassed
+                    ? SelfTestState.Passed
+                    : (noEngineInstance ? SelfTestState.Warning : SelfTestState.Failed),
+                StatusLabel = noEngineInstance ? "No Instance" : null,
                 LatencyMs = sw.ElapsedMilliseconds,
                 Summary = engineSummary
             });
@@ -847,8 +854,12 @@ namespace RyanDPI.Services
                     {
                         Name = LocalizationService.T("SelfTest_BrazilExitCheck"),
                         Passed = false,
+                        StateOverride = noEngineInstance ? SelfTestState.Warning : SelfTestState.Failed,
+                        StatusLabel = noEngineInstance ? "No Instance" : null,
                         LatencyMs = 0,
-                        Summary = LocalizationService.T("SelfTest_LocalEngineStopped")
+                        Summary = noEngineInstance
+                            ? "No running RyanDPI instance found"
+                            : LocalizationService.T("SelfTest_LocalEngineStopped")
                     });
                 }
 
@@ -865,12 +876,12 @@ namespace RyanDPI.Services
                 directHttp.DefaultRequestHeaders.UserAgent.ParseAdd($"RyanDPI-HealthCheck/{AutoUpdateService.GetCurrentVersionString()}");
 
                 var brChecks = await Task.WhenAll(
-                    ProbeHttpEndpointAsync(proxyHttp, LocalizationService.T("SelfTest_Discord"), "https://discord.com/api/v10/gateway", HttpMethod.Get),
-                    ProbeHttpEndpointAsync(proxyHttp, LocalizationService.T("SelfTest_DiscordMedia"), "https://cdn.discordapp.com/", HttpMethod.Head),
+                    ProbeHttpEndpointAsync(proxyHttp, LocalizationService.T("SelfTest_Discord"), "https://discord.com/api/v10/gateway", HttpMethod.Get, DiscordAppProcesses, "Discord"),
+                    ProbeHttpEndpointAsync(proxyHttp, LocalizationService.T("SelfTest_DiscordMedia"), "https://cdn.discordapp.com/", HttpMethod.Head, DiscordAppProcesses, "Discord"),
                     ProbeHttpEndpointAsync(directHttp, LocalizationService.T("SelfTest_DirectGameBaseline"), "https://1.1.1.1/cdn-cgi/trace", HttpMethod.Get));
 
                 results.AddRange(brChecks);
-                if (settings.UsesBuiltInUsqueService && results.Any(r => !r.Passed))
+                if (settings.UsesBuiltInUsqueService && results.Any(r => r.EffectiveState == SelfTestState.Failed))
                 {
                     LogUsqueTail();
                 }
@@ -910,37 +921,98 @@ namespace RyanDPI.Services
             });
 
             // 3. Parallel live HTTPS reachability + warm keep-alive ping tests
-            using var handler = CreateOptionalSocksHandler(null, 0, null, null);
-            using var http = new HttpClient(handler)
+            // CRITICAL: RyanPrivacy.exe is excluded from ProxiFyre to prevent loops, so when the local
+            // RyanDPI SOCKS5 engine is running we MUST route blocked-target probes through 127.0.0.1:<port>
+            // to test the actual DPI bypass path, while Direct Speed Baseline stays on directHttp!
+            using var bypassHandler = CreateOptionalSocksHandler(socksAlive ? probeHost : null, socksAlive ? probePort : 0, null, null);
+            using var bypassHttp = new HttpClient(bypassHandler)
+            {
+                Timeout = TimeSpan.FromSeconds(7)
+            };
+            bypassHttp.DefaultRequestHeaders.UserAgent.ParseAdd($"RyanDPI-HealthCheck/{AutoUpdateService.GetCurrentVersionString()}");
+
+            using var baselineHandler = CreateOptionalSocksHandler(null, 0, null, null);
+            using var baselineHttp = new HttpClient(baselineHandler)
             {
                 Timeout = TimeSpan.FromSeconds(6)
             };
-            http.DefaultRequestHeaders.UserAgent.ParseAdd($"RyanDPI-HealthCheck/{AutoUpdateService.GetCurrentVersionString()}");
+            baselineHttp.DefaultRequestHeaders.UserAgent.ParseAdd($"RyanDPI-HealthCheck/{AutoUpdateService.GetCurrentVersionString()}");
 
             var endpoints = settings.Region == RegionPreset.Russia
-                ? new (string Name, string Url, HttpMethod WarmMethod)[]
+                ? new (string Name, string Url, HttpMethod WarmMethod, bool UseDirect, string[]? AppProcs, string? AppLabel)[]
                 {
-                    (LocalizationService.T("SelfTest_Discord"), "https://discord.com/api/v10/gateway", HttpMethod.Get),
-                    (LocalizationService.T("SelfTest_YouTube"), "https://www.youtube.com/", HttpMethod.Head),
-                    ("YouTube Video (GGC)", "https://redirector.googlevideo.com/report_mapping", HttpMethod.Get),
-                    ("YouTube Thumbnails", "https://i.ytimg.com/generate_204", HttpMethod.Get),
-                    (LocalizationService.T("SelfTest_Instagram"), "https://www.instagram.com/", HttpMethod.Head),
-                    (LocalizationService.T("SelfTest_RobloxApp"), "https://clientsettings.roblox.com/v2/client-version/WindowsPlayer", HttpMethod.Get),
-                    (LocalizationService.T("SelfTest_DirectBaseline"), "https://1.1.1.1/cdn-cgi/trace", HttpMethod.Get)
+                    (LocalizationService.T("SelfTest_Discord"), "https://discord.com/api/v10/gateway", HttpMethod.Get, false, DiscordAppProcesses, "Discord"),
+                    (LocalizationService.T("SelfTest_YouTube"), "https://www.youtube.com/", HttpMethod.Head, false, BrowserAppProcesses, "browser"),
+                    ("YouTube Video (GGC)", "https://redirector.googlevideo.com/report_mapping", HttpMethod.Get, false, BrowserAppProcesses, "browser"),
+                    ("YouTube Thumbnails", "https://i.ytimg.com/generate_204", HttpMethod.Get, false, BrowserAppProcesses, "browser"),
+                    (LocalizationService.T("SelfTest_Instagram"), "https://www.instagram.com/", HttpMethod.Head, false, BrowserAppProcesses, "browser"),
+                    (LocalizationService.T("SelfTest_RobloxApp"), "https://clientsettings.roblox.com/v2/client-version/WindowsPlayer", HttpMethod.Get, false, RobloxPlayerProcesses, "Roblox"),
+                    (LocalizationService.T("SelfTest_DirectBaseline"), "https://1.1.1.1/cdn-cgi/trace", HttpMethod.Get, true, null, null)
                 }
-                : new (string Name, string Url, HttpMethod WarmMethod)[]
+                : new (string Name, string Url, HttpMethod WarmMethod, bool UseDirect, string[]? AppProcs, string? AppLabel)[]
                 {
-                    (LocalizationService.T("SelfTest_Discord"), "https://discord.com/api/v10/gateway", HttpMethod.Get),
-                    (LocalizationService.T("SelfTest_RobloxApp"), "https://clientsettings.roblox.com/v2/client-version/WindowsPlayer", HttpMethod.Get),
-                    (LocalizationService.T("SelfTest_RobloxStudio"), "https://clientsettings.roblox.com/v2/client-version/WindowsStudio64", HttpMethod.Get),
-                    (LocalizationService.T("SelfTest_RobloxWeb"), "https://www.roblox.com/", HttpMethod.Head),
-                    (LocalizationService.T("SelfTest_Wattpad"), "https://www.wattpad.com/", HttpMethod.Head),
-                    (LocalizationService.T("SelfTest_DirectBaseline"), "https://1.1.1.1/cdn-cgi/trace", HttpMethod.Get)
+                    (LocalizationService.T("SelfTest_Discord"), "https://discord.com/api/v10/gateway", HttpMethod.Get, false, DiscordAppProcesses, "Discord"),
+                    (LocalizationService.T("SelfTest_RobloxApp"), "https://clientsettings.roblox.com/v2/client-version/WindowsPlayer", HttpMethod.Get, false, RobloxPlayerProcesses, "Roblox"),
+                    (LocalizationService.T("SelfTest_RobloxStudio"), "https://clientsettings.roblox.com/v2/client-version/WindowsStudio64", HttpMethod.Get, false, RobloxStudioProcesses, "Roblox Studio"),
+                    (LocalizationService.T("SelfTest_RobloxWeb"), "https://www.roblox.com/", HttpMethod.Head, false, BrowserAppProcesses, "browser"),
+                    (LocalizationService.T("SelfTest_Wattpad"), "https://www.wattpad.com/", HttpMethod.Head, false, BrowserAppProcesses, "browser"),
+                    (LocalizationService.T("SelfTest_DirectBaseline"), "https://1.1.1.1/cdn-cgi/trace", HttpMethod.Get, true, null, null)
                 };
 
-            var endpointChecks = endpoints.Select(ep => ProbeHttpEndpointAsync(http, ep.Name, ep.Url, ep.WarmMethod));
+            var endpointChecks = endpoints.Select(ep => ProbeHttpEndpointAsync(
+                ep.UseDirect ? baselineHttp : bypassHttp,
+                ep.Name,
+                ep.Url,
+                ep.WarmMethod,
+                ep.AppProcs,
+                ep.AppLabel));
             results.AddRange(await Task.WhenAll(endpointChecks));
             return results;
+        }
+
+        private static readonly string[] DiscordAppProcesses =
+        {
+            "Discord", "DiscordPTB", "DiscordCanary", "DiscordDevelopment", "DiscordPhoenix", "discord-phoenix", "Vesktop", "ArmCord"
+        };
+
+        private static readonly string[] RobloxPlayerProcesses =
+        {
+            "RobloxPlayerBeta", "RobloxPlayerLauncher", "RobloxPlayer"
+        };
+
+        private static readonly string[] RobloxStudioProcesses =
+        {
+            "RobloxStudioBeta", "RobloxStudioLauncherBeta", "RobloxStudio"
+        };
+
+        private static readonly string[] BrowserAppProcesses =
+        {
+            "chrome", "msedge", "firefox", "brave", "opera", "opera_gx", "vivaldi", "zen", "yandex", "waterfox", "librewolf"
+        };
+
+        public static List<string> FindRunningAppInstances(string[]? processNames)
+        {
+            var found = new List<string>();
+            if (processNames == null || processNames.Length == 0) return found;
+            try
+            {
+                var set = new HashSet<string>(processNames, StringComparer.OrdinalIgnoreCase);
+                foreach (var p in Process.GetProcesses())
+                {
+                    try
+                    {
+                        if (set.Contains(p.ProcessName) &&
+                            !found.Contains(p.ProcessName, StringComparer.OrdinalIgnoreCase))
+                        {
+                            found.Add(p.ProcessName);
+                        }
+                    }
+                    catch { }
+                    finally { p.Dispose(); }
+                }
+            }
+            catch { }
+            return found;
         }
 
         private static SocketsHttpHandler CreateOptionalSocksHandler(string? socksHost, int socksPort, string? user, string? pass)
@@ -1018,8 +1090,15 @@ namespace RyanDPI.Services
             }
         }
 
-        private static async Task<SelfTestCheckResult> ProbeHttpEndpointAsync(HttpClient http, string name, string url, HttpMethod warmMethod)
+        private static async Task<SelfTestCheckResult> ProbeHttpEndpointAsync(
+            HttpClient http,
+            string name,
+            string url,
+            HttpMethod warmMethod,
+            string[]? appProcessNames = null,
+            string? appLabel = null)
         {
+            var runningApps = FindRunningAppInstances(appProcessNames);
             var coldSw = Stopwatch.StartNew();
             try
             {
@@ -1036,13 +1115,7 @@ namespace RyanDPI.Services
 
                 if (!ok)
                 {
-                    return new SelfTestCheckResult
-                    {
-                        Name = name,
-                        Passed = false,
-                        LatencyMs = coldMs,
-                        Summary = LocalizationService.Tf("SelfTest_UnexpectedHttp", code)
-                    };
+                    return BuildSmartUnreachableResult(name, coldMs, LocalizationService.Tf("SelfTest_UnexpectedHttp", code), appProcessNames, appLabel, runningApps);
                 }
 
                 if (warmMethod == HttpMethod.Get)
@@ -1068,12 +1141,19 @@ namespace RyanDPI.Services
                 }
                 catch { }
 
+                var unlockedText = LocalizationService.Tf("SelfTest_UnlockedFmt", code, coldMs);
+                if (runningApps.Count > 0)
+                {
+                    unlockedText += $" • Running ({runningApps[0]})";
+                }
+
                 return new SelfTestCheckResult
                 {
                     Name = name,
                     Passed = true,
+                    StateOverride = SelfTestState.Passed,
                     LatencyMs = livePingMs,
-                    Summary = LocalizationService.Tf("SelfTest_UnlockedFmt", code, coldMs)
+                    Summary = unlockedText
                 };
             }
             catch (Exception ex)
@@ -1081,14 +1161,56 @@ namespace RyanDPI.Services
                 coldSw.Stop();
                 var shortErr = ex.InnerException?.Message ?? ex.Message;
                 if (shortErr.Length > 60) shortErr = shortErr[..60] + "...";
+                return BuildSmartUnreachableResult(name, coldSw.ElapsedMilliseconds, shortErr, appProcessNames, appLabel, runningApps);
+            }
+        }
+
+        public static SelfTestCheckResult BuildSmartUnreachableResult(
+            string name,
+            long latencyMs,
+            string shortErr,
+            string[]? appProcessNames,
+            string? appLabel,
+            List<string> runningApps)
+        {
+            // Smart app-instance awareness:
+            // - If this target is tied to an app and NO running instance is found -> Yellow "No Instance" (warning, not error!)
+            // - If the target app IS currently running and a connection still cannot be made -> Red "Blocked" (real active problem!)
+            if (appProcessNames != null && appProcessNames.Length > 0)
+            {
+                if (runningApps.Count == 0)
+                {
+                    var targetName = string.IsNullOrWhiteSpace(appLabel) ? name : appLabel;
+                    return new SelfTestCheckResult
+                    {
+                        Name = name,
+                        Passed = false,
+                        StateOverride = SelfTestState.Warning,
+                        StatusLabel = "No Instance",
+                        LatencyMs = latencyMs,
+                        Summary = $"No running {targetName} instance found — connection unreachable"
+                    };
+                }
+
                 return new SelfTestCheckResult
                 {
                     Name = name,
                     Passed = false,
-                    LatencyMs = coldSw.ElapsedMilliseconds,
-                    Summary = LocalizationService.Tf("SelfTest_BlockedFmt", shortErr)
+                    StateOverride = SelfTestState.Failed,
+                    StatusLabel = "Blocked",
+                    LatencyMs = latencyMs,
+                    Summary = $"App running ({string.Join(", ", runningApps)}) but connection failed — {shortErr}"
                 };
             }
+
+            return new SelfTestCheckResult
+            {
+                Name = name,
+                Passed = false,
+                StateOverride = SelfTestState.Failed,
+                LatencyMs = latencyMs,
+                Summary = LocalizationService.Tf("SelfTest_BlockedFmt", shortErr)
+            };
         }
 
         public static bool TryParseEndpoint(string? raw, out string host, out int port)

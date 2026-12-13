@@ -35,10 +35,20 @@ namespace RyanDPI.Models
         public double Percent => TotalSteps > 0 ? Math.Clamp((double)StepIndex / TotalSteps * 100.0, 0, 100) : 0;
     }
 
+    public enum SelfTestState
+    {
+        Passed,
+        Warning,
+        Failed
+    }
+
     public sealed class SelfTestCheckResult
     {
         public string Name { get; init; } = string.Empty;
         public bool Passed { get; init; }
+        public SelfTestState? StateOverride { get; init; }
+        public SelfTestState EffectiveState => StateOverride ?? (Passed ? SelfTestState.Passed : SelfTestState.Failed);
+        public string? StatusLabel { get; init; }
         public long LatencyMs { get; init; }
         public string Summary { get; init; } = string.Empty;
     }

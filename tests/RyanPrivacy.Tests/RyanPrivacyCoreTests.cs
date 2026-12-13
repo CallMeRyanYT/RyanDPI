@@ -343,5 +343,25 @@ namespace RyanPrivacy.Tests
             okResp[9] ^= 0xFF;
             Assert.False(DiscordCompatibilityService.IsValidStunBindingResponse(okResp, req1200));
         }
+
+        [Fact]
+        public void SmartSelfTest_WarnsYellowWhenNoInstanceAndFailsRedWhenAppIsRunning()
+        {
+            var procs = new[] { "Discord", "DiscordPhoenix" };
+
+            // App NOT running + unreachable -> Yellow Warning ("No Instance"), NOT angry red error
+            var noInst = RyanDpiEngineService.BuildSmartUnreachableResult(
+                "Discord API", 150, "Connection reset", procs, "Discord", new List<string>());
+            Assert.Equal(SelfTestState.Warning, noInst.EffectiveState);
+            Assert.Equal("No Instance", noInst.StatusLabel);
+            Assert.Contains("No running Discord instance found", noInst.Summary);
+
+            // App IS running + unreachable -> Red Failed ("Blocked") identifying the active running app
+            var runningBlocked = RyanDpiEngineService.BuildSmartUnreachableResult(
+                "Discord API", 150, "Connection reset", procs, "Discord", new List<string> { "Discord" });
+            Assert.Equal(SelfTestState.Failed, runningBlocked.EffectiveState);
+            Assert.Equal("Blocked", runningBlocked.StatusLabel);
+            Assert.Contains("App running (Discord)", runningBlocked.Summary);
+        }
     }
 }
