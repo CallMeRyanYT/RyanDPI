@@ -42,9 +42,40 @@ namespace RyanDPI
                 return WindowsServiceHost.RunUsqueService(usqueExe, usqueCfg, port);
             }
 
+            // Headless Userspace Smart Firefox Bridge mode (Mode C ONLY: 127.0.0.1:25344, ZERO admin/TUN/DPI touch!)
+            if (args.Length >= 1 && args[0].Equals("--bridge-daemon", StringComparison.OrdinalIgnoreCase))
+            {
+                return RunHeadlessSmartBridge();
+            }
+
             var app = new App();
             app.InitializeComponent();
             return app.Run();
+        }
+
+        private static int RunHeadlessSmartBridge()
+        {
+            LogService.Initialize();
+            var dpiSettings = RyanDpiSettings.Load();
+            using var vpn = new RyanDPI.Vpn.RyanVpnController(bridgeOnlyNoFirewall: true);
+            vpn.UiVisible = false;
+            vpn.Store.LoadAndDiscover();
+
+            var exitEvent = new ManualResetEventSlim(false);
+            Console.CancelKeyPress += (_, e) => { e.Cancel = true; exitEvent.Set(); };
+            AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+            {
+                vpn.EmergencyStopAllSync();
+                exitEvent.Set();
+            };
+
+            var (ok, msg) = vpn.StartSmartFirefoxBridgeAsync(dpiSettings).GetAwaiter().GetResult();
+            LogService.Info($"[BridgeDaemon] Start result ok={ok}: {msg}");
+            if (!ok) return 1;
+
+            exitEvent.Wait();
+            vpn.EmergencyStopAllSync();
+            return 0;
         }
     }
 }

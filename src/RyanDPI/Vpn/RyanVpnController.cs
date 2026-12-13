@@ -70,11 +70,17 @@ namespace RyanDPI.Vpn
 
         public string RuntimeDir => Path.Combine(Store.DataDirectory, "runtime");
 
-        public RyanVpnController(VpnProfileStore? store = null)
+        private readonly bool _bridgeOnlyNoFirewall;
+
+        public RyanVpnController(VpnProfileStore? store = null, bool bridgeOnlyNoFirewall = false)
         {
             Store = store ?? new VpnProfileStore();
+            _bridgeOnlyNoFirewall = bridgeOnlyNoFirewall;
             Directory.CreateDirectory(RuntimeDir);
-            RecoverFromPriorCrash();
+            if (!_bridgeOnlyNoFirewall)
+            {
+                RecoverFromPriorCrash();
+            }
         }
 
         public static string ResolveSingBoxExePath()
@@ -273,7 +279,10 @@ namespace RyanDPI.Vpn
                 return (false, $"Invalid sing-box TUN configuration: {err}");
             }
 
-            EnsureSingBoxFirewallAllowed(sbExe);
+            if (!_bridgeOnlyNoFirewall)
+            {
+                EnsureSingBoxFirewallAllowed(sbExe);
+            }
 
             // Configure LAN Proxy Share firewall rule (strictly RFC1918 or explicit host LAN IP)
             RemoveLanShareFirewallRule();
@@ -486,7 +495,10 @@ namespace RyanDPI.Vpn
             _bridgeMonitorCts = new CancellationTokenSource();
             var ct = _bridgeMonitorCts.Token;
 
-            EnsureSingBoxFirewallAllowed(sbExe);
+            if (!_bridgeOnlyNoFirewall)
+            {
+                EnsureSingBoxFirewallAllowed(sbExe);
+            }
 
             // Immediate initial route selection
             await EvaluateAndApplySmartBridgeRouteAsync(ct);
@@ -653,8 +665,11 @@ namespace RyanDPI.Vpn
 
             StopProcessSafe(ref _tunProcess);
             StopProcessSafe(ref _bridgeProcess);
-            RemoveKillSwitchRules();
-            RemoveLanShareFirewallRule();
+            if (!_bridgeOnlyNoFirewall)
+            {
+                RemoveKillSwitchRules();
+                RemoveLanShareFirewallRule();
+            }
 
             try
             {
@@ -1132,7 +1147,7 @@ namespace RyanDPI.Vpn
                 ? "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
                 : explicitHostIp.Trim();
             CommandRunner.Run("netsh.exe",
-                $"advfirewall firewall add rule name=\"{LanShareRuleName}\" dir=in action=allow protocol=TCP localport={port} remoteip={remoteScope} profile=private,domain enable=yes",
+                $"advfirewall firewall add rule name=\"{LanShareRuleName}\" dir=in action=allow protocol=TCP localport={port} remoteip={remoteScope} profile=any enable=yes",
                 8000);
         }
 
@@ -1141,13 +1156,22 @@ namespace RyanDPI.Vpn
             CommandRunner.Run("netsh.exe", $"advfirewall firewall delete rule name=\"{LanShareRuleName}\"", 6000);
         }
 
-        private static void ApplyKillSwitchRules(string sbExe, List<(string Host, int Port)> allowedEndpoints)
+        private string KillSwitchFlagPath => Path.Combine(RuntimeDir, "killswitch_active.flag");
+
+        private void ApplyKillSwitchRules(string sbExe, List<(string Host, int Port)> allowedEndpoints)
         {
-            // Allow sing-box itself + RFC1918 LAN + WireGuard endpoints, block all other direct non-TUN traffic on fallback
+            // Real Windows Firewall Kill Switch (used strictly in Full Tunnel / VM mode):
+            // Allows sing-box.exe, RFC1918/loopback LAN (keeps Host<->VM LAN proxy reachable!),
+            // TUN interface subnets (172.19.0.0/30, fdfe:dcba:9876::/126), and WireGuard endpoints,
+            // while setting Default Outbound = Block so if TUN ever drops, zero internet traffic leaks!
             CommandRunner.Run("netsh.exe",
                 $"advfirewall firewall add rule name=\"{KillSwitchRulePrefix} Allow SingBox\" dir=out action=allow program=\"{sbExe}\" profile=any enable=yes", 8000);
             CommandRunner.Run("netsh.exe",
                 $"advfirewall firewall add rule name=\"{KillSwitchRulePrefix} Allow LAN\" dir=out action=allow remoteip=127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16 profile=any enable=yes", 8000);
+            CommandRunner.Run("netsh.exe",
+                $"advfirewall firewall add rule name=\"{KillSwitchRulePrefix} Allow TUN\" dir=out action=allow localip=172.19.0.0/30,fdfe:dcba:9876::/126 profile=any enable=yes", 8000);
+            CommandRunner.Run("netsh.exe",
+                $"advfirewall firewall add rule name=\"{KillSwitchRulePrefix} Allow DHCP\" dir=out action=allow protocol=UDP localport=68 remoteport=67 profile=any enable=yes", 8000);
             foreach (var (host, port) in allowedEndpoints.Distinct())
             {
                 if (IPAddress.TryParse(host, out _))
@@ -1156,12 +1180,20 @@ namespace RyanDPI.Vpn
                         $"advfirewall firewall add rule name=\"{KillSwitchRulePrefix} Allow WG\" dir=out action=allow protocol=UDP remoteip={host} remoteport={port} profile=any enable=yes", 8000);
                 }
             }
-            LogService.Info("RyanVPN Kill Switch rules activated (cleaned up automatically on disconnect or exit).");
+            Directory.CreateDirectory(RuntimeDir);
+            File.WriteAllText(KillSwitchFlagPath, DateTime.UtcNow.ToString("O"));
+            CommandRunner.Run("netsh.exe", "advfirewall set allprofiles firewallpolicy blockinbound,blockoutbound", 8000);
+            LogService.Info("RyanVPN Kill Switch activated (LAN + TUN + WireGuard allowed; non-VPN outbound blocked).");
         }
 
-        private static void RemoveKillSwitchRules()
+        private void RemoveKillSwitchRules()
         {
-            foreach (var suffix in new[] { "Allow SingBox", "Allow LAN", "Allow WG" })
+            if (File.Exists(KillSwitchFlagPath))
+            {
+                CommandRunner.Run("netsh.exe", "advfirewall set allprofiles firewallpolicy blockinbound,allowoutbound", 8000);
+                try { File.Delete(KillSwitchFlagPath); } catch { }
+            }
+            foreach (var suffix in new[] { "Allow SingBox", "Allow LAN", "Allow TUN", "Allow DHCP", "Allow WG" })
             {
                 CommandRunner.Run("netsh.exe", $"advfirewall firewall delete rule name=\"{KillSwitchRulePrefix} {suffix}\"", 6000);
             }

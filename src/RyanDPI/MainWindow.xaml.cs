@@ -114,6 +114,32 @@ namespace RyanDPI
         {
             await RefreshStatusAsync();
 
+            if (App.AutoConnectVpnOnStartup)
+            {
+                OverlayRegionPicker.Visibility = Visibility.Collapsed;
+                NavVpn.IsChecked = true;
+                var selId = _vpnController.Store.Settings.SelectedProfileId;
+                if (!string.IsNullOrWhiteSpace(selId))
+                {
+                    LogService.Info($"[Startup] Auto-connecting RyanVPN profile '{selId}'...");
+                    var (ok, msg) = await _vpnController.StartTunAsync(selId, StopRyanDpiForMutualExclusionAsync);
+                    LogService.Info($"[Startup] Auto-connect RyanVPN ok={ok}: {msg}");
+                    PageVpn.RefreshUiFromStore();
+                }
+                return;
+            }
+
+            if (App.AutoStartBridgeOnStartup)
+            {
+                OverlayRegionPicker.Visibility = Visibility.Collapsed;
+                NavVpn.IsChecked = true;
+                LogService.Info("[Startup] Auto-starting Mode C Smart Firefox Bridge...");
+                var (ok, msg) = await _vpnController.StartSmartFirefoxBridgeAsync(_settings);
+                LogService.Info($"[Startup] Smart Firefox Bridge ok={ok}: {msg}");
+                PageVpn.RefreshUiFromStore();
+                return;
+            }
+
             if (!string.IsNullOrWhiteSpace(App.UpdatedToVersion))
             {
                 await HandlePostUpdateStartupAsync(App.UpdatedToVersion);

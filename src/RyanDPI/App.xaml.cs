@@ -13,6 +13,8 @@ namespace RyanDPI
 
         public static string? UpdatedToVersion { get; private set; }
         public static bool SkipAutoUpdateCheck { get; private set; }
+        public static bool AutoConnectVpnOnStartup { get; private set; }
+        public static bool AutoStartBridgeOnStartup { get; private set; }
         public static Action? CleanupVpnOnExit { get; set; }
 
         protected override void OnStartup(StartupEventArgs e)
@@ -151,6 +153,16 @@ namespace RyanDPI
             {
                 if (args[i].Equals("--no-update-check", StringComparison.OrdinalIgnoreCase))
                 {
+                    SkipAutoUpdateCheck = true;
+                }
+                else if (args[i].Equals("--auto-connect-vpn", StringComparison.OrdinalIgnoreCase))
+                {
+                    AutoConnectVpnOnStartup = true;
+                    SkipAutoUpdateCheck = true;
+                }
+                else if (args[i].Equals("--auto-start-bridge", StringComparison.OrdinalIgnoreCase))
+                {
+                    AutoStartBridgeOnStartup = true;
                     SkipAutoUpdateCheck = true;
                 }
                 else if (args[i].Equals("--updated", StringComparison.OrdinalIgnoreCase))
