@@ -48,9 +48,44 @@ namespace RyanDPI
                 return RunHeadlessSmartBridge();
             }
 
+            // Headless Full/Split-Tunnel RyanVPN daemon (works even when VM is locked/headless!)
+            if (args.Length >= 1 && args[0].Equals("--vpn-daemon", StringComparison.OrdinalIgnoreCase))
+            {
+                string? profileOverride = args.Length >= 2 ? args[1] : null;
+                return RunHeadlessVpnDaemon(profileOverride);
+            }
+
             var app = new App();
             app.InitializeComponent();
             return app.Run();
+        }
+
+        private static int RunHeadlessVpnDaemon(string? profileOverride)
+        {
+            LogService.Initialize();
+            using var vpn = new RyanDPI.Vpn.RyanVpnController();
+            vpn.UiVisible = false;
+            vpn.Store.LoadAndDiscover();
+
+            var profileId = string.IsNullOrWhiteSpace(profileOverride)
+                ? vpn.Store.Settings.SelectedProfileId
+                : profileOverride;
+
+            var exitEvent = new ManualResetEventSlim(false);
+            Console.CancelKeyPress += (_, e) => { e.Cancel = true; exitEvent.Set(); };
+            AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+            {
+                vpn.EmergencyStopAllSync();
+                exitEvent.Set();
+            };
+
+            var (ok, msg) = vpn.StartTunAsync(profileId).GetAwaiter().GetResult();
+            LogService.Info($"[VpnDaemon] StartTunAsync ok={ok}: {msg}");
+            if (!ok) return 1;
+
+            exitEvent.Wait();
+            vpn.EmergencyStopAllSync();
+            return 0;
         }
 
         private static int RunHeadlessSmartBridge()
