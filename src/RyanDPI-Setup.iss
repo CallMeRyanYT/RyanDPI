@@ -88,9 +88,23 @@ Source: "RyanDPI\bin\Release\net8.0-windows\RyanPrivacy.deps.json"; DestDir: "{a
 Source: "RyanDPI\bin\Release\net8.0-windows\res\*"; DestDir: "{app}\res"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "RyanDPI\bin\Release\net8.0-windows\Prerequisites\*"; DestDir: "{app}\Prerequisites"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+[InstallDelete]
+; Clean up legacy RyanDPI executables and duplicate/uninstall Start Menu clutter so ONLY RyanPrivacy appears
+Type: files; Name: "{app}\RyanDPI.exe"
+Type: files; Name: "{app}\RyanDPI.dll"
+Type: files; Name: "{app}\RyanDPI.deps.json"
+Type: files; Name: "{app}\RyanDPI.runtimeconfig.json"
+Type: files; Name: "{autodesktop}\RyanDPI.lnk"
+Type: files; Name: "{group}\RyanDPI.lnk"
+Type: files; Name: "{group}\Uninstall RyanDPI.lnk"
+Type: files; Name: "{group}\Uninstall {#MyAppName}.lnk"
+Type: files; Name: "{commonprograms}\RyanDPI\RyanDPI.lnk"
+Type: files; Name: "{commonprograms}\RyanDPI\Uninstall RyanDPI.lnk"
+Type: files; Name: "{commonprograms}\RyanDPI\Uninstall {#MyAppName}.lnk"
+Type: dirifempty; Name: "{commonprograms}\RyanDPI"
+
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; IconIndex: 0
-Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; IconIndex: 0; Tasks: desktopicon
 
 [Registry]

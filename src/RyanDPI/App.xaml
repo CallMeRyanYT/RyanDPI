@@ -22,9 +22,9 @@
                 <Setter Property="Padding" Value="18"/>
             </Style>
 
-            <!-- Primary Gradient Hero Button -->
+            <!-- Primary Gradient Hero Button (Pure Monochrome B&W for RyanDPI) -->
             <Style x:Key="PrimaryButtonStyle" TargetType="Button">
-                <Setter Property="Foreground" Value="White"/>
+                <Setter Property="Foreground" Value="{DynamicResource OnBrandBrush}"/>
                 <Setter Property="FontFamily" Value="{StaticResource FontBold}"/>
                 <Setter Property="FontSize" Value="15"/>
                 <Setter Property="Height" Value="50"/>
@@ -40,7 +40,7 @@
                                         Background="{TemplateBinding Background}"
                                         CornerRadius="12">
                                     <Border.Effect>
-                                        <DropShadowEffect Color="#FF1736" BlurRadius="16" ShadowDepth="0" Opacity="0.40"/>
+                                        <DropShadowEffect Color="#FFFFFF" BlurRadius="14" ShadowDepth="0" Opacity="0.28"/>
                                     </Border.Effect>
                                 </Border>
                                 <ContentPresenter Margin="{TemplateBinding Padding}"
@@ -65,6 +65,7 @@
 
             <!-- Primary Active (Emerald) Hero Button -->
             <Style x:Key="SuccessButtonStyle" TargetType="Button" BasedOn="{StaticResource PrimaryButtonStyle}">
+                <Setter Property="Foreground" Value="White"/>
                 <Setter Property="Background" Value="{DynamicResource SuccessGradientBrush}"/>
                 <Setter Property="Template">
                     <Setter.Value>
@@ -240,10 +241,10 @@
                                 </Trigger>
                                 <Trigger Property="IsChecked" Value="True">
                                     <Setter TargetName="Bd" Property="Background" Value="{DynamicResource BrandGradientBrush}"/>
-                                    <Setter Property="Foreground" Value="White"/>
+                                    <Setter Property="Foreground" Value="{DynamicResource OnBrandBrush}"/>
                                     <Setter TargetName="Bd" Property="Effect">
                                         <Setter.Value>
-                                            <DropShadowEffect Color="#FF1736" BlurRadius="12" ShadowDepth="0" Opacity="0.42"/>
+                                            <DropShadowEffect Color="#FFFFFF" BlurRadius="12" ShadowDepth="0" Opacity="0.28"/>
                                         </Setter.Value>
                                     </Setter>
                                 </Trigger>
@@ -279,6 +280,7 @@
                             <ControlTemplate.Triggers>
                                 <Trigger Property="IsChecked" Value="True">
                                     <Setter TargetName="Track" Property="Background" Value="{DynamicResource AccentCyanBrush}"/>
+                                    <Setter TargetName="Knob" Property="Fill" Value="{DynamicResource OnBrandBrush}"/>
                                     <Setter TargetName="Knob" Property="Margin" Value="23,0,0,0"/>
                                 </Trigger>
                                 <Trigger Property="IsEnabled" Value="False">
@@ -419,7 +421,7 @@
                                             </Trigger>
                                             <Trigger Property="IsSelected" Value="True">
                                                 <Setter TargetName="ItemBd" Property="Background" Value="{DynamicResource AccentCyanBrush}"/>
-                                                <Setter Property="Foreground" Value="White"/>
+                                                <Setter Property="Foreground" Value="{DynamicResource OnBrandBrush}"/>
                                             </Trigger>
                                         </ControlTemplate.Triggers>
                                     </ControlTemplate>
@@ -505,6 +507,7 @@
 
             <!-- Purple Hero Primary Button -->
             <Style x:Key="VpnPrimaryButtonStyle" TargetType="Button" BasedOn="{StaticResource PrimaryButtonStyle}">
+                <Setter Property="Foreground" Value="White"/>
                 <Setter Property="Background" Value="{DynamicResource VpnGradientBrush}"/>
                 <Setter Property="Template">
                     <Setter.Value>

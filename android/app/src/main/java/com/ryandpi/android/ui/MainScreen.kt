@@ -436,7 +436,7 @@ private fun SegmentedTabBar(
             ) {
                 Text(
                     text = label,
-                    color = if (selected) Color.White else c.textSecondary,
+                    color = if (selected) c.onAccent else c.textSecondary,
                     fontSize = 12.5.sp,
                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                     maxLines = 1,
@@ -516,7 +516,7 @@ private fun HomeTab(
                             }
                             Button(
                                 onClick = { onStartUpdateDownload(updateInfo) },
-                                colors = ButtonDefaults.buttonColors(containerColor = c.accentRed),
+                                colors = ButtonDefaults.buttonColors(containerColor = c.accentRed, contentColor = c.onAccent),
                                 shape = RoundedCornerShape(10.dp),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                             ) {
@@ -723,6 +723,7 @@ private fun HomeTab(
                     isConnecting -> listOf(c.accentRedDeep, c.accentRedDeep)
                     else -> listOf(c.accentRed, c.accentRedDeep)
                 }
+                val btnContentColor = if (isConnected) Color.White else c.onAccent
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -738,7 +739,7 @@ private fun HomeTab(
                     ) {
                         if (isConnecting) {
                             CircularProgressIndicator(
-                                color = Color.White,
+                                color = btnContentColor,
                                 strokeWidth = 2.5.dp,
                                 modifier = Modifier.size(20.dp)
                             )
@@ -746,7 +747,7 @@ private fun HomeTab(
                             Icon(
                                 imageVector = Icons.Rounded.PowerSettingsNew,
                                 contentDescription = null,
-                                tint = Color.White,
+                                tint = btnContentColor,
                                 modifier = Modifier.size(22.dp)
                             )
                         }
@@ -757,7 +758,7 @@ private fun HomeTab(
                                 isConnecting -> strings.btnConnecting
                                 else -> strings.btnConnect
                             },
-                            color = Color.White,
+                            color = btnContentColor,
                             fontSize = 15.5.sp,
                             fontWeight = FontWeight.ExtraBold
                         )
@@ -976,7 +977,7 @@ private fun SettingsTab(
                     Spacer(modifier = Modifier.width(8.dp))
                     Button(
                         onClick = onReconnectApply,
-                        colors = ButtonDefaults.buttonColors(containerColor = c.accentRed),
+                        colors = ButtonDefaults.buttonColors(containerColor = c.accentRed, contentColor = c.onAccent),
                         shape = RoundedCornerShape(10.dp),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                     ) {
@@ -1154,7 +1155,7 @@ private fun SettingsTab(
                 Button(
                     onClick = onRequestBatteryWhitelist,
                     modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = c.accentRed),
+                    colors = ButtonDefaults.buttonColors(containerColor = c.accentRed, contentColor = c.onAccent),
                     shape = RoundedCornerShape(10.dp)
                 ) {
                     Icon(Icons.Rounded.BatteryChargingFull, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -1426,7 +1427,7 @@ private fun SettingsTab(
                 )
                 Button(
                     onClick = onOpenExcludedApps,
-                    colors = ButtonDefaults.buttonColors(containerColor = c.accentRed),
+                    colors = ButtonDefaults.buttonColors(containerColor = c.accentRed, contentColor = c.onAccent),
                     shape = RoundedCornerShape(10.dp),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
                 ) {
@@ -1529,7 +1530,7 @@ private fun ToolsTab(
                 Button(
                     onClick = onCheckUpdates,
                     modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.buttonColors(containerColor = c.accentRed),
+                    colors = ButtonDefaults.buttonColors(containerColor = c.accentRed, contentColor = c.onAccent),
                     shape = RoundedCornerShape(10.dp),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
                 ) {
@@ -1744,7 +1745,7 @@ private fun RegionPickerDialog(
                 Button(
                     onClick = onDismiss,
                     modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = c.accentRed),
+                    colors = ButtonDefaults.buttonColors(containerColor = c.accentRed, contentColor = c.onAccent),
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Text(strings.btnDone, fontWeight = FontWeight.Bold)
@@ -1931,7 +1932,7 @@ private fun ExcludedAppsDialog(
                             Checkbox(
                                 checked = checked,
                                 onCheckedChange = { onToggleApp(app.packageName) },
-                                colors = CheckboxDefaults.colors(checkedColor = c.accentRed)
+                                colors = CheckboxDefaults.colors(checkedColor = c.accentRed, checkmarkColor = c.onAccent)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Column(modifier = Modifier.weight(1f)) {
@@ -1959,7 +1960,7 @@ private fun ExcludedAppsDialog(
                 Button(
                     onClick = onDismiss,
                     modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = c.accentRed),
+                    colors = ButtonDefaults.buttonColors(containerColor = c.accentRed, contentColor = c.onAccent),
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Text(strings.btnDone, fontWeight = FontWeight.Bold)
@@ -2087,7 +2088,7 @@ private fun ToggleSettingRow(
             checked = checked,
             onCheckedChange = onCheckedChange,
             colors = SwitchDefaults.colors(
-                checkedThumbColor = Color.White,
+                checkedThumbColor = c.onAccent,
                 checkedTrackColor = c.accentRed,
                 uncheckedThumbColor = c.textSecondary,
                 uncheckedTrackColor = c.bgCardAlt

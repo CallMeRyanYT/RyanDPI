@@ -20,6 +20,7 @@ data class RyanDpiColors(
     val textMuted: Color,
     val accentRed: Color,
     val accentRedDeep: Color,
+    val onAccent: Color,
     val success: Color,
     val successBg: Color,
     val warning: Color,
@@ -29,41 +30,43 @@ data class RyanDpiColors(
     val isDark: Boolean
 )
 
-// Exact match to Windows src/RyanDPI/Themes/DarkTheme.xaml (Pitch-Black & Neon Red)
+// Exact match to Windows src/RyanDPI/Themes/DarkTheme.xaml (Pure Monochrome Black & White)
 val NeonRedDarkPalette = RyanDpiColors(
-    bgCanvas = Color(0xFF060608),
-    bgCard = Color(0xFF0D0D11),
-    bgCardAlt = Color(0xFF151116),
-    bgInput = Color(0xFF09080B),
-    borderSubtle = Color(0xFF2C141B),
-    borderActive = Color(0xFFFF1E3C),
+    bgCanvas = Color(0xFF050507),
+    bgCard = Color(0xFF0C0C10),
+    bgCardAlt = Color(0xFF15151B),
+    bgInput = Color(0xFF08080C),
+    borderSubtle = Color(0xFF26262E),
+    borderActive = Color(0xFFFFFFFF),
     textPrimary = Color(0xFFFAFAFC),
-    textSecondary = Color(0xFFA69CA6),
-    textMuted = Color(0xFF6E626C),
-    accentRed = Color(0xFFFF1E3C),
-    accentRedDeep = Color(0xFFC9002B),
+    textSecondary = Color(0xFFA8A8B3),
+    textMuted = Color(0xFF6E6E7A),
+    accentRed = Color(0xFFFFFFFF),
+    accentRedDeep = Color(0xFFDCDCE6),
+    onAccent = Color(0xFF07070A),
     success = Color(0xFF00E676),
     successBg = Color(0xFF082417),
     warning = Color(0xFFFFB020),
     warningBg = Color(0xFF261A08),
-    danger = Color(0xFFFF2E4D),
-    dangerBg = Color(0xFF290A12),
+    danger = Color(0xFFFF4D5E),
+    dangerBg = Color(0xFF240C10),
     isDark = true
 )
 
-// Exact match to Windows src/RyanDPI/Themes/LightTheme.xaml (Crisp White & Crimson)
+// Exact match to Windows src/RyanDPI/Themes/LightTheme.xaml (Crisp White & Pitch-Black)
 val CrimsonLightPalette = RyanDpiColors(
-    bgCanvas = Color(0xFFF5F2F3),
+    bgCanvas = Color(0xFFF4F4F6),
     bgCard = Color(0xFFFFFFFF),
-    bgCardAlt = Color(0xFFFAF5F6),
-    bgInput = Color(0xFFF3EEF0),
-    borderSubtle = Color(0xFFE4D4D9),
-    borderActive = Color(0xFFE61535),
-    textPrimary = Color(0xFF110C0E),
-    textSecondary = Color(0xFF52474B),
-    textMuted = Color(0xFF7D6E74),
-    accentRed = Color(0xFFE61535),
-    accentRedDeep = Color(0xFFA30824),
+    bgCardAlt = Color(0xFFEFEFF4),
+    bgInput = Color(0xFFEAEAF0),
+    borderSubtle = Color(0xFFD8D8E0),
+    borderActive = Color(0xFF111116),
+    textPrimary = Color(0xFF0E0E12),
+    textSecondary = Color(0xFF4E4E58),
+    textMuted = Color(0xFF767682),
+    accentRed = Color(0xFF111116),
+    accentRedDeep = Color(0xFF2C2C36),
+    onAccent = Color(0xFFFFFFFF),
     success = Color(0xFF059669),
     successBg = Color(0xFFDCFCE7),
     warning = Color(0xFFD97706),
@@ -84,7 +87,7 @@ fun RyanDpiTheme(
     val materialScheme = if (darkTheme) {
         darkColorScheme(
             primary = palette.accentRed,
-            onPrimary = Color.White,
+            onPrimary = palette.onAccent,
             secondary = palette.accentRedDeep,
             background = palette.bgCanvas,
             surface = palette.bgCard,
@@ -98,7 +101,7 @@ fun RyanDpiTheme(
     } else {
         lightColorScheme(
             primary = palette.accentRed,
-            onPrimary = Color.White,
+            onPrimary = palette.onAccent,
             secondary = palette.accentRedDeep,
             background = palette.bgCanvas,
             surface = palette.bgCard,

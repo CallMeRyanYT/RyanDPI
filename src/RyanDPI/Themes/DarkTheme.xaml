@@ -1,28 +1,29 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
-    <!-- Pitch-Black & Obsidian Surface Colors -->
-    <Color x:Key="BgCanvasColor">#060608</Color>
-    <Color x:Key="BgCardColor">#0D0D11</Color>
-    <Color x:Key="BgCardAltColor">#151116</Color>
-    <Color x:Key="BgInputColor">#09080B</Color>
-    <Color x:Key="BorderSubtleColor">#2C141B</Color>
-    <Color x:Key="BorderHoverColor">#FF1E3C</Color>
+    <!-- Pure Pitch-Black & Obsidian Monochrome Surfaces (RyanDPI Default) -->
+    <Color x:Key="BgCanvasColor">#050507</Color>
+    <Color x:Key="BgCardColor">#0C0C10</Color>
+    <Color x:Key="BgCardAltColor">#15151B</Color>
+    <Color x:Key="BgInputColor">#08080C</Color>
+    <Color x:Key="BorderSubtleColor">#26262E</Color>
+    <Color x:Key="BorderHoverColor">#FFFFFF</Color>
 
     <!-- Typography Colors -->
     <Color x:Key="TextPrimaryColor">#FAFAFC</Color>
-    <Color x:Key="TextSecondaryColor">#A69CA6</Color>
-    <Color x:Key="TextMutedColor">#6E626C</Color>
+    <Color x:Key="TextSecondaryColor">#A8A8B3</Color>
+    <Color x:Key="TextMutedColor">#6E6E7A</Color>
 
-    <!-- Neon Red Brand & Semantic Accents -->
-    <Color x:Key="AccentCyanColor">#FF1E3C</Color>
-    <Color x:Key="AccentIndigoColor">#B80028</Color>
+    <!-- Pure Monochrome White Brand & Semantic Accents (Zero Red!) -->
+    <Color x:Key="AccentCyanColor">#FFFFFF</Color>
+    <Color x:Key="AccentIndigoColor">#D4D4DE</Color>
+    <Color x:Key="OnBrandColor">#07070A</Color>
     <Color x:Key="SuccessColor">#00E676</Color>
     <Color x:Key="SuccessBgColor">#082417</Color>
     <Color x:Key="WarningColor">#FFB020</Color>
     <Color x:Key="WarningBgColor">#261A08</Color>
-    <Color x:Key="DangerColor">#FF2E4D</Color>
-    <Color x:Key="DangerBgColor">#290A12</Color>
+    <Color x:Key="DangerColor">#FF4D5E</Color>
+    <Color x:Key="DangerBgColor">#240C10</Color>
 
     <!-- Solid Brushes -->
     <SolidColorBrush x:Key="BgCanvasBrush" Color="{StaticResource BgCanvasColor}"/>
@@ -38,6 +39,7 @@
 
     <SolidColorBrush x:Key="AccentCyanBrush" Color="{StaticResource AccentCyanColor}"/>
     <SolidColorBrush x:Key="AccentIndigoBrush" Color="{StaticResource AccentIndigoColor}"/>
+    <SolidColorBrush x:Key="OnBrandBrush" Color="{StaticResource OnBrandColor}"/>
     <SolidColorBrush x:Key="SuccessBrush" Color="{StaticResource SuccessColor}"/>
     <SolidColorBrush x:Key="SuccessBgBrush" Color="{StaticResource SuccessBgColor}"/>
     <SolidColorBrush x:Key="WarningBrush" Color="{StaticResource WarningColor}"/>
@@ -45,15 +47,15 @@
     <SolidColorBrush x:Key="DangerBrush" Color="{StaticResource DangerColor}"/>
     <SolidColorBrush x:Key="DangerBgBrush" Color="{StaticResource DangerBgColor}"/>
 
-    <!-- Neon Red Gradients -->
+    <!-- Monochrome White Gradients (RyanDPI) -->
     <LinearGradientBrush x:Key="BrandGradientBrush" StartPoint="0,0" EndPoint="1,1">
-        <GradientStop Color="#FF1E3C" Offset="0"/>
-        <GradientStop Color="#C9002B" Offset="1"/>
+        <GradientStop Color="#FFFFFF" Offset="0"/>
+        <GradientStop Color="#DCDCE6" Offset="1"/>
     </LinearGradientBrush>
 
     <LinearGradientBrush x:Key="BrandGradientHoverBrush" StartPoint="0,0" EndPoint="1,1">
-        <GradientStop Color="#FF3D59" Offset="0"/>
-        <GradientStop Color="#FF1438" Offset="1"/>
+        <GradientStop Color="#FFFFFF" Offset="0"/>
+        <GradientStop Color="#F2F2F7" Offset="1"/>
     </LinearGradientBrush>
 
     <LinearGradientBrush x:Key="SuccessGradientBrush" StartPoint="0,0" EndPoint="1,1">
@@ -66,16 +68,20 @@
         <GradientStop Color="#00C261" Offset="1"/>
     </LinearGradientBrush>
 
-    <!-- RyanVPN Electric Purple Theme Palette -->
+    <!-- RyanVPN Full-App Electric Purple Theme Palette -->
+    <Color x:Key="VpnCanvasBgColor">#080412</Color>
+    <Color x:Key="VpnWindowBorderColor">#3F1F6E</Color>
     <Color x:Key="VpnAccentColor">#A855F7</Color>
     <Color x:Key="VpnAccentLightColor">#C084FC</Color>
     <Color x:Key="VpnAccentDeepColor">#7C3AED</Color>
-    <Color x:Key="VpnCardBgColor">#0E0A16</Color>
-    <Color x:Key="VpnCardAltBgColor">#181028</Color>
-    <Color x:Key="VpnInputBgColor">#0A0712</Color>
-    <Color x:Key="VpnBorderSubtleColor">#311C52</Color>
-    <Color x:Key="VpnBorderHoverColor">#A855F7</Color>
+    <Color x:Key="VpnCardBgColor">#110A1E</Color>
+    <Color x:Key="VpnCardAltBgColor">#1B1130</Color>
+    <Color x:Key="VpnInputBgColor">#0B0716</Color>
+    <Color x:Key="VpnBorderSubtleColor">#391F63</Color>
+    <Color x:Key="VpnBorderHoverColor">#C084FC</Color>
 
+    <SolidColorBrush x:Key="VpnCanvasBgBrush" Color="{StaticResource VpnCanvasBgColor}"/>
+    <SolidColorBrush x:Key="VpnWindowBorderBrush" Color="{StaticResource VpnWindowBorderColor}"/>
     <SolidColorBrush x:Key="VpnAccentBrush" Color="{StaticResource VpnAccentColor}"/>
     <SolidColorBrush x:Key="VpnAccentLightBrush" Color="{StaticResource VpnAccentLightColor}"/>
     <SolidColorBrush x:Key="VpnAccentDeepBrush" Color="{StaticResource VpnAccentDeepColor}"/>

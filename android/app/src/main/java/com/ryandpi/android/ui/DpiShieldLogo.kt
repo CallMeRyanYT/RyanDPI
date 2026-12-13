@@ -52,9 +52,9 @@ fun DpiShieldLogo(
         if (active) 0.28f else 0.18f
     }
 
-    val ringColor = if (active) Color(0xFF00E676) else Color(0xFFFF1E3C)
-    val accentRed = Color(0xFFFF1E3C)
-    val innerStrokeColor = accentRed.copy(alpha = if (active) 0.35f else 0.42f)
+    val ringColor = if (active) Color(0xFF00E676) else Color(0xFFFFFFFF)
+    val accentMono = Color(0xFFFFFFFF)
+    val innerStrokeColor = accentMono.copy(alpha = if (active) 0.40f else 0.55f)
     val textSizeSp = (size.value * 0.27f).sp
 
     Box(

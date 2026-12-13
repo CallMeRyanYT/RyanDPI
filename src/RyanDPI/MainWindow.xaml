@@ -26,7 +26,8 @@
                       UseAeroCaptionButtons="False"/>
     </WindowChrome.WindowChrome>
 
-    <Border Background="{DynamicResource BgCanvasBrush}"
+    <Border x:Name="RootWindowBorder"
+            Background="{DynamicResource BgCanvasBrush}"
             BorderBrush="{DynamicResource BorderSubtleBrush}"
             BorderThickness="1">
         <Grid>
@@ -43,47 +44,54 @@
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
 
-                <!-- Brand Lockup: Black & White RyanPrivacy (RP) Shield Logo -->
+                <!-- Brand Lockup: Black & White RyanPrivacy (RP) Shield Logo (turns Purple on RyanVPN tab!) -->
                 <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Border Width="34" Height="34" CornerRadius="9"
+                    <Border x:Name="BrandLogoOuter"
+                            Width="34" Height="34" CornerRadius="9"
                             Background="#050507"
                             BorderBrush="#D9FFFFFF"
                             BorderThickness="1.2"
                             Margin="0,0,10,0">
                         <Border.Effect>
-                            <DropShadowEffect Color="#FFFFFF" BlurRadius="8" ShadowDepth="0" Opacity="0.30"/>
+                            <DropShadowEffect x:Name="BrandLogoGlow" Color="#FFFFFF" BlurRadius="8" ShadowDepth="0" Opacity="0.30"/>
                         </Border.Effect>
                         <Grid Width="26" Height="26" HorizontalAlignment="Center" VerticalAlignment="Center">
-                            <Path Data="M13,1.5 L23.5,5.5 L23.5,12.8 C23.5,18.2 19.5,22.2 13,24.5 C6.5,22.2 2.5,18.2 2.5,12.8 L2.5,5.5 Z"
+                            <Path x:Name="BrandLogoShieldOuter"
+                                  Data="M13,1.5 L23.5,5.5 L23.5,12.8 C23.5,18.2 19.5,22.2 13,24.5 C6.5,22.2 2.5,18.2 2.5,12.8 L2.5,5.5 Z"
                                   Fill="#08080A"
                                   Stroke="#FFFFFF"
                                   StrokeThickness="1.7"
                                   StrokeLineJoin="Round"/>
-                            <Path Data="M13,3.8 L21.2,6.9 L21.2,12.7 C21.2,17.0 18.0,20.2 13,22.1 C8.0,20.2 4.8,17.0 4.8,12.7 L4.8,6.9 Z"
+                            <Path x:Name="BrandLogoShieldInner"
+                                  Data="M13,3.8 L21.2,6.9 L21.2,12.7 C21.2,17.0 18.0,20.2 13,22.1 C8.0,20.2 4.8,17.0 4.8,12.7 L4.8,6.9 Z"
                                   Fill="Transparent"
                                   Stroke="#99FFFFFF"
                                   StrokeThickness="0.65"
                                   StrokeLineJoin="Round"/>
-                            <TextBlock Text="RP"
+                            <TextBlock x:Name="BrandLogoText"
+                                       Text="RP"
                                        FontFamily="{StaticResource FontBold}"
                                        FontSize="8.6"
                                        Foreground="#FFFFFF"
                                        HorizontalAlignment="Center"
                                        VerticalAlignment="Center"
                                        Margin="0,-2.5,0,0"/>
-                            <Border Width="9" Height="1.3" CornerRadius="0.7"
+                            <Border x:Name="BrandLogoBar"
+                                    Width="9" Height="1.3" CornerRadius="0.7"
                                     Background="#FFFFFF"
                                     HorizontalAlignment="Center"
                                     VerticalAlignment="Bottom"
                                     Margin="0,0,0,5.2"/>
                         </Grid>
                     </Border>
-                    <TextBlock Text="RyanPrivacy"
+                    <TextBlock x:Name="TxtBrandTitle"
+                               Text="RyanPrivacy"
                                FontFamily="{StaticResource FontBold}"
                                FontSize="17"
                                Foreground="{DynamicResource TextPrimaryBrush}"
                                VerticalAlignment="Center"/>
-                    <Border Background="{DynamicResource BgCardAltBrush}"
+                    <Border x:Name="BrandBadgeBorder"
+                            Background="{DynamicResource BgCardAltBrush}"
                             BorderBrush="{DynamicResource BorderSubtleBrush}"
                             BorderThickness="1"
                             CornerRadius="6"
@@ -172,7 +180,8 @@
             </Grid>
 
             <!-- Segmented Pill Navigation -->
-            <Border Grid.Row="1"
+            <Border x:Name="NavBarBorder"
+                    Grid.Row="1"
                     Margin="18,4,18,14"
                     Padding="4"
                     Background="{DynamicResource BgCardBrush}"
@@ -209,34 +218,34 @@
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
 
-                                <!-- Glowing Shield-DPI Status Emblem -->
+                                <!-- Glowing Monochrome Black & White Shield-DPI Status Emblem -->
                                 <Border x:Name="StatusOrbOuter"
                                         Width="62" Height="62"
                                         CornerRadius="16"
-                                        Background="#080608"
+                                        Background="#050507"
                                         BorderBrush="{DynamicResource AccentCyanBrush}"
                                         BorderThickness="1.5"
                                         Margin="0,0,16,0"
                                         VerticalAlignment="Center">
                                     <Border.Effect>
                                         <DropShadowEffect x:Name="StatusShieldGlow"
-                                                          Color="#FF1E3C"
-                                                          BlurRadius="14"
+                                                          Color="#FFFFFF"
+                                                          BlurRadius="12"
                                                           ShadowDepth="0"
-                                                          Opacity="0.45"/>
+                                                          Opacity="0.32"/>
                                     </Border.Effect>
                                     <Grid Width="42" Height="44" HorizontalAlignment="Center" VerticalAlignment="Center">
                                         <Path x:Name="StatusShieldPath"
                                               Data="M21,2 L38,8.5 C38,22.5 31.5,34 21,41 C10.5,34 4,22.5 4,8.5 Z"
-                                              Fill="#0B0609"
-                                              Stroke="#FF1E3C"
+                                              Fill="#070709"
+                                              Stroke="#FFFFFF"
                                               StrokeThickness="2.4"
                                               StrokeLineJoin="Round"/>
                                         <TextBlock x:Name="StatusShieldText"
                                                    Text="DPI"
                                                    FontFamily="{StaticResource FontBold}"
                                                    FontSize="12.5"
-                                                   Foreground="#FF3352"
+                                                   Foreground="#FFFFFF"
                                                    HorizontalAlignment="Center"
                                                    VerticalAlignment="Center"
                                                    Margin="0,-2,0,0"/>
