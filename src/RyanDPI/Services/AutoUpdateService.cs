@@ -46,6 +46,8 @@ namespace RyanDPI.Services
         public const string GitHubOwner = "CallMeRyanYT";
         public const string GitHubRepo = "RyanDPI";
         public const string LatestReleaseApiUrl = $"https://api.github.com/repos/{GitHubOwner}/{GitHubRepo}/releases/latest";
+        public const string ReleasesListApiUrl = $"https://api.github.com/repos/{GitHubOwner}/{GitHubRepo}/releases?per_page=8";
+        public const string ReleasesLatestWebUrl = $"https://github.com/{GitHubOwner}/{GitHubRepo}/releases/latest";
         public const string ReleasesPageUrl = $"https://github.com/{GitHubOwner}/{GitHubRepo}/releases";
 
         private static readonly string[] TrustedDownloadHosts =
@@ -198,27 +200,98 @@ namespace RyanDPI.Services
             var currentVersion = GetCurrentVersion();
             var mode = DetectInstallMode();
 
+            // Attempt 1: Direct connection; Attempt 2 (only on network/TLS failure): retry via local RyanDPI SOCKS5 (127.0.0.1:1080)
+            var result = await CheckForUpdateWithTransportAsync(currentVersion, mode, dismissedVersion, useLocalSocksProxy: false, ct);
+            if (!result.Success && !ct.IsCancellationRequested && await IsLocalPortOpenAsync("127.0.0.1", 1080, 600, ct))
+            {
+                LogService.Info("Direct GitHub update check failed; retrying via local RyanDPI SOCKS5 engine...");
+                var proxied = await CheckForUpdateWithTransportAsync(currentVersion, mode, dismissedVersion, useLocalSocksProxy: true, ct);
+                if (proxied.Success || proxied.UpdateAvailable)
+                {
+                    return proxied;
+                }
+            }
+
+            return result;
+        }
+
+        private async Task<UpdateCheckResult> CheckForUpdateWithTransportAsync(
+            Version currentVersion,
+            UpdateInstallMode mode,
+            string? dismissedVersion,
+            bool useLocalSocksProxy,
+            CancellationToken ct)
+        {
             try
             {
-                using var http = CreateHttpClient(TimeSpan.FromSeconds(10));
-                using var req = new HttpRequestMessage(HttpMethod.Get, LatestReleaseApiUrl);
-                req.Headers.Add("Accept", "application/vnd.github+json");
-                req.Headers.Add("X-GitHub-Api-Version", "2022-11-28");
+                using var http = CreateHttpClient(TimeSpan.FromSeconds(10), useLocalSocksProxy);
 
-                using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
-                if (!resp.IsSuccessStatusCode)
+                // Layer 1: GitHub Releases /latest API (cache-busted so newly published releases appear immediately)
+                UpdateCheckResult? latestApiResult = null;
+                int latestStatusCode = 0;
+                try
                 {
-                    return new UpdateCheckResult
+                    using var req = CreateGitHubApiRequest(LatestReleaseApiUrl);
+                    using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+                    latestStatusCode = (int)resp.StatusCode;
+                    if (resp.IsSuccessStatusCode)
                     {
-                        Success = false,
-                        CurrentVersion = currentVersion,
-                        InstallMode = mode,
-                        ErrorMessage = $"GitHub API returned HTTP {(int)resp.StatusCode}."
-                    };
+                        var json = await resp.Content.ReadAsStringAsync(ct);
+                        latestApiResult = ParseReleaseJson(json, currentVersion, mode, dismissedVersion);
+                        if (latestApiResult.Success && latestApiResult.UpdateAvailable)
+                        {
+                            return latestApiResult;
+                        }
+                    }
+                }
+                catch (OperationCanceledException) { throw; }
+                catch { /* Fall through to Layer 2 & Layer 3 */ }
+
+                // Layer 2: Multi-release list API (/releases?per_page=8) — catches releases where "Set as latest"
+                // wasn't toggled or where a newer stable release has Windows assets!
+                if (latestStatusCode is not (403 or 429))
+                {
+                    try
+                    {
+                        using var listReq = CreateGitHubApiRequest(ReleasesListApiUrl);
+                        using var listResp = await http.SendAsync(listReq, HttpCompletionOption.ResponseHeadersRead, ct);
+                        if (listResp.IsSuccessStatusCode)
+                        {
+                            var listJson = await listResp.Content.ReadAsStringAsync(ct);
+                            var listResult = ParseReleasesListJson(listJson, currentVersion, mode, dismissedVersion);
+                            if (listResult.Success && listResult.UpdateAvailable)
+                            {
+                                return listResult;
+                            }
+                            if (latestApiResult == null && listResult.Success)
+                            {
+                                latestApiResult = listResult;
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch { /* Fall through to Layer 3 */ }
                 }
 
-                var json = await resp.Content.ReadAsStringAsync(ct);
-                return ParseReleaseJson(json, currentVersion, mode, dismissedVersion);
+                // Layer 3: Zero-rate-limit GitHub Web redirect fallback (handles API 403/429 rate limits cleanly!)
+                if (latestApiResult == null || !latestApiResult.Success)
+                {
+                    var webFallback = await CheckViaWebRedirectFallbackAsync(http, currentVersion, mode, dismissedVersion, ct);
+                    if (webFallback != null)
+                    {
+                        return webFallback;
+                    }
+                }
+
+                return latestApiResult ?? new UpdateCheckResult
+                {
+                    Success = false,
+                    CurrentVersion = currentVersion,
+                    InstallMode = mode,
+                    ErrorMessage = latestStatusCode > 0
+                        ? $"GitHub API returned HTTP {latestStatusCode}."
+                        : "Could not reach GitHub Releases."
+                };
             }
             catch (OperationCanceledException)
             {
@@ -239,6 +312,186 @@ namespace RyanDPI.Services
                     InstallMode = mode,
                     ErrorMessage = ex.Message
                 };
+            }
+        }
+
+        private static HttpRequestMessage CreateGitHubApiRequest(string url)
+        {
+            var req = new HttpRequestMessage(HttpMethod.Get, url);
+            req.Headers.Add("Accept", "application/vnd.github+json");
+            req.Headers.Add("X-GitHub-Api-Version", "2022-11-28");
+            req.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoCache = true, NoStore = true };
+            req.Headers.TryAddWithoutValidation("Pragma", "no-cache");
+            return req;
+        }
+
+        public static UpdateCheckResult ParseReleasesListJson(
+            string json, Version currentVersion, UpdateInstallMode mode, string? dismissedVersion = null)
+        {
+            var releases = JsonSerializer.Deserialize<List<GitHubReleaseDto>>(json);
+            if (releases == null || releases.Count == 0)
+            {
+                return new UpdateCheckResult
+                {
+                    Success = false,
+                    CurrentVersion = currentVersion,
+                    InstallMode = mode,
+                    ErrorMessage = "Empty GitHub releases list."
+                };
+            }
+
+            var normCurrent = NormalizeVersion(currentVersion);
+            UpdateCheckResult? bestUpdate = null;
+            SemVer bestSemVer = new(normCurrent.Major, normCurrent.Minor, normCurrent.Build);
+            UpdateCheckResult? latestValidNoUpdate = null;
+
+            foreach (var dto in releases)
+            {
+                if (dto == null || dto.Draft || dto.Prerelease || string.IsNullOrWhiteSpace(dto.TagName))
+                    continue;
+
+                var singleJson = JsonSerializer.Serialize(dto);
+                var parsed = ParseReleaseJson(singleJson, currentVersion, mode, dismissedVersion);
+                if (parsed.Success && parsed.UpdateAvailable && parsed.LatestVersion != null)
+                {
+                    var sv = new SemVer(parsed.LatestVersion.Major, parsed.LatestVersion.Minor, parsed.LatestVersion.Build);
+                    if (bestUpdate == null || sv > bestSemVer)
+                    {
+                        bestUpdate = parsed;
+                        bestSemVer = sv;
+                    }
+                }
+                else if (parsed.Success && latestValidNoUpdate == null)
+                {
+                    latestValidNoUpdate = parsed;
+                }
+            }
+
+            if (bestUpdate != null) return bestUpdate;
+            if (latestValidNoUpdate != null) return latestValidNoUpdate;
+
+            return new UpdateCheckResult
+            {
+                Success = true,
+                UpdateAvailable = false,
+                CurrentVersion = normCurrent,
+                InstallMode = mode
+            };
+        }
+
+        private static async Task<UpdateCheckResult?> CheckViaWebRedirectFallbackAsync(
+            HttpClient http, Version currentVersion, UpdateInstallMode mode, string? dismissedVersion, CancellationToken ct)
+        {
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Head, ReleasesLatestWebUrl);
+                req.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoCache = true };
+                using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+                var finalUrl = resp.RequestMessage?.RequestUri?.ToString();
+                if (string.IsNullOrWhiteSpace(finalUrl)) return null;
+
+                var tag = ExtractTagFromReleaseUrl(finalUrl);
+                if (string.IsNullOrWhiteSpace(tag) || !SemVer.TryParse(tag, out var latestSv)) return null;
+
+                var normCurrent = NormalizeVersion(currentVersion);
+                var currentSv = new SemVer(normCurrent.Major, normCurrent.Minor, normCurrent.Build);
+                if (latestSv <= currentSv)
+                {
+                    return new UpdateCheckResult
+                    {
+                        Success = true,
+                        UpdateAvailable = false,
+                        CurrentVersion = normCurrent,
+                        LatestVersion = latestSv.ToSystemVersion(),
+                        LatestVersionTag = tag,
+                        ReleaseName = $"RyanPrivacy {tag}",
+                        ReleasePageUrl = finalUrl,
+                        InstallMode = mode
+                    };
+                }
+
+                if (!string.IsNullOrWhiteSpace(dismissedVersion) &&
+                    SemVer.TryParse(dismissedVersion, out var dismissedSv) &&
+                    latestSv <= dismissedSv)
+                {
+                    return new UpdateCheckResult
+                    {
+                        Success = true,
+                        UpdateAvailable = false,
+                        CurrentVersion = normCurrent,
+                        LatestVersion = latestSv.ToSystemVersion(),
+                        LatestVersionTag = tag,
+                        ReleaseName = $"RyanPrivacy {tag}",
+                        ReleasePageUrl = finalUrl,
+                        InstallMode = mode
+                    };
+                }
+
+                var verStr = latestSv.ToString();
+                var candidates = mode == UpdateInstallMode.Installer
+                    ? new[]
+                    {
+                        ($"RyanPrivacy-Setup-Windows-{verStr}.exe", UpdateInstallMode.Installer),
+                        ($"RyanPrivacy-Portable-Windows-{verStr}.zip", UpdateInstallMode.Portable),
+                        ($"RyanDPI-Setup-Windows-{verStr}.exe", UpdateInstallMode.Installer)
+                    }
+                    : new[]
+                    {
+                        ($"RyanPrivacy-Portable-Windows-{verStr}.zip", UpdateInstallMode.Portable),
+                        ($"RyanPrivacy-Setup-Windows-{verStr}.exe", UpdateInstallMode.Installer)
+                    };
+
+                foreach (var (assetName, resolvedMode) in candidates)
+                {
+                    var dlUrl = $"https://github.com/{GitHubOwner}/{GitHubRepo}/releases/download/{tag}/{assetName}";
+                    using var headReq = new HttpRequestMessage(HttpMethod.Head, dlUrl);
+                    using var headResp = await http.SendAsync(headReq, HttpCompletionOption.ResponseHeadersRead, ct);
+                    if (headResp.IsSuccessStatusCode)
+                    {
+                        return new UpdateCheckResult
+                        {
+                            Success = true,
+                            UpdateAvailable = true,
+                            CurrentVersion = normCurrent,
+                            LatestVersion = latestSv.ToSystemVersion(),
+                            LatestVersionTag = tag,
+                            ReleaseName = $"RyanPrivacy v{verStr}",
+                            ReleasePageUrl = finalUrl,
+                            AssetName = assetName,
+                            DownloadUrl = dlUrl,
+                            ExpectedSize = headResp.Content.Headers.ContentLength ?? 0,
+                            InstallMode = resolvedMode
+                        };
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        public static string? ExtractTagFromReleaseUrl(string? url)
+        {
+            if (string.IsNullOrWhiteSpace(url)) return null;
+            const string marker = "/releases/tag/";
+            int idx = url.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return null;
+            var tag = url[(idx + marker.Length)..].Split('?', '#', '/')[0].Trim();
+            return string.IsNullOrWhiteSpace(tag) ? null : Uri.UnescapeDataString(tag);
+        }
+
+        private static async Task<bool> IsLocalPortOpenAsync(string host, int port, int timeoutMs, CancellationToken ct)
+        {
+            try
+            {
+                using var tcp = new System.Net.Sockets.TcpClient();
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                cts.CancelAfter(timeoutMs);
+                await tcp.ConnectAsync(host, port, cts.Token);
+                return tcp.Connected;
+            }
+            catch
+            {
+                return false;
             }
         }
 
@@ -804,12 +1057,15 @@ try {{ Remove-Item -Path '{EscapePsSingleQuoted(tempDir)}' -Recurse -Force -Erro
             return Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         }
 
-        private static HttpClient CreateHttpClient(TimeSpan timeout)
+        private static HttpClient CreateHttpClient(TimeSpan timeout, bool useLocalSocksProxy = false)
         {
-            var handler = new HttpClientHandler
+            var handler = new SocketsHttpHandler
             {
                 AllowAutoRedirect = true,
-                MaxAutomaticRedirections = 5
+                MaxAutomaticRedirections = 5,
+                ConnectTimeout = TimeSpan.FromSeconds(6),
+                UseProxy = useLocalSocksProxy,
+                Proxy = useLocalSocksProxy ? new System.Net.WebProxy("socks5://127.0.0.1:1080") : null
             };
             var http = new HttpClient(handler)
             {

@@ -363,5 +363,48 @@ namespace RyanPrivacy.Tests
             Assert.Equal("Blocked", runningBlocked.StatusLabel);
             Assert.Contains("App running (Discord)", runningBlocked.Summary);
         }
+
+        [Fact]
+        public void AutoUpdater_MultiReleaseFallbackAndWebRedirectExtractHighestStableVersion()
+        {
+            const string releasesJson = """
+            [
+              {
+                "tag_name": "v4.2.0-beta.1",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                  { "name": "RyanPrivacy-Setup-Windows-4.2.0-beta.1.exe", "size": 50000000, "browser_download_url": "https://github.com/CallMeRyanYT/RyanDPI/releases/download/v4.2.0-beta.1/RyanPrivacy-Setup-Windows-4.2.0-beta.1.exe" }
+                ]
+              },
+              {
+                "tag_name": "v4.1.1",
+                "name": "RyanPrivacy v4.1.1",
+                "draft": false,
+                "prerelease": false,
+                "html_url": "https://github.com/CallMeRyanYT/RyanDPI/releases/tag/v4.1.1",
+                "assets": [
+                  { "name": "RyanPrivacy-Setup-Windows-4.1.1.exe", "size": 58000000, "browser_download_url": "https://github.com/CallMeRyanYT/RyanDPI/releases/download/v4.1.1/RyanPrivacy-Setup-Windows-4.1.1.exe" }
+                ]
+              },
+              {
+                "tag_name": "v4.1.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": []
+              }
+            ]
+            """;
+
+            var res = AutoUpdateService.ParseReleasesListJson(releasesJson, new Version(4, 1, 0), UpdateInstallMode.Installer);
+            Assert.True(res.Success);
+            Assert.True(res.UpdateAvailable);
+            Assert.Equal("v4.1.1", res.LatestVersionTag);
+            Assert.Equal("RyanPrivacy-Setup-Windows-4.1.1.exe", res.AssetName);
+
+            // Rate-limit web redirect URL tag extractor
+            Assert.Equal("v4.1.1", AutoUpdateService.ExtractTagFromReleaseUrl("https://github.com/CallMeRyanYT/RyanDPI/releases/tag/v4.1.1"));
+            Assert.Null(AutoUpdateService.ExtractTagFromReleaseUrl("https://github.com/CallMeRyanYT/RyanDPI/releases"));
+        }
     }
 }
