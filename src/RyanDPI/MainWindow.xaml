@@ -1,10 +1,11 @@
 <Window x:Class="RyanDPI.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="RyanDPI"
-        Icon="pack://application:,,,/RyanDPI;component/Resources/ryandpi.ico"
-        Width="580" Height="720"
-        MinWidth="560" MinHeight="660"
+        xmlns:views="clr-namespace:RyanDPI.Views"
+        Title="RyanPrivacy"
+        Icon="pack://application:,,,/RyanPrivacy;component/Resources/ryandpi.ico"
+        Width="640" Height="760"
+        MinWidth="600" MinHeight="680"
         WindowStartupLocation="CenterScreen"
         WindowStyle="None"
         AllowsTransparency="False"
@@ -67,7 +68,7 @@
                                        Margin="0,-1,0,0"/>
                         </Grid>
                     </Border>
-                    <TextBlock Text="RyanDPI"
+                    <TextBlock Text="RyanPrivacy"
                                FontFamily="{StaticResource FontBold}"
                                FontSize="17"
                                Foreground="{DynamicResource TextPrimaryBrush}"
@@ -80,7 +81,7 @@
                             Margin="10,0,0,0"
                             VerticalAlignment="Center">
                         <TextBlock x:Name="TxtBrandBadge"
-                                   Text="ALL APPS • FULL SPEED"
+                                   Text="DPI + VPN • ZERO LAG"
                                    FontSize="9.5"
                                    FontWeight="Bold"
                                    Foreground="{DynamicResource AccentCyanBrush}"/>
@@ -168,12 +169,14 @@
                     BorderBrush="{DynamicResource BorderSubtleBrush}"
                     BorderThickness="1"
                     CornerRadius="12">
-                <UniformGrid Columns="3">
-                    <RadioButton x:Name="NavHome" Content="Home" Style="{StaticResource NavTabStyle}"
+                <UniformGrid Columns="4">
+                    <RadioButton x:Name="NavHome" Content="RyanDPI" Style="{StaticResource NavTabStyle}"
                                  GroupName="MainNav" IsChecked="True" Checked="Nav_Checked"/>
+                    <RadioButton x:Name="NavVpn" Content="RyanVPN" Style="{StaticResource NavTabStyle}"
+                                 GroupName="MainNav" Checked="Nav_Checked"/>
                     <RadioButton x:Name="NavSettings" Content="Settings" Style="{StaticResource NavTabStyle}"
                                  GroupName="MainNav" Checked="Nav_Checked"/>
-                    <RadioButton x:Name="NavTools" Content="Tools &amp; Logs" Style="{StaticResource NavTabStyle}"
+                    <RadioButton x:Name="NavTools" Content="Diagnostics" Style="{StaticResource NavTabStyle}"
                                  GroupName="MainNav" Checked="Nav_Checked"/>
                 </UniformGrid>
             </Border>
@@ -448,13 +451,19 @@
                                                Foreground="{DynamicResource TextSecondaryBrush}"
                                                Margin="0,2,0,0"/>
                                 </StackPanel>
-                                <Button Grid.Column="1"
-                                        x:Name="BtnRunSelfTest"
-                                        Content="Run Test"
-                                        Style="{StaticResource SecondaryButtonStyle}"
-                                        Height="34" Padding="14,0" FontSize="12"
-                                        VerticalAlignment="Center"
-                                        Click="BtnRunSelfTest_Click"/>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Button x:Name="BtnRunDiscordDiag"
+                                            Content="Test Discord &amp; Phoenix"
+                                            Style="{StaticResource SecondaryButtonStyle}"
+                                            Height="34" Padding="11,0" FontSize="11.5"
+                                            Margin="0,0,6,0"
+                                            Click="BtnRunDiscordDiag_Click"/>
+                                    <Button x:Name="BtnRunSelfTest"
+                                            Content="Run Test"
+                                            Style="{StaticResource SecondaryButtonStyle}"
+                                            Height="34" Padding="14,0" FontSize="12"
+                                            Click="BtnRunSelfTest_Click"/>
+                                </StackPanel>
                             </Grid>
 
                             <ItemsControl x:Name="ListSelfTestResults">
@@ -499,8 +508,39 @@
                         </StackPanel>
                     </Border>
 
+                    <!-- Quick Harmony & Discord Screen Share Safety Card (RyanDPI Tab) -->
+                    <Border Style="{StaticResource CardBorderStyle}" Margin="0,14,0,0">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Margin="0,0,12,0">
+                                    <TextBlock Text="VM / VPN Harmony Mode" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}"/>
+                                    <TextBlock Text="Excludes WireGuard UDP (51820 + local profile ports), VM hypervisors &amp; Smart Firefox Bridge (127.0.0.1:25344) from DPI interference." FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <CheckBox x:Name="ChkVmHarmonyHome" Grid.Column="1" Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center" Click="ChkHarmonyQuick_Click"/>
+                            </Grid>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Margin="0,0,12,0">
+                                    <TextBlock Text="Discord Screen Share &amp; Phoenix Safe Mode" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}"/>
+                                    <TextBlock Text="Protects Discord / Discord Phoenix (Rust) WebRTC video UDP (50000–65535) &amp; TURN UDP/443 from black-screen packet drops." FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <CheckBox x:Name="ChkDiscordSafeHome" Grid.Column="1" Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center" Click="ChkDiscordSafeQuick_Click"/>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+
                 </StackPanel>
             </ScrollViewer>
+
+            <!-- ==================== PAGE 1B: RYANVPN ==================== -->
+            <views:RyanVpnView x:Name="PageVpn" Grid.Row="2" Visibility="Collapsed"/>
 
             <!-- ==================== PAGE 2: SETTINGS ==================== -->
             <Grid x:Name="PageSettings" Grid.Row="2" Visibility="Collapsed">
@@ -753,6 +793,36 @@
                                               VerticalAlignment="Center"/>
                                 </Grid>
 
+                                <Grid Margin="0,0,0,12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Margin="0,0,12,0">
+                                        <TextBlock Text="VM / VPN Harmony Mode" FontSize="13" FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource TextPrimaryBrush}"/>
+                                        <TextBlock Text="Allows Host RyanDPI to run cleanly alongside a VM running RyanVPN and the local Smart Firefox Bridge (127.0.0.1:25344)."
+                                                   FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                    <CheckBox Grid.Column="1" x:Name="ChkVmHarmony" Style="{StaticResource ToggleSwitchStyle}"
+                                              VerticalAlignment="Center"/>
+                                </Grid>
+
+                                <Grid Margin="0,0,0,12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Margin="0,0,12,0">
+                                        <TextBlock Text="Discord Screen Share &amp; Phoenix Safe Mode" FontSize="13" FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource TextPrimaryBrush}"/>
+                                        <TextBlock Text="Keeps Discord / Discord Phoenix WebRTC Go Live UDP media uncorrupted and scopes QUIC blocks to browsers only."
+                                                   FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                    <CheckBox Grid.Column="1" x:Name="ChkDiscordSafe" Style="{StaticResource ToggleSwitchStyle}"
+                                              VerticalAlignment="Center"/>
+                                </Grid>
+
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*"/>
@@ -761,7 +831,7 @@
                                     <StackPanel Grid.Column="0" Margin="0,0,12,0">
                                         <TextBlock x:Name="TxtAutoUpdateTitle" Text="Auto-Update on Startup" FontSize="13" FontWeight="SemiBold"
                                                    Foreground="{DynamicResource TextPrimaryBrush}"/>
-                                        <TextBlock x:Name="TxtAutoUpdateDesc" Text="Automatically download, verify, and install new RyanDPI releases when the app opens."
+                                        <TextBlock x:Name="TxtAutoUpdateDesc" Text="Automatically download, verify, and install new RyanPrivacy releases when the app opens."
                                                    FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
                                     </StackPanel>
                                     <CheckBox Grid.Column="1" x:Name="ChkAutoUpdate" Style="{StaticResource ToggleSwitchStyle}"
@@ -967,13 +1037,13 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel Grid.Column="0" Margin="0,0,12,0">
                             <TextBlock x:Name="TxtAboutVersion"
-                                       Text="RyanDPI v3.2.2 Unbound — Global Zero-Lag DPI Bypass &amp; Split-Tunnel"
+                                       Text="RyanPrivacy v4.0.0 — Global Zero-Lag DPI Bypass &amp; Multi-Profile WireGuard VPN"
                                        FontFamily="{StaticResource FontBold}"
                                        FontSize="12"
                                        TextWrapping="Wrap"
                                        Foreground="{DynamicResource TextPrimaryBrush}"/>
                             <TextBlock x:Name="TxtAboutSubtitle"
-                                       Text="Turkey • Russia • Brazil • Worldwide. Built with ByeDPI, ProxiFyre, DNSCrypt-Proxy &amp; Usque WARP MASQUE."
+                                       Text="RyanDPI (ByeDPI, ProxiFyre, DNSCrypt-Proxy) + RyanVPN (sing-box WireGuard, Failover, Smart Firefox Bridge)."
                                        FontSize="11"
                                        Foreground="{DynamicResource TextSecondaryBrush}"
                                        TextWrapping="Wrap"

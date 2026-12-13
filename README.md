@@ -1,18 +1,32 @@
-# RyanDPI v3.2.2 — Unbound
+# RyanPrivacy v4.0.0 — Global Zero-Lag DPI Bypass (RyanDPI) & Multi-Profile WireGuard VPN (RyanVPN)
 
-**English** | [Türkçe](README.tr.md) | [Português (Brasil)](README.pt-BR.md) | [Русский](README.ru.md) | [فارسی](README.fa.md) | [Bahasa Indonesia](README.id.md) | [简体中文](README.zh.md) | [العربية](README.ar.md)
+**English** | [Full RyanPrivacy Guide](RYANPRIVACY_GUIDE.md) | [Türkçe](README.tr.md) | [Português (Brasil)](README.pt-BR.md) | [Русский](README.ru.md) | [فارسی](README.fa.md) | [Bahasa Indonesia](README.id.md) | [简体中文](README.zh.md) | [العربية](README.ar.md)
 
-**RyanDPI — Unbound** is a sleek, one-click **Windows, Android & iOS (iPhone / iPad)** global zero-lag DPI bypass & Discord split-tunnel tool built to unlock **Discord, Discord Screen Sharing & Video, Roblox, Roblox Studio, YouTube (Web + HD Video Streams), Instagram, Wattpad, and every blocked website/app worldwide** — **without increasing your gaming ping or cutting your internet speed**.
+**RyanPrivacy** (formerly **RyanDPI — Unbound**) is a unified, one-click **Windows, Android & iOS** zero-lag privacy suite combining:
+- **`RyanDPI`** — Full-speed local DPI bypass & split-tunnel unblocker for **Discord, Discord Phoenix (Native Rust), Discord Go Live Screen Share, Roblox, Roblox Studio, YouTube (Web + HD Video), Instagram, Wattpad, and blocked sites worldwide** with **0ms gaming ping impact**.
+- **`RyanVPN`** — A public, bring-your-own-`.conf` **multi-profile WireGuard VPN (`sing-box`)** with **automatic country/flag detection**, **Backup Sub-Config Failover & Auto-Failback** (Single-Session Standby for 1-device free accounts + Seamless `urltest`), **VM LAN Proxy Share**, **Fail-Closed Smart Firefox Bridge (`127.0.0.1:25344`)**, live throughput graphs, server load/ping health checks, and IP/DNS/IPv6 leak diagnostics.
 
-With **v3.2.2 — Unbound**, RyanDPI upgrades **Brazil Discord Mode** to a built-in **guaranteed US WARP MASQUE over Psiphon (`Full TCP + UDP + IPv4 + IPv6`)** engine with a pure headless Windows Service host (fixing Discord's HTTP/3 QUIC `UDP/443`, IPv6, and WebRTC video leaks so **Go Live / Screen Share & Camera** work reliably while **100% of games stay direct on Brazil fiber at 0ms lag**), fixes **Russia TSPU cold-launch / app-reopen hangs** via a **2-rule ProxiFyre engine** (Discord TCP+UDP, all other apps TCP-only) + **IPv4-locked encrypted DNS** + zero-breakage Stage 1, and includes the **Android zero-lag non-blocking NIO engine**, **native iOS / iPhone support**, and **8 built-in languages**.
+> **Zero Hardcoded Secrets:** RyanPrivacy ships with ZERO bundled accounts, private keys, or personal `.conf` files. Import any WireGuard `.conf` (Proton VPN Free/Paid, Mullvad, or self-hosted VPS) at runtime — configs live locally in `%APPDATA%\RyanPrivacy\profiles\`.
+
+See **[RYANPRIVACY_GUIDE.md](RYANPRIVACY_GUIDE.md)** for step-by-step guides covering Multi-Profile `.conf` setup, Sub-Config Backup Failover, Host `RyanDPI` + VM `RyanVPN` Harmony, Smart Firefox Bridge (`127.0.0.1:25344`), Discord Black Screen Share & **Discord Phoenix (Rust)** compatibility, and Android `:vpn` RAM isolation.
 
 ---
 
-## Download & Quick Start (`v3.2.2 — Unbound`)
+## What's New in `v4.0.0` (RyanPrivacy Upgrade)
 
-[![Download Windows Setup](https://img.shields.io/badge/Download-Windows%20Setup%20(.exe)-FF1E3C?style=for-the-badge&logo=windows)](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.2/RyanDPI-Setup-Windows-3.2.2.exe)
-[![Download Portable ZIP](https://img.shields.io/badge/Download-Windows%20Portable%20(.zip)-111116?style=for-the-badge&logo=windows)](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.2/RyanDPI-Portable-Windows-3.2.2.zip)
-[![Download Android APK](https://img.shields.io/badge/Download-Android%20APK%20(v3.2.1)-00C853?style=for-the-badge&logo=android&logoColor=white)](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.2/RyanDPI-Android-3.2.1.apk)
+- **Multi-Profile `RyanVPN` Tab (`sing-box` Unified Engine):** Import/drag-drop/paste/folder WireGuard `.conf` files (full dual-stack IPv4+IPv6 & `PersistentKeepalive`), country-grouped server picker, **Single-Session Standby** (1-device Proton Free safe, 12m failback cooldown + hysteresis) & **Seamless `urltest`** backup failover, Mode A Full Tunnel (+ Kill Switch + IPv6 Leak Protection), Mode B Per-App Split Tunnel (+ 1-click **Discord & Phoenix Only** preset), Mode C **VM LAN Proxy Share** + **Fail-Closed Smart Firefox Bridge (`127.0.0.1:25344`)**, live throughput graph, and IP/IPv6 leak checker.
+- **Host RyanDPI + VM RyanVPN Harmony:** Default-ON **VM / VPN Harmony Mode** dynamically excludes WireGuard UDP (`51820` + user profile ports), VM hypervisors, and `sing-box` from DPI interference, with smart mutual exclusion between RyanDPI and TUN RyanVPN while allowing the zero-TUN Smart Firefox Bridge to coexist cleanly alongside Host RyanDPI.
+- **Discord Black Screen Share Fix & Full Discord Phoenix (Native Rust) Support:** Default-ON **Discord Screen Share & Phoenix Safe Mode** protects WebRTC video UDP (`50000–65535`), scopes browser QUIC UDP/443 rules strictly to browser executables, clamps safe MTU (`1380` Windows / `1400` Android), recognizes `discord-phoenix.exe` / `DiscordPhoenix.exe` / `com.discord.phoenix`, and adds a built-in **Test Discord & Phoenix** diagnostic with a 1200-byte DF UDP MTU probe.
+- **Infinite Auto-Updater Loop Permanently Fixed (Windows & Android):** Unified `VERSION` single source of truth (`4.0.0` / `versionCode 40000`), strict SemVer 2.0.0 comparison, APK asset filename + `PackageManager` archive version validation before install, stale cache cleanup, and dismissed-version persistence.
+- **Android Background App Killing / RAM Pressure Fixed:** Isolated `RyanDpiVpnService` in `android:process=":vpn"` with foreground-only IPC (`VpnProcessIpc`), `onTrimMemory()` handlers, Go `GOMEMLIMIT=32MiB`/`GOGC=25` caps, lean `1400` MTU native buffers, live `:vpn` RAM (PSS/RSS MB) diagnostics, and 1-tap YouTube/heavy media exclusion. Existing `com.ryandpi.android` installs upgrade smoothly in-place!
+
+---
+
+## Download & Quick Start (`v4.0.0 — RyanPrivacy`)
+
+[![Download Windows Setup](https://img.shields.io/badge/Download-Windows%20Setup%20(.exe)-FF1E3C?style=for-the-badge&logo=windows)](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v4.0.0/RyanPrivacy-Setup-Windows-4.0.0.exe)
+[![Download Portable ZIP](https://img.shields.io/badge/Download-Windows%20Portable%20(.zip)-111116?style=for-the-badge&logo=windows)](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v4.0.0/RyanPrivacy-Portable-Windows-4.0.0.zip)
+[![Download Android APK](https://img.shields.io/badge/Download-Android%20APK%20(v4.0.0)-00C853?style=for-the-badge&logo=android&logoColor=white)](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v4.0.0/RyanPrivacy-Android-4.0.0.apk)
 
 [![Download iOS Full VPN IPA](https://img.shields.io/badge/Download-iOS%20Full%20VPN%20(.ipa)-007AFF?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.2/RyanDPI-iOS-3.2.0.ipa)
 [![Download iOS Free Apple ID IPA](https://img.shields.io/badge/Download-iOS%20Free%20Apple%20ID%20(.ipa)-5856D6?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.2/RyanDPI-iOS-FreeAppleID-3.2.0.ipa)

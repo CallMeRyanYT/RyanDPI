@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
+import android.content.ComponentCallbacks2
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -35,6 +36,7 @@ import com.ryandpi.android.engine.RyanDpiSettings
 import com.ryandpi.android.engine.RyanDpiSocksGateway
 import com.ryandpi.android.engine.SplitTunnelMode
 import com.ryandpi.android.engine.UsqueProcessManager
+import com.ryandpi.android.engine.VpnProcessIpc
 import com.ryandpi.android.engine.VpnStateHolder
 import com.ryandpi.android.engine.VpnStatus
 import hev.htproxy.TProxyService
@@ -67,8 +69,10 @@ class RyanDpiVpnService : VpnService() {
 
         private val DISCORD_PACKAGES = listOf(
             "com.discord",
+            "com.discord.phoenix",
             "com.discord.beta",
-            "com.discord.alpha"
+            "com.discord.alpha",
+            "com.discord.canary"
         )
         private val BROWSER_PACKAGES = listOf(
             "com.android.chrome",
@@ -131,9 +135,29 @@ class RyanDpiVpnService : VpnService() {
 
     private val screenInteractiveFlow = MutableStateFlow(true)
     private var screenReceiverRegistered: Boolean = false
+    private var uiVisibilityReceiverRegistered: Boolean = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var lastNetworkHandle: Long = -1L
     private var lastNotifSummary: String = ""
+    private var reconnectCount: Int = 0
+
+    private val uiVisibilityReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == VpnProcessIpc.ACTION_UI_VISIBILITY) {
+                val visible = intent.getBooleanExtra(VpnProcessIpc.EXTRA_UI_VISIBLE, false)
+                VpnStateHolder.setUiVisible(visible)
+                if (visible) {
+                    val mem = VpnProcessIpc.readCurrentProcessMemoryMb()
+                    val snap = VpnStateHolder.state.value.copy(
+                        vpnPssMb = mem.pssMb,
+                        vpnRssMb = mem.rssMb,
+                        reconnectCount = reconnectCount
+                    )
+                    VpnProcessIpc.writeAndBroadcastState(this@RyanDpiVpnService, snap, broadcastNow = true)
+                }
+            }
+        }
+    }
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -155,6 +179,24 @@ class RyanDpiVpnService : VpnService() {
         }
         ContextCompat.registerReceiver(this, screenReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         screenReceiverRegistered = true
+
+        val ipcFilter = IntentFilter(VpnProcessIpc.ACTION_UI_VISIBILITY)
+        ContextCompat.registerReceiver(this, uiVisibilityReceiver, ipcFilter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        uiVisibilityReceiverRegistered = true
+
+        LogRepository.onLineAppended = { level, ts, msg ->
+            VpnProcessIpc.broadcastLogIfUiVisible(this, level, ts, msg)
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        val aggressive = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+        socksGateway?.trimMemory(aggressive)
+        dohResolver?.trimMemory(aggressive)
+        if (aggressive) {
+            System.gc()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -205,6 +247,11 @@ class RyanDpiVpnService : VpnService() {
             runCatching { unregisterReceiver(screenReceiver) }
             screenReceiverRegistered = false
         }
+        if (uiVisibilityReceiverRegistered) {
+            runCatching { unregisterReceiver(uiVisibilityReceiver) }
+            uiVisibilityReceiverRegistered = false
+        }
+        LogRepository.onLineAppended = null
         stopTunnelSync()
         serviceScope.cancel()
         if (shouldRevive && VpnService.prepare(this) == null) {
@@ -248,6 +295,7 @@ class RyanDpiVpnService : VpnService() {
         LogRepository.error(err)
         stopTunnelLocked()
         VpnStateHolder.setError(err)
+        VpnProcessIpc.writeAndBroadcastState(this, VpnStateHolder.state.value, broadcastNow = true)
         refreshQuickTile()
         stopForegroundCompat()
         stopSelf()
@@ -263,6 +311,7 @@ class RyanDpiVpnService : VpnService() {
             val settings = RyanDpiSettings.load(this)
             activeSettings = settings
             VpnStateHolder.setConnecting(settings.dnsMode, settings.bypassProfile)
+            VpnProcessIpc.writeAndBroadcastState(this, VpnStateHolder.state.value, broadcastNow = true)
             refreshQuickTile()
 
             var socksHost = "127.0.0.1"
@@ -356,7 +405,16 @@ class RyanDpiVpnService : VpnService() {
 
             val netLabel = detectCurrentNetworkLabel()
             lastNotifSummary = ""
-            VpnStateHolder.setConnected(settings.dnsMode, settings.bypassProfile, netLabel)
+            val mem = VpnProcessIpc.readCurrentProcessMemoryMb()
+            VpnStateHolder.setConnected(
+                settings.dnsMode,
+                settings.bypassProfile,
+                netLabel,
+                reconnectCount = reconnectCount,
+                vpnPssMb = mem.pssMb,
+                vpnRssMb = mem.rssMb
+            )
+            VpnProcessIpc.writeAndBroadcastState(this, VpnStateHolder.state.value, broadcastNow = true)
             promoteToForeground(connecting = false, settings = settings)
             refreshQuickTile()
             registerNetworkWatcher()
@@ -428,7 +486,8 @@ class RyanDpiVpnService : VpnService() {
                         LogRepository.warn("Permanent Always-On: retrying full tunnel restart in 3s...")
                         schedulePermanentRevive(delayMs = 3000L)
                     } else {
-                        LogRepository.info("$engineName recovered seamlessly without dropping VPN!")
+                        reconnectCount++
+                        LogRepository.info("$engineName recovered seamlessly without dropping VPN (reconnect #$reconnectCount)!")
                     }
                 }
             } finally {
@@ -512,7 +571,7 @@ class RyanDpiVpnService : VpnService() {
         )
 
         val builder = Builder()
-            .setSession("RyanDPI")
+            .setSession("RyanPrivacy")
             .setConfigureIntent(openAppIntent)
             .setMtu(RyanDpiSettings.TUN_MTU)
             .addAddress(RyanDpiSettings.VIRTUAL_TUN_IPV4, 32)
@@ -631,9 +690,9 @@ class RyanDpiVpnService : VpnService() {
                 append("  password: '${escapedPass ?: ""}'\n")
             }
             append("misc:\n")
-            append("  task-stack-size: 32768\n")
-            append("  tcp-buffer-size: 32768\n")
-            append("  udp-recv-buffer-size: 65536\n")
+            append("  task-stack-size: 24576\n")
+            append("  tcp-buffer-size: 16384\n")
+            append("  udp-recv-buffer-size: 32768\n")
             append("  connect-timeout: 5000\n")
             append("  tcp-read-write-timeout: 180000\n")
             append("  udp-read-write-timeout: 20000\n")
@@ -702,9 +761,16 @@ class RyanDpiVpnService : VpnService() {
                 val dnsQ = dohResolver?.getTotalQueries() ?: 0L
                 val dnsH = dohResolver?.getCacheHits() ?: 0L
 
-                // Only push StateFlow/sparkline list updates when the RyanDPI UI is actually visible
+                // Only push StateFlow/sparkline & IPC updates when the RyanPrivacy UI is actually visible
                 if (uiStillVisible) {
-                    VpnStateHolder.updateStats(txBytes, rxBytes, txSpeed, rxSpeed, dnsQ, dnsH)
+                    val mem = VpnProcessIpc.readCurrentProcessMemoryMb()
+                    VpnStateHolder.updateStats(
+                        txBytes, rxBytes, txSpeed, rxSpeed, dnsQ, dnsH,
+                        vpnPssMb = mem.pssMb,
+                        vpnRssMb = mem.rssMb,
+                        reconnectCount = reconnectCount
+                    )
+                    VpnProcessIpc.writeAndBroadcastState(this@RyanDpiVpnService, VpnStateHolder.state.value, broadcastNow = true)
                 }
 
                 // Throttle SystemUI notification updates to >= 5s so StatusBar/NotificationShade never lags
@@ -735,8 +801,9 @@ class RyanDpiVpnService : VpnService() {
             unregisterNetworkWatcher()
             stopTunnelLocked()
             VpnStateHolder.setDisconnected()
+            VpnProcessIpc.writeAndBroadcastState(this, VpnStateHolder.state.value, broadcastNow = true)
             refreshQuickTile()
-            LogRepository.info("RyanDPI disconnected.")
+            LogRepository.info("RyanPrivacy disconnected.")
         }
         if (stopSelfService) {
             stopForegroundCompat()
@@ -750,6 +817,7 @@ class RyanDpiVpnService : VpnService() {
             if (VpnStateHolder.state.value.status != VpnStatus.ERROR) {
                 VpnStateHolder.setDisconnected()
             }
+            VpnProcessIpc.writeAndBroadcastState(this, VpnStateHolder.state.value, broadcastNow = true)
             refreshQuickTile()
         }
     }
@@ -834,31 +902,31 @@ class RyanDpiVpnService : VpnService() {
 
         val title = when {
             connecting -> when (lang) {
-                "tr" -> "RyanDPI Bağlanıyor..."
-                "pt" -> "RyanDPI Conectando..."
-                "ru" -> "RyanDPI Подключение..."
-                "fa" -> "در حال اتصال RyanDPI..."
-                "id" -> "RyanDPI Menghubungkan..."
-                "zh" -> "RyanDPI 正在连接..."
-                "ar" -> "جاري اتصال RyanDPI..."
-                else -> "RyanDPI Connecting..."
+                "tr" -> "RyanPrivacy Bağlanıyor..."
+                "pt" -> "RyanPrivacy Conectando..."
+                "ru" -> "RyanPrivacy Подключение..."
+                "fa" -> "در حال اتصال RyanPrivacy..."
+                "id" -> "RyanPrivacy Menghubungkan..."
+                "zh" -> "RyanPrivacy 正在连接..."
+                "ar" -> "جاري اتصال RyanPrivacy..."
+                else -> "RyanPrivacy Connecting..."
             }
             cfg.showLiveTrafficNotification ->
-                "RyanDPI [$regionTag]  ↓ ${formatSpeed(rxSpeed)}  ↑ ${formatSpeed(txSpeed)}"
+                "RyanPrivacy [$regionTag]  ↓ ${formatSpeed(rxSpeed)}  ↑ ${formatSpeed(txSpeed)}"
             isBrazil -> when (lang) {
-                "pt" -> "RyanDPI Brasil — Só Discord (0 ms Jogos)"
-                "tr" -> "RyanDPI Brezilya — Sadece Discord"
-                else -> "RyanDPI Brazil — Discord Only (0ms Games)"
+                "pt" -> "RyanPrivacy Brasil — Só Discord (0 ms Jogos)"
+                "tr" -> "RyanPrivacy Brezilya — Sadece Discord"
+                else -> "RyanPrivacy Brazil — Discord Only (0ms Games)"
             }
             else -> when (lang) {
-                "tr" -> "RyanDPI Aktif — Tüm Uygulamalar Açık"
-                "pt" -> "RyanDPI Ativo — Todos Apps Liberados"
-                "ru" -> "RyanDPI Активен — Все приложения открыты"
-                "fa" -> "RyanDPI فعال — همه برنامه‌ها باز"
-                "id" -> "RyanDPI Aktif — Semua Aplikasi Terbuka"
-                "zh" -> "RyanDPI 已连接 — 全部应用已解锁"
-                "ar" -> "RyanDPI نشط — جميع التطبيقات مفتوحة"
-                else -> "RyanDPI Active — All Apps Unlocked"
+                "tr" -> "RyanPrivacy Aktif — Tüm Uygulamalar Açık"
+                "pt" -> "RyanPrivacy Ativo — Todos Apps Liberados"
+                "ru" -> "RyanPrivacy Активен — Все приложения открыты"
+                "fa" -> "RyanPrivacy فعال — همه برنامه‌ها باز"
+                "id" -> "RyanPrivacy Aktif — Semua Aplikasi Terbuka"
+                "zh" -> "RyanPrivacy 已连接 — 全部应用已解锁"
+                "ar" -> "RyanPrivacy نشط — جميع التطبيقات مفتوحة"
+                else -> "RyanPrivacy Active — All Apps Unlocked"
             }
         }
 

@@ -1,19 +1,30 @@
 @echo off
 setlocal
 
+pushd "%~dp0"
+
+set "APP_VER=4.0.0"
+if exist "..\VERSION" (
+    set /p APP_VER=<"..\VERSION"
+)
+set "APP_VER=%APP_VER: =%"
+
 echo ============================================
-echo   Building RyanDPI (Release - net8.0-windows)
+echo   Building RyanPrivacy v%APP_VER% (Release - net8.0-windows)
 echo ============================================
 echo.
 
 where dotnet >nul 2>&1
 if errorlevel 1 (
     echo [ERROR] .NET SDK not found. Please install .NET 8.0 SDK or newer.
-    pause
+    popd
     exit /b 1
 )
 
-pushd "%~dp0"
+if not exist "RyanDPI\Resources\singbox\sing-box.exe" (
+    echo [INFO] sing-box.exe missing - running setup_deps.ps1...
+    powershell -NoProfile -ExecutionPolicy Bypass -File "..\setup_deps.ps1"
+)
 
 if exist "RyanDPI\bin" rmdir /s /q "RyanDPI\bin"
 if exist "RyanDPI\obj" rmdir /s /q "RyanDPI\obj"
@@ -23,34 +34,32 @@ if errorlevel 1 (
     echo.
     echo [ERROR] Build failed!
     popd
-    pause
     exit /b 1
 )
 
 set "OUT_DIR=RyanDPI\bin\Release\net8.0-windows"
-if not exist "%OUT_DIR%\RyanDPI.exe" (
-    echo [ERROR] RyanDPI.exe not found in %OUT_DIR%
+if not exist "%OUT_DIR%\RyanPrivacy.exe" (
+    echo [ERROR] RyanPrivacy.exe not found in %OUT_DIR%
     popd
-    pause
     exit /b 1
 )
 
-if exist "%OUT_DIR%\RyanDPI.pdb" del /q "%OUT_DIR%\RyanDPI.pdb"
+if exist "%OUT_DIR%\RyanPrivacy.pdb" del /q "%OUT_DIR%\RyanPrivacy.pdb"
 
-set "DIST_DIR=..\dist\RyanDPI"
+set "DIST_DIR=..\dist\RyanPrivacy"
 if exist "%DIST_DIR%" rmdir /s /q "%DIST_DIR%"
 mkdir "%DIST_DIR%"
 xcopy "%OUT_DIR%\*" "%DIST_DIR%\" /E /I /Y /Q >nul
 
 echo.
 echo [OK] Build complete!
-echo      Portable folder ready at: dist\RyanDPI\RyanDPI.exe
+echo      Portable folder ready at: dist\RyanPrivacy\RyanPrivacy.exe
 echo.
 
 echo [INFO] Packaging portable ZIP archive...
-powershell -NoProfile -Command "if (Test-Path '..\dist\RyanDPI-Portable-Windows-3.2.2.zip') { Remove-Item '..\dist\RyanDPI-Portable-Windows-3.2.2.zip' -Force }; Compress-Archive -Path '..\dist\RyanDPI\*' -DestinationPath '..\dist\RyanDPI-Portable-Windows-3.2.2.zip' -CompressionLevel Optimal"
+powershell -NoProfile -Command "if (Test-Path '..\dist\RyanPrivacy-Portable-Windows-%APP_VER%.zip') { Remove-Item '..\dist\RyanPrivacy-Portable-Windows-%APP_VER%.zip' -Force }; Compress-Archive -Path '..\dist\RyanPrivacy\*' -DestinationPath '..\dist\RyanPrivacy-Portable-Windows-%APP_VER%.zip' -CompressionLevel Optimal"
 if not errorlevel 1 (
-    echo [OK] Portable ZIP created at: dist\RyanDPI-Portable-Windows-3.2.2.zip
+    echo [OK] Portable ZIP created at: dist\RyanPrivacy-Portable-Windows-%APP_VER%.zip
 )
 
 set "ISCC_EXE="
@@ -62,16 +71,16 @@ if not defined ISCC_EXE if exist "%ProgramFiles%\Inno Setup 6\ISCC.exe" set "ISC
 if defined ISCC_EXE (
     echo.
     echo [INFO] Compiling Windows Installer using "%ISCC_EXE%"...
-    "%ISCC_EXE%" "RyanDPI-Setup.iss"
+    "%ISCC_EXE%" /DMyAppVersion=%APP_VER% "RyanDPI-Setup.iss"
     if errorlevel 1 (
         echo [ERROR] Installer compilation failed!
         popd
         exit /b 1
     )
-    echo [OK] Installer ready at: dist\RyanDPI-Setup-Windows-3.2.2.exe
+    echo [OK] Installer ready at: dist\RyanPrivacy-Setup-Windows-%APP_VER%.exe
 ) else (
     echo [INFO] Inno Setup 6 not found. To build the Windows Setup .exe, install Inno Setup 6 and run:
-    echo        iscc "src\RyanDPI-Setup.iss"
+    echo        iscc /DMyAppVersion=%APP_VER% "src\RyanDPI-Setup.iss"
 )
 
 popd

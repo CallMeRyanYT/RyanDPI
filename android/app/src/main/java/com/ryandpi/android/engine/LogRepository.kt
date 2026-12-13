@@ -17,13 +17,16 @@ data class LogEntry(
 )
 
 object LogRepository {
-    private const val TAG = "RyanDPI"
+    private const val TAG = "RyanPrivacy"
     private const val MAX_ENTRIES = 200
 
     private val lock = Any()
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
     private val _entries = MutableStateFlow<List<LogEntry>>(emptyList())
     val entries: StateFlow<List<LogEntry>> = _entries.asStateFlow()
+
+    @Volatile
+    var onLineAppended: ((LogLevel, String, String) -> Unit)? = null
 
     fun info(message: String) = append(LogLevel.INFO, message)
     fun warn(message: String) = append(LogLevel.WARN, message)
@@ -41,17 +44,31 @@ object LogRepository {
             }
         }
 
+        val ts: String
         synchronized(lock) {
-            val ts = timeFormat.format(Date())
-            val next = ArrayList<LogEntry>((_entries.value.size + 1).coerceAtMost(MAX_ENTRIES))
-            val current = _entries.value
-            val startIdx = if (current.size >= MAX_ENTRIES) current.size - MAX_ENTRIES + 1 else 0
-            for (i in startIdx until current.size) {
-                next.add(current[i])
-            }
-            next.add(LogEntry(ts, level, clean))
-            _entries.value = next
+            ts = timeFormat.format(Date())
+            appendLocked(ts, level, clean)
         }
+        runCatching { onLineAppended?.invoke(level, ts, clean) }
+    }
+
+    fun appendRemote(timestamp: String, level: LogLevel, message: String) {
+        val clean = message.trim()
+        if (clean.isEmpty()) return
+        synchronized(lock) {
+            appendLocked(timestamp, level, clean)
+        }
+    }
+
+    private fun appendLocked(ts: String, level: LogLevel, clean: String) {
+        val current = _entries.value
+        val next = ArrayList<LogEntry>((current.size + 1).coerceAtMost(MAX_ENTRIES))
+        val startIdx = if (current.size >= MAX_ENTRIES) current.size - MAX_ENTRIES + 1 else 0
+        for (i in startIdx until current.size) {
+            next.add(current[i])
+        }
+        next.add(LogEntry(ts, level, clean))
+        _entries.value = next
     }
 
     fun clear() {

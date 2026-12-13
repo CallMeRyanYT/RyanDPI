@@ -26,7 +26,10 @@ data class VpnUiState(
     val networkLabel: String = "",
     val activeDnsMode: DnsMode = DnsMode.ENCRYPTED_DOH,
     val activeProfile: BypassProfile = BypassProfile.AUTO_UNIVERSAL,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val vpnPssMb: Double = 0.0,
+    val vpnRssMb: Double = 0.0,
+    val reconnectCount: Int = 0
 )
 
 object VpnStateHolder {
@@ -49,13 +52,23 @@ object VpnStateHolder {
         )
     }
 
-    fun setConnected(dnsMode: DnsMode, profile: BypassProfile, networkLabel: String = "") {
+    fun setConnected(
+        dnsMode: DnsMode,
+        profile: BypassProfile,
+        networkLabel: String = "",
+        reconnectCount: Int = 0,
+        vpnPssMb: Double = 0.0,
+        vpnRssMb: Double = 0.0
+    ) {
         _state.value = VpnUiState(
             status = VpnStatus.CONNECTED,
             connectedSinceMs = System.currentTimeMillis(),
             networkLabel = networkLabel,
             activeDnsMode = dnsMode,
-            activeProfile = profile
+            activeProfile = profile,
+            reconnectCount = reconnectCount,
+            vpnPssMb = vpnPssMb,
+            vpnRssMb = vpnRssMb
         )
     }
 
@@ -83,7 +96,10 @@ object VpnStateHolder {
         txBytesPerSec: Long,
         rxBytesPerSec: Long,
         dnsQueries: Long,
-        dnsCacheHits: Long
+        dnsCacheHits: Long,
+        vpnPssMb: Double = 0.0,
+        vpnRssMb: Double = 0.0,
+        reconnectCount: Int = 0
     ) {
         _state.update { prev ->
             if (prev.status != VpnStatus.CONNECTED) return@update prev
@@ -97,8 +113,34 @@ object VpnStateHolder {
                 rxSpeedHistory = nextRxHist,
                 txSpeedHistory = nextTxHist,
                 dnsQueries = dnsQueries,
-                dnsCacheHits = dnsCacheHits
+                dnsCacheHits = dnsCacheHits,
+                vpnPssMb = if (vpnPssMb > 0.0) vpnPssMb else prev.vpnPssMb,
+                vpnRssMb = if (vpnRssMb > 0.0) vpnRssMb else prev.vpnRssMb,
+                reconnectCount = reconnectCount
             )
+        }
+    }
+
+    fun applyRemoteSnapshot(remote: VpnUiState) {
+        _state.update { prev ->
+            if (remote.status != VpnStatus.CONNECTED) {
+                remote
+            } else {
+                val nextRxHist = if (prev.status == VpnStatus.CONNECTED) {
+                    (prev.rxSpeedHistory + remote.rxBytesPerSec).takeLast(MAX_SPARKLINE_POINTS)
+                } else {
+                    listOf(remote.rxBytesPerSec)
+                }
+                val nextTxHist = if (prev.status == VpnStatus.CONNECTED) {
+                    (prev.txSpeedHistory + remote.txBytesPerSec).takeLast(MAX_SPARKLINE_POINTS)
+                } else {
+                    listOf(remote.txBytesPerSec)
+                }
+                remote.copy(
+                    rxSpeedHistory = nextRxHist,
+                    txSpeedHistory = nextTxHist
+                )
+            }
         }
     }
 }

@@ -9,9 +9,9 @@
             </ResourceDictionary.MergedDictionaries>
 
             <!-- Fonts -->
-            <FontFamily x:Key="FontRegular">pack://application:,,,/RyanDPI;component/Resources/Poppins-Regular.ttf#Poppins</FontFamily>
-            <FontFamily x:Key="FontBold">pack://application:,,,/RyanDPI;component/Resources/Poppins-Bold.ttf#Poppins</FontFamily>
-            <FontFamily x:Key="FontAlt">pack://application:,,,/RyanDPI;component/Resources/Montserrat-VariableFont_wght.ttf#Montserrat</FontFamily>
+            <FontFamily x:Key="FontRegular">pack://application:,,,/RyanPrivacy;component/Resources/Poppins-Regular.ttf#Poppins</FontFamily>
+            <FontFamily x:Key="FontBold">pack://application:,,,/RyanPrivacy;component/Resources/Poppins-Bold.ttf#Poppins</FontFamily>
+            <FontFamily x:Key="FontAlt">pack://application:,,,/RyanPrivacy;component/Resources/Montserrat-VariableFont_wght.ttf#Montserrat</FontFamily>
 
             <!-- Card Container Style -->
             <Style x:Key="CardBorderStyle" TargetType="Border">

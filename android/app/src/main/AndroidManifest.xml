@@ -45,6 +45,7 @@
 
         <service
             android:name=".service.RyanDpiVpnService"
+            android:process=":vpn"
             android:exported="false"
             android:stopWithTask="false"
             android:foregroundServiceType="specialUse"

@@ -126,6 +126,7 @@ data class InstalledAppItem(
 fun RyanDpiMainScreen(
     settings: RyanDpiSettings,
     vpnState: VpnUiState,
+    uiProcessPssMb: Double = 0.0,
     selfTestResults: List<SelfTestItem>,
     isTesting: Boolean,
     updateInfo: AndroidUpdateInfo?,
@@ -134,6 +135,7 @@ fun RyanDpiMainScreen(
     settingsDirtyWhileConnected: Boolean,
     installedApps: List<InstalledAppItem>,
     isBatteryUnrestricted: Boolean,
+    onDismissUpdate: (AndroidUpdateInfo) -> Unit = {},
     onToggleConnection: () -> Unit,
     onReconnectApply: () -> Unit,
     onRunSelfTest: () -> Unit,
@@ -173,10 +175,10 @@ fun RyanDpiMainScreen(
             onToggleTheme = onToggleTheme
         )
 
-        // 3-Tab Segmented Navigation Pill (matching Windows Home | Settings | Tools & Logs)
+        // 3-Tab Segmented Navigation Pill (RyanDPI | Settings | Diagnostics & Logs)
         SegmentedTabBar(
             selectedTab = selectedTab,
-            tabs = listOf(s.tabHome, s.tabSettings, s.tabTools),
+            tabs = listOf("RyanDPI", s.tabSettings, s.tabTools),
             onSelectTab = { selectedTab = it }
         )
 
@@ -194,7 +196,8 @@ fun RyanDpiMainScreen(
                     updateStatusMsg = updateStatusMsg,
                     onToggleConnection = onToggleConnection,
                     onRunSelfTest = onRunSelfTest,
-                    onStartUpdateDownload = onStartUpdateDownload
+                    onStartUpdateDownload = onStartUpdateDownload,
+                    onDismissUpdate = onDismissUpdate
                 )
                 1 -> SettingsTab(
                     settings = settings,
@@ -214,6 +217,8 @@ fun RyanDpiMainScreen(
                 )
                 else -> ToolsTab(
                     strings = s,
+                    vpnState = vpnState,
+                    uiProcessPssMb = uiProcessPssMb,
                     updateStatusMsg = updateStatusMsg,
                     onCheckUpdates = onCheckUpdates,
                     onCopyLogs = onCopyLogs,
@@ -302,7 +307,7 @@ private fun TopHeaderBar(
         Column(modifier = Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = "RyanDPI",
+                    text = "RyanPrivacy",
                     color = c.textPrimary,
                     fontSize = 19.sp,
                     fontWeight = FontWeight.ExtraBold,
@@ -454,7 +459,8 @@ private fun HomeTab(
     updateStatusMsg: String?,
     onToggleConnection: () -> Unit,
     onRunSelfTest: () -> Unit,
-    onStartUpdateDownload: (AndroidUpdateInfo) -> Unit
+    onStartUpdateDownload: (AndroidUpdateInfo) -> Unit,
+    onDismissUpdate: (AndroidUpdateInfo) -> Unit
 ) {
     val c = LocalRyanDpiColors.current
     val isConnected = vpnState.status == VpnStatus.CONNECTED
@@ -500,6 +506,14 @@ private fun HomeTab(
                             }
                         }
                         if (updateDownloadPct == null) {
+                            OutlinedButton(
+                                onClick = { onDismissUpdate(updateInfo) },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, c.borderSubtle),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text("Later", color = c.textSecondary, fontSize = 11.5.sp)
+                            }
                             Button(
                                 onClick = { onStartUpdateDownload(updateInfo) },
                                 colors = ButtonDefaults.buttonColors(containerColor = c.accentRed),
@@ -1317,6 +1331,13 @@ private fun SettingsTab(
             icon = Icons.Rounded.Security
         ) {
             ToggleSettingRow(
+                title = "Discord Screen Share & Phoenix Safe Mode",
+                description = "Uses WebRTC-safe MTU (1400) & protects Discord / Discord Phoenix Go Live video UDP from black-screen packet corruption.",
+                checked = settings.discordScreenShareSafeMode,
+                onCheckedChange = { onUpdateSettings(settings.copy(discordScreenShareSafeMode = it), true) }
+            )
+            HorizontalDivider(color = c.borderSubtle, modifier = Modifier.padding(vertical = 8.dp))
+            ToggleSettingRow(
                 title = strings.toggleUdpTitle,
                 description = strings.toggleUdpDesc,
                 checked = settings.udpBypass,
@@ -1416,6 +1437,32 @@ private fun SettingsTab(
                     )
                 }
             }
+
+            if (!isOnlySelected) {
+                Spacer(modifier = Modifier.height(8.dp))
+                val heavyMedia = setOf("com.google.android.youtube", "com.zhiliaoapp.musically", "tv.twitch.android.app")
+                val ytExcluded = settings.excludedPackages.contains("com.google.android.youtube")
+                OutlinedButton(
+                    onClick = {
+                        val next = settings.excludedPackages.toMutableSet()
+                        if (ytExcluded) next.removeAll(heavyMedia) else next.addAll(heavyMedia)
+                        onUpdateSettings(settings.copy(excludedPackages = next), true)
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, c.borderSubtle),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = c.bgCardAlt,
+                        contentColor = c.textPrimary
+                    )
+                ) {
+                    Text(
+                        if (ytExcluded) "Re-include YouTube / Heavy Media Apps" else "1-Tap Bypass YouTube & Heavy Media Apps (Zero RAM Impact)",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
         }
 
         Spacer(modifier = Modifier.height(8.dp))
@@ -1425,6 +1472,8 @@ private fun SettingsTab(
 @Composable
 private fun ToolsTab(
     strings: AppStrings,
+    vpnState: VpnUiState,
+    uiProcessPssMb: Double,
     updateStatusMsg: String?,
     onCheckUpdates: () -> Unit,
     onCopyLogs: () -> Unit,
@@ -1441,6 +1490,32 @@ private fun ToolsTab(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // Phase 7: Mobile Health & Isolated :vpn Process RAM Diagnostics Card
+        SettingsCard(
+            title = "Mobile Health & RAM Diagnostics",
+            subtitle = "VpnService runs in an isolated :vpn process so Android can free UI memory instead of killing YouTube Shorts or background apps.",
+            icon = Icons.Rounded.Speed
+        ) {
+            val uptimeSec = if (vpnState.status == VpnStatus.CONNECTED && vpnState.connectedSinceMs > 0L) {
+                ((System.currentTimeMillis() - vpnState.connectedSinceMs) / 1000L).coerceAtLeast(0L)
+            } else 0L
+            val uptimeText = String.format(Locale.US, "%02d:%02d", uptimeSec / 60L, uptimeSec % 60L)
+            val vpnRamText = if (vpnState.vpnPssMb > 0.0 || vpnState.vpnRssMb > 0.0) {
+                String.format(Locale.US, "%.1f MB PSS / %.1f MB RSS", vpnState.vpnPssMb, vpnState.vpnRssMb)
+            } else if (vpnState.status == VpnStatus.CONNECTED) {
+                "Measuring..."
+            } else {
+                "Idle (0 MB)"
+            }
+            val uiRamText = String.format(Locale.US, "%.1f MB PSS (freed when backgrounded)", uiProcessPssMb)
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Process Isolation: android:process=\":vpn\" (ACTIVE)", color = c.success, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                Text("VPN Service RAM: $vpnRamText", color = c.textPrimary, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
+                Text("UI Process RAM:  $uiRamText", color = c.textSecondary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                Text("Tunnel Uptime:   $uptimeText  •  Reconnects: ${vpnState.reconnectCount}  •  MTU: ${RyanDpiSettings.TUN_MTU}", color = c.textSecondary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+            }
+        }
         // Quick Actions Card
         SettingsCard(
             title = strings.toolsActionsTitle,

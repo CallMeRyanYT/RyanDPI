@@ -1,11 +1,13 @@
-; RyanDPI Unbound Windows Installer Script (EN / TR / PT-BR / RU / AR)
+; RyanPrivacy Windows Installer Script (EN / TR / PT-BR / RU / AR)
 ; Requires Inno Setup 6
 
-#define MyAppName "RyanDPI"
-#define MyAppVersion "3.2.2"
-#define MyAppPublisher "RyanDPI"
+#define MyAppName "RyanPrivacy"
+#ifndef MyAppVersion
+  #define MyAppVersion "4.0.0"
+#endif
+#define MyAppPublisher "RyanPrivacy"
 #define MyAppURL "https://github.com/CallMeRyanYT/RyanDPI"
-#define MyAppExeName "RyanDPI.exe"
+#define MyAppExeName "RyanPrivacy.exe"
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -56,7 +58,7 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}
-AppMutex=Global\RyanDPI_SingleInstance_Mutex
+AppMutex=Global\RyanPrivacy_SingleInstance_Mutex
 CloseApplications=yes
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
@@ -64,7 +66,7 @@ AllowNoIcons=yes
 UsePreviousAppDir=yes
 DirExistsWarning=no
 OutputDir=..\dist
-OutputBaseFilename=RyanDPI-Setup-Windows-{#MyAppVersion}
+OutputBaseFilename=RyanPrivacy-Setup-Windows-{#MyAppVersion}
 SetupIconFile=RyanDPI\Resources\ryandpi.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2
@@ -79,10 +81,10 @@ DisableProgramGroupPage=yes
 Name: "desktopicon"; Description: "{cm:CreateDesktopShortcut}"; GroupDescription: "Additional shortcuts:"
 
 [Files]
-Source: "RyanDPI\bin\Release\net8.0-windows\RyanDPI.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "RyanDPI\bin\Release\net8.0-windows\RyanDPI.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "RyanDPI\bin\Release\net8.0-windows\RyanDPI.runtimeconfig.json"; DestDir: "{app}"; Flags: ignoreversion
-Source: "RyanDPI\bin\Release\net8.0-windows\RyanDPI.deps.json"; DestDir: "{app}"; Flags: ignoreversion
+Source: "RyanDPI\bin\Release\net8.0-windows\RyanPrivacy.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "RyanDPI\bin\Release\net8.0-windows\RyanPrivacy.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "RyanDPI\bin\Release\net8.0-windows\RyanPrivacy.runtimeconfig.json"; DestDir: "{app}"; Flags: ignoreversion
+Source: "RyanDPI\bin\Release\net8.0-windows\RyanPrivacy.deps.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "RyanDPI\bin\Release\net8.0-windows\res\*"; DestDir: "{app}\res"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "RyanDPI\bin\Release\net8.0-windows\Prerequisites\*"; DestDir: "{app}\Prerequisites"; Flags: ignoreversion recursesubdirs createallsubdirs
 
@@ -92,6 +94,8 @@ Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; IconIndex: 0; Tasks: desktopicon
 
 [Registry]
+Root: HKLM; Subkey: "SOFTWARE\RyanPrivacy"; ValueType: string; ValueName: "InstallPath"; ValueData: "{app}"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "SOFTWARE\RyanPrivacy"; ValueType: string; ValueName: "Version"; ValueData: "{#MyAppVersion}"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "SOFTWARE\RyanDPI"; ValueType: string; ValueName: "InstallPath"; ValueData: "{app}"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "SOFTWARE\RyanDPI"; ValueType: string; ValueName: "Version"; ValueData: "{#MyAppVersion}"; Flags: uninsdeletekey
 
@@ -224,9 +228,15 @@ begin
     Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Encrypted DNS In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Encrypted DNS Out"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Block QUIC UDP-443"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanPrivacy VM-VPN Harmony WireGuard UDP"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanPrivacy VM LAN Proxy Share"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanPrivacy sing-box Engine"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanPrivacy VPN KillSwitch Allow SingBox"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanPrivacy VPN KillSwitch Allow LAN"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanPrivacy VPN KillSwitch Allow WG"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
     // Ensure no lingering engine processes lock files before deleting {app}\engine
-    Exec('taskkill.exe', '/F /IM ProxiFyre.exe /IM ciadpi.exe /IM usque.exe /IM psiphon-tunnel-core.exe /IM dnscrypt-proxy.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('taskkill.exe', '/F /IM ProxiFyre.exe /IM ciadpi.exe /IM usque.exe /IM psiphon-tunnel-core.exe /IM dnscrypt-proxy.exe /IM sing-box.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
     // Restore automatic DHCP DNS and clear DoH settings on physical + active non-virtual adapters
     ResetDnsCmd := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' +

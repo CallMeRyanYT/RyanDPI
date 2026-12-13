@@ -1,0 +1,519 @@
+<UserControl x:Class="RyanDPI.Views.RyanVpnView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             AllowDrop="True"
+             DragOver="Root_DragOver"
+             Drop="Root_Drop">
+    <ScrollViewer VerticalScrollBarVisibility="Auto"
+                  HorizontalScrollBarVisibility="Disabled"
+                  Padding="18,0,18,18">
+        <StackPanel>
+
+            <!-- RED LEAK WARNING BANNER (Collapsed unless leak detected) -->
+            <Border x:Name="BannerLeakAlert"
+                    Visibility="Collapsed"
+                    Background="#38EF4444"
+                    BorderBrush="#EF4444"
+                    BorderThickness="1.5"
+                    CornerRadius="12"
+                    Padding="14,10"
+                    Margin="0,0,0,12">
+                <TextBlock x:Name="TxtLeakAlertMessage"
+                           Text=""
+                           FontWeight="Bold"
+                           FontSize="12"
+                           Foreground="#FCA5A5"
+                           TextWrapping="Wrap"/>
+            </Border>
+
+            <!-- FIRST-RUN ONBOARDING CARD (Shown when zero profiles exist) -->
+            <Border x:Name="CardOnboarding"
+                    Style="{StaticResource CardBorderStyle}"
+                    BorderBrush="{DynamicResource AccentCyanBrush}"
+                    Visibility="Collapsed"
+                    Margin="0,0,0,14">
+                <StackPanel>
+                    <TextBlock Text="Welcome to RyanVPN — Bring Your Own WireGuard (.conf)"
+                               FontFamily="{StaticResource FontBold}"
+                               FontSize="15.5"
+                               Foreground="{DynamicResource TextPrimaryBrush}"
+                               TextWrapping="Wrap"/>
+                    <TextBlock Text="RyanPrivacy ships with ZERO hardcoded accounts or private keys. Import any WireGuard .conf file (Proton VPN Free/Paid, Mullvad, or your own VPS) — or drag and drop .conf files right onto this window."
+                               FontSize="12"
+                               Foreground="{DynamicResource TextSecondaryBrush}"
+                               TextWrapping="Wrap"
+                               Margin="0,6,0,10"/>
+                    <Border Background="{DynamicResource BgCardAltBrush}" CornerRadius="9" Padding="12,9" Margin="0,0,0,12">
+                        <TextBlock Text="How to get a free Proton VPN WireGuard .conf:&#x0a;1. Sign in at account.protonvpn.com -> Downloads -> WireGuard configuration&#x0a;2. Pick a free server (NL, US, JP, PL, RO), choose Windows / Router, and click Create&#x0a;3. Click 'Import .conf File(s)' below or drop the downloaded .conf file here!"
+                                   FontSize="11.5"
+                                   Foreground="{DynamicResource TextSecondaryBrush}"
+                                   TextWrapping="Wrap"/>
+                    </Border>
+                    <UniformGrid Columns="3">
+                        <Button Content="Import .conf File(s)" Style="{StaticResource PrimaryButtonStyle}" Height="38" FontSize="12" Margin="0,0,6,0" Click="BtnImportFiles_Click"/>
+                        <Button Content="Paste Raw Config" Style="{StaticResource SecondaryButtonStyle}" Height="38" FontSize="12" Margin="3,0,3,0" Click="BtnPasteConfig_Click"/>
+                        <Button Content="Import Folder" Style="{StaticResource SecondaryButtonStyle}" Height="38" FontSize="12" Margin="6,0,0,0" Click="BtnImportFolder_Click"/>
+                    </UniformGrid>
+                </StackPanel>
+            </Border>
+
+            <!-- HERO CONNECTION & LIVE TELEMETRY CARD -->
+            <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,14">
+                <StackPanel>
+                    <Grid Margin="0,0,0,12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                            <TextBlock x:Name="TxtVpnHeadline"
+                                       Text="RyanVPN Disconnected"
+                                       FontFamily="{StaticResource FontBold}"
+                                       FontSize="17"
+                                       Foreground="{DynamicResource TextPrimaryBrush}"
+                                       TextWrapping="Wrap"/>
+                            <TextBlock x:Name="TxtVpnSubtitle"
+                                       Text="Unified sing-box WireGuard engine • Dual-stack IPv4/IPv6 • Standby &amp; Active Failover"
+                                       FontSize="11.5"
+                                       Foreground="{DynamicResource TextSecondaryBrush}"
+                                       TextWrapping="Wrap"
+                                       Margin="0,2,0,0"/>
+                        </StackPanel>
+                        <Border x:Name="BadgeActiveNode"
+                                Grid.Column="1"
+                                Background="{DynamicResource BgCardAltBrush}"
+                                BorderBrush="{DynamicResource BorderSubtleBrush}"
+                                BorderThickness="1"
+                                CornerRadius="8"
+                                Padding="10,5"
+                                VerticalAlignment="Center">
+                            <TextBlock x:Name="TxtActiveNodeBadge"
+                                       Text="OFFLINE"
+                                       FontSize="11"
+                                       FontWeight="Bold"
+                                       Foreground="{DynamicResource TextSecondaryBrush}"/>
+                        </Border>
+                    </Grid>
+
+                    <!-- Mode Selector + Connect Button -->
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="10"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <ComboBox x:Name="CmbVpnMode"
+                                  Grid.Column="0"
+                                  Style="{StaticResource ModernComboBoxStyle}"
+                                  SelectionChanged="CmbVpnMode_SelectionChanged">
+                            <ComboBoxItem Content="Mode A: Full Tunnel (VM / System-Wide)" Tag="FullTunnel"/>
+                            <ComboBoxItem Content="Mode B: Per-App Split Tunnel (Selected Apps Only)" Tag="SplitTunnel"/>
+                        </ComboBox>
+                        <Button x:Name="BtnVpnConnect"
+                                Grid.Column="2"
+                                Content="Connect RyanVPN"
+                                Style="{StaticResource PrimaryButtonStyle}"
+                                Height="38"
+                                FontSize="13"
+                                Padding="18,0"
+                                Click="BtnVpnConnect_Click"/>
+                    </Grid>
+
+                    <!-- Live Telemetry Strip -->
+                    <UniformGrid Columns="4" Margin="0,2,0,8">
+                        <Border Background="{DynamicResource BgCardAltBrush}" CornerRadius="9" Padding="8,7" Margin="0,0,4,0">
+                            <StackPanel>
+                                <TextBlock Text="DOWNLOAD" FontSize="9" FontWeight="Bold" Foreground="{DynamicResource TextMutedBrush}"/>
+                                <TextBlock x:Name="TxtSpeedDown" Text="0 B/s" FontSize="12.5" FontWeight="Bold" Foreground="#00E676" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </Border>
+                        <Border Background="{DynamicResource BgCardAltBrush}" CornerRadius="9" Padding="8,7" Margin="2,0,2,0">
+                            <StackPanel>
+                                <TextBlock Text="UPLOAD" FontSize="9" FontWeight="Bold" Foreground="{DynamicResource TextMutedBrush}"/>
+                                <TextBlock x:Name="TxtSpeedUp" Text="0 B/s" FontSize="12.5" FontWeight="Bold" Foreground="#38BDF8" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </Border>
+                        <Border Background="{DynamicResource BgCardAltBrush}" CornerRadius="9" Padding="8,7" Margin="2,0,2,0">
+                            <StackPanel>
+                                <TextBlock Text="SESSION DATA" FontSize="9" FontWeight="Bold" Foreground="{DynamicResource TextMutedBrush}"/>
+                                <TextBlock x:Name="TxtSessionData" Text="0 B" FontSize="12" FontWeight="Bold" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </Border>
+                        <Border Background="{DynamicResource BgCardAltBrush}" CornerRadius="9" Padding="8,7" Margin="4,0,0,0">
+                            <StackPanel>
+                                <TextBlock Text="UPTIME / CONNS" FontSize="9" FontWeight="Bold" Foreground="{DynamicResource TextMutedBrush}"/>
+                                <TextBlock x:Name="TxtUptimeConns" Text="00:00 • 0" FontSize="11.5" FontWeight="Bold" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </Border>
+                    </UniformGrid>
+
+                    <!-- Compact Live Throughput Graph -->
+                    <Border Background="{DynamicResource BgInputBrush}"
+                            BorderBrush="{DynamicResource BorderSubtleBrush}"
+                            BorderThickness="1"
+                            CornerRadius="9"
+                            Height="48"
+                            Padding="4"
+                            Margin="0,0,0,8">
+                        <Canvas x:Name="CanvasThroughput" ClipToBounds="True">
+                            <Polyline x:Name="LineDownloadGraph" Stroke="#00E676" StrokeThickness="1.8"/>
+                            <Polyline x:Name="LineUploadGraph" Stroke="#38BDF8" StrokeThickness="1.4" StrokeDashArray="3 2"/>
+                        </Canvas>
+                    </Border>
+
+                    <!-- Endpoint + Last Switch + Manual Node Switch -->
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
+                            <TextBlock x:Name="TxtActiveEndpoint" Text="Endpoint: —" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis"/>
+                            <TextBlock x:Name="TxtLastSwitch" Text="Failover log: Ready" FontSize="10.5" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button x:Name="BtnForceBackup" Content="Switch Backup" Style="{StaticResource SecondaryButtonStyle}" Height="28" Padding="9,0" FontSize="11" Margin="0,0,5,0" Click="BtnForceBackup_Click"/>
+                            <Button x:Name="BtnReturnPrimary" Content="Primary" Style="{StaticResource SecondaryButtonStyle}" Height="28" Padding="9,0" FontSize="11" Click="BtnReturnPrimary_Click"/>
+                        </StackPanel>
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+            <!-- COUNTRY-GROUPED MULTI-PROFILE SERVER PICKER -->
+            <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,14">
+                <StackPanel>
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0"
+                                   Text="WireGuard Profiles (Drag &amp; Drop .conf)"
+                                   FontFamily="{StaticResource FontBold}"
+                                   FontSize="14"
+                                   Foreground="{DynamicResource TextPrimaryBrush}"
+                                   VerticalAlignment="Center"/>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                            <Button Content="+ File" Style="{StaticResource SecondaryButtonStyle}" Height="28" Padding="8,0" FontSize="11" Margin="0,0,4,0" Click="BtnImportFiles_Click"/>
+                            <Button Content="Paste" Style="{StaticResource SecondaryButtonStyle}" Height="28" Padding="8,0" FontSize="11" Margin="0,0,4,0" Click="BtnPasteConfig_Click"/>
+                            <Button Content="Folder" Style="{StaticResource SecondaryButtonStyle}" Height="28" Padding="8,0" FontSize="11" Click="BtnImportFolder_Click"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- Health Test Toolbar -->
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="8"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Button x:Name="BtnTestAllProfiles" Grid.Column="0" Content="Test All Profiles (Ping &amp; Load)" Style="{StaticResource SecondaryButtonStyle}" Height="32" FontSize="11.5" Click="BtnTestAllProfiles_Click"/>
+                        <Button x:Name="BtnConnectFastest" Grid.Column="2" Content="Connect Fastest Server" Style="{StaticResource SecondaryButtonStyle}" Height="32" FontSize="11.5" Click="BtnConnectFastest_Click"/>
+                    </Grid>
+
+                    <ItemsControl x:Name="ListProfiles">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border Background="{Binding CardBg}"
+                                        BorderBrush="{Binding CardBorder}"
+                                        BorderThickness="1"
+                                        CornerRadius="9"
+                                        Padding="10,8"
+                                        Margin="0,3"
+                                        Cursor="Hand"
+                                        MouseLeftButtonUp="ProfileItem_MouseLeftButtonUp"
+                                        Tag="{Binding Id}">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <Ellipse Grid.Column="0" Width="9" Height="9" Fill="{Binding HealthBrush}" VerticalAlignment="Center" Margin="0,0,9,0"/>
+                                        <StackPanel Grid.Column="1" Margin="0,0,8,0">
+                                            <TextBlock Text="{Binding TitleLine}" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis"/>
+                                            <TextBlock Text="{Binding SubtitleLine}" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis"/>
+                                        </StackPanel>
+                                        <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Button Content="{Binding FavLabel}" Tag="{Binding Id}" Style="{StaticResource IconButtonStyle}" Width="26" Height="26" FontSize="12" ToolTip="Toggle Favorite" Click="BtnToggleFavorite_Click"/>
+                                            <Button Content="✎" Tag="{Binding Id}" Style="{StaticResource IconButtonStyle}" Width="26" Height="26" FontSize="11" ToolTip="Rename Profile" Click="BtnRenameProfile_Click"/>
+                                            <Button Content="×" Tag="{Binding Id}" Style="{StaticResource IconButtonStyle}" Width="26" Height="26" FontSize="14" ToolTip="Delete Profile" Click="BtnDeleteProfile_Click"/>
+                                        </StackPanel>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+
+                    <TextBlock x:Name="TxtProfilesDirHint"
+                               Text=""
+                               FontSize="10.5"
+                               Foreground="{DynamicResource TextMutedBrush}"
+                               TextWrapping="Wrap"
+                               Margin="0,6,0,0"/>
+                </StackPanel>
+            </Border>
+
+            <!-- SUB-CONFIG / BACKUP FAILOVER & AUTO-FAILBACK CARD -->
+            <Border x:Name="CardFailover" Style="{StaticResource CardBorderStyle}" Margin="0,0,0,14">
+                <StackPanel>
+                    <TextBlock Text="Backup Sub-Config Failover &amp; Auto-Failback"
+                               FontFamily="{StaticResource FontBold}"
+                               FontSize="14"
+                               Foreground="{DynamicResource TextPrimaryBrush}"
+                               Margin="0,0,0,6"/>
+                    <TextBlock x:Name="TxtSelectedFailoverTarget"
+                               Text="Selected Primary: —"
+                               FontSize="11.5"
+                               Foreground="{DynamicResource AccentCyanBrush}"
+                               FontWeight="SemiBold"
+                               Margin="0,0,0,8"/>
+
+                    <ComboBox x:Name="CmbFailoverStrategy"
+                              Style="{StaticResource ModernComboBoxStyle}"
+                              SelectionChanged="CmbFailoverStrategy_SelectionChanged"
+                              Margin="0,0,0,8">
+                        <ComboBoxItem Content="Single-Session Standby Failover (Proton Free / 1-Device Safe)" Tag="SingleSessionStandby"/>
+                        <ComboBoxItem Content="Seamless Active Failover (sing-box urltest — Multi-Device)" Tag="SeamlessUrlTest"/>
+                    </ComboBox>
+
+                    <!-- Attach Backup Picker -->
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="8"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <ComboBox x:Name="CmbAttachBackup" Grid.Column="0" Style="{StaticResource ModernComboBoxStyle}" Height="34"/>
+                        <Button Grid.Column="2" Content="+ Attach Backup" Style="{StaticResource SecondaryButtonStyle}" Height="34" Padding="12,0" FontSize="11.5" Click="BtnAttachBackup_Click"/>
+                    </Grid>
+
+                    <ItemsControl x:Name="ListAttachedBackups">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border Background="{DynamicResource BgCardAltBrush}" CornerRadius="8" Padding="9,6" Margin="0,2">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="{Binding Label}" FontSize="11.5" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+                                        <Button Grid.Column="1" Content="Remove" Tag="{Binding Id}" Style="{StaticResource IconButtonStyle}" Width="56" Height="24" FontSize="10.5" Click="BtnDetachBackup_Click"/>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+
+                    <TextBlock x:Name="TxtFailoverHint"
+                               Text="Standby Failover keeps only the active tunnel handshaking (1-device safe), switches on >250ms spike or 3 failed probes, and probes Primary again after 12m cooldown with 40ms hysteresis."
+                               FontSize="10.5"
+                               Foreground="{DynamicResource TextSecondaryBrush}"
+                               TextWrapping="Wrap"
+                               Margin="0,6,0,0"/>
+                </StackPanel>
+            </Border>
+
+            <!-- MODE C: VM LAN PROXY SHARE + SMART FIREFOX BRIDGE (127.0.0.1:25344) -->
+            <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,14">
+                <StackPanel>
+                    <TextBlock Text="Mode C: VM LAN Proxy Share &amp; Smart Firefox Bridge"
+                               FontFamily="{StaticResource FontBold}"
+                               FontSize="14"
+                               Foreground="{DynamicResource TextPrimaryBrush}"
+                               Margin="0,0,0,8"/>
+
+                    <!-- Inside VM Toggle -->
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                            <TextBlock Text="Inside VM: Allow LAN Clients (No-Auth SOCKS5)" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}"/>
+                            <TextBlock Text="OFF by default. Exposes RFC1918-restricted no-auth SOCKS5 on port 25344 for Host Firefox while Full Tunnel runs inside VM." FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+                        </StackPanel>
+                        <CheckBox x:Name="ChkAllowLanClients" Grid.Column="1" Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center" Checked="VpnOption_Changed" Unchecked="VpnOption_Changed"/>
+                    </Grid>
+
+                    <Border x:Name="PanelLanShareInfo" Background="{DynamicResource BgCardAltBrush}" CornerRadius="8" Padding="10,7" Margin="0,0,0,10" Visibility="Collapsed">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0">
+                                <TextBlock x:Name="TxtVmLanShareEndpoint" Text="VM LAN Proxy: —" FontFamily="Consolas" FontWeight="Bold" FontSize="12" Foreground="#00E676"/>
+                                <TextBox x:Name="TxtLanAllowedHostIp" Style="{StaticResource ModernTextBoxStyle}" Height="30" FontSize="11" Margin="0,5,0,0" ToolTip="Optional: restrict to one exact Host LAN IP (leave empty for all RFC1918 LAN)"/>
+                            </StackPanel>
+                            <Button Grid.Column="1" Content="Copy" Style="{StaticResource SecondaryButtonStyle}" Height="28" Padding="10,0" FontSize="11" VerticalAlignment="Top" Margin="8,0,0,0" Click="BtnCopyVmLanEndpoint_Click"/>
+                        </Grid>
+                    </Border>
+
+                    <Separator Background="{DynamicResource BorderSubtleBrush}" Margin="0,2,0,10"/>
+
+                    <!-- On Host: Smart Firefox Bridge (127.0.0.1:25344, NO TUN) -->
+                    <TextBlock Text="On Host PC: Smart Firefox Bridge (127.0.0.1:25344 — Zero TUN / Coexists with RyanDPI)"
+                               FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource AccentCyanBrush}" TextWrapping="Wrap" Margin="0,0,0,6"/>
+
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="8"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="VM LAN Proxy (&lt;VM_LAN_IP&gt;:25344, optional):" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,3"/>
+                            <TextBox x:Name="TxtSmartBridgeVmEndpoint" Style="{StaticResource ModernTextBoxStyle}" Height="34" FontFamily="Consolas" FontSize="11.5"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="Local Fallback WireGuard Profile:" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,3"/>
+                            <ComboBox x:Name="CmbSmartBridgeFallback" Style="{StaticResource ModernComboBoxStyle}" Height="34"/>
+                        </StackPanel>
+                    </Grid>
+
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Name="TxtSmartBridgeStatus" Grid.Column="0" Text="Bridge Status: Stopped (Fail-closed when active)" FontSize="11.5" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,8,0"/>
+                        <Button x:Name="BtnToggleSmartBridge" Grid.Column="1" Content="Start Firefox Bridge" Style="{StaticResource SecondaryButtonStyle}" Height="34" Padding="14,0" FontSize="12" Click="BtnToggleSmartBridge_Click"/>
+                    </Grid>
+
+                    <!-- Copyable Firefox Proxy Instructions -->
+                    <Border Background="{DynamicResource BgCardAltBrush}" CornerRadius="9" Padding="10,8">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0"
+                                       Text="Firefox Setup: SOCKS Host = 127.0.0.1 | Port = 25344 | SOCKS v5 | Check 'Proxy DNS when using SOCKS v5' (no username/password). Firefox 152+: search 'proxy' in Settings or Privacy &amp; Security -> Connection and software security -> Advanced settings."
+                                       FontSize="10.5"
+                                       Foreground="{DynamicResource TextSecondaryBrush}"
+                                       TextWrapping="Wrap"/>
+                            <Button Grid.Column="1" Content="Copy Guide" Style="{StaticResource SecondaryButtonStyle}" Height="26" Padding="8,0" FontSize="10.5" VerticalAlignment="Center" Margin="8,0,0,0" Click="BtnCopyFirefoxGuide_Click"/>
+                        </Grid>
+                    </Border>
+                </StackPanel>
+            </Border>
+
+            <!-- SPLIT-TUNNEL APPS + TUNNEL SAFETY (KILL SWITCH, IPV6, MTU) -->
+            <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,14">
+                <StackPanel>
+                    <TextBlock Text="Split-Tunnel Apps, Leak Protection &amp; MTU"
+                               FontFamily="{StaticResource FontBold}"
+                               FontSize="14"
+                               Foreground="{DynamicResource TextPrimaryBrush}"
+                               Margin="0,0,0,10"/>
+
+                    <!-- Kill Switch + IPv6 Leak Protection -->
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                            <TextBlock Text="Kill Switch / Network Lock (Full Tunnel)" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}"/>
+                            <TextBlock Text="Blocks direct non-VPN traffic if the tunnel drops. Cleaned up automatically on disconnect or exit." FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+                        </StackPanel>
+                        <CheckBox x:Name="ChkKillSwitch" Grid.Column="1" Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center" Checked="VpnOption_Changed" Unchecked="VpnOption_Changed"/>
+                    </Grid>
+
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                            <TextBlock Text="IPv6 Dual-Stack / Leak Protection" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}"/>
+                            <TextBlock Text="Tunnels IPv6 when supported by .conf, or blocks IPv6 cleanly on IPv4-only configs so ISP IPv6 never leaks." FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+                        </StackPanel>
+                        <CheckBox x:Name="ChkIpv6Leak" Grid.Column="1" Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center" Checked="VpnOption_Changed" Unchecked="VpnOption_Changed"/>
+                    </Grid>
+
+                    <!-- MTU Tuning -->
+                    <Grid Margin="0,0,0,12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="90"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                            <TextBlock Text="WireGuard / TUN MTU (1280–1420)" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}"/>
+                            <TextBlock Text="Default 1380 prevents WebRTC Discord Go Live video keyframe fragmentation drops. Lower to 1280 on strict ISPs." FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+                        </StackPanel>
+                        <TextBox x:Name="TxtVpnMtu" Grid.Column="1" Style="{StaticResource ModernTextBoxStyle}" Height="34" FontFamily="Consolas" Text="1380" LostFocus="TxtVpnMtu_LostFocus"/>
+                    </Grid>
+
+                    <!-- Split-Tunnel App Rules + Discord/Phoenix Preset -->
+                    <Grid Margin="0,0,0,6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="Mode B Split-Tunnel Apps (.exe)" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+                        <Button Grid.Column="1" Content="Load Discord + Phoenix Preset" Style="{StaticResource SecondaryButtonStyle}" Height="28" Padding="10,0" FontSize="11" Click="BtnLoadDiscordPreset_Click"/>
+                    </Grid>
+
+                    <Grid Margin="0,0,0,6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="6"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="6"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBox x:Name="TxtSplitAppInput" Grid.Column="0" Style="{StaticResource ModernTextBoxStyle}" Height="32" FontSize="11.5" ToolTip="e.g. Discord.exe or discord-phoenix.exe"/>
+                        <Button Grid.Column="2" Content="Add" Style="{StaticResource SecondaryButtonStyle}" Height="32" Padding="10,0" FontSize="11" Click="BtnAddSplitApp_Click"/>
+                        <Button Grid.Column="4" Content="Browse..." Style="{StaticResource SecondaryButtonStyle}" Height="32" Padding="10,0" FontSize="11" Click="BtnBrowseSplitApp_Click"/>
+                    </Grid>
+
+                    <ItemsControl x:Name="ListSplitApps">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border Background="{DynamicResource BgCardAltBrush}" CornerRadius="7" Padding="8,4" Margin="0,2">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="{Binding}" FontSize="11.5" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+                                        <Button Grid.Column="1" Content="×" Tag="{Binding}" Style="{StaticResource IconButtonStyle}" Width="22" Height="22" FontSize="13" Click="BtnRemoveSplitApp_Click"/>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </StackPanel>
+            </Border>
+
+            <!-- LIVE DIAGNOSTICS & IP / DNS LEAK CHECKER -->
+            <Border Style="{StaticResource CardBorderStyle}">
+                <StackPanel>
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="Live IP &amp; Leak Checker" FontFamily="{StaticResource FontBold}" FontSize="14" Foreground="{DynamicResource TextPrimaryBrush}"/>
+                            <TextBlock Text="Verifies Direct ISP IP vs Active VPN / Smart Firefox Bridge exit IP, Country, City &amp; IPv6 status." FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+                        </StackPanel>
+                        <Button x:Name="BtnRunLeakCheck" Grid.Column="1" Content="Check Leaks" Style="{StaticResource SecondaryButtonStyle}" Height="32" Padding="12,0" FontSize="11.5" VerticalAlignment="Center" Click="BtnRunLeakCheck_Click"/>
+                    </Grid>
+
+                    <Border Background="{DynamicResource BgCardAltBrush}" CornerRadius="9" Padding="10,8">
+                        <TextBlock x:Name="TxtLeakCheckSummary"
+                                   Text="Click 'Check Leaks' to inspect Direct Public IP, Tunnel/Bridge Exit IP, Country, City, ISP &amp; IPv6."
+                                   FontFamily="Consolas"
+                                   FontSize="11"
+                                   Foreground="{DynamicResource TextSecondaryBrush}"
+                                   TextWrapping="Wrap"/>
+                    </Border>
+                </StackPanel>
+            </Border>
+
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

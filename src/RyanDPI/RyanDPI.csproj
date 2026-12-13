@@ -8,15 +8,18 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationIcon>Resources\ryandpi.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <AssemblyName>RyanDPI</AssemblyName>
+    <AssemblyName>RyanPrivacy</AssemblyName>
     <RootNamespace>RyanDPI</RootNamespace>
-    <AssemblyTitle>RyanDPI</AssemblyTitle>
-    <AssemblyDescription>RyanDPI Unbound — Global zero-lag DPI bypass &amp; split-tunnel unblocker</AssemblyDescription>
-    <AssemblyProduct>RyanDPI Unbound</AssemblyProduct>
-    <AssemblyCompany>RyanDPI</AssemblyCompany>
-    <AssemblyVersion>3.2.2.0</AssemblyVersion>
-    <FileVersion>3.2.2.0</FileVersion>
-    <InformationalVersion>3.2.2</InformationalVersion>
+    <AssemblyTitle>RyanPrivacy</AssemblyTitle>
+    <AssemblyDescription>RyanPrivacy — Global zero-lag DPI bypass (RyanDPI) &amp; multi-profile WireGuard VPN (RyanVPN)</AssemblyDescription>
+    <AssemblyProduct>RyanPrivacy</AssemblyProduct>
+    <AssemblyCompany>RyanPrivacy</AssemblyCompany>
+    <RyanPrivacyVersion Condition="Exists('$(MSBuildProjectDirectory)\..\..\VERSION')">$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)\..\..\VERSION').Trim())</RyanPrivacyVersion>
+    <RyanPrivacyVersion Condition="'$(RyanPrivacyVersion)' == ''">4.0.0</RyanPrivacyVersion>
+    <Version>$(RyanPrivacyVersion)</Version>
+    <AssemblyVersion>$(RyanPrivacyVersion).0</AssemblyVersion>
+    <FileVersion>$(RyanPrivacyVersion).0</FileVersion>
+    <InformationalVersion>$(RyanPrivacyVersion)</InformationalVersion>
     <StartupObject>RyanDPI.Program</StartupObject>
     <EnableDefaultApplicationDefinition>false</EnableDefaultApplicationDefinition>
     <PublishTrimmed>false</PublishTrimmed>
@@ -52,6 +55,10 @@
     <Content Include="Resources\psiphon\**">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <Link>res\psiphon\%(RecursiveDir)%(Filename)%(Extension)</Link>
+    </Content>
+    <Content Include="Resources\singbox\**" Condition="Exists('Resources\singbox\sing-box.exe')">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <Link>res\singbox\%(RecursiveDir)%(Filename)%(Extension)</Link>
     </Content>
     <Content Include="..\Prerequisites\VC_redist.x64.exe" Condition="Exists('..\Prerequisites\VC_redist.x64.exe')">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>

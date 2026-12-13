@@ -1,0 +1,347 @@
+using System.Diagnostics;
+using System.IO;
+using System.Text.Json;
+using RyanDPI.Models;
+using RyanDPI.Services;
+using RyanDPI.Vpn;
+using Xunit;
+
+namespace RyanPrivacy.Tests
+{
+    public class RyanPrivacyCoreTests
+    {
+        // ==================== PHASE 6: STRICT SEMVER UPDATER TESTS ====================
+
+        [Theory]
+        [InlineData("v1.2.0", "1.2.0", false)]
+        [InlineData("V1.2.0", "1.2.0", false)]
+        [InlineData(" 1.2.0+build.42 ", "1.2.0", false)]
+        [InlineData("1.2.1", "1.2.0", true)]
+        [InlineData("v1.2.1", "1.2.0", true)]
+        [InlineData("1.1.9", "1.2.0", false)]
+        [InlineData("1.2.0-beta.1", "1.2.0", false)]
+        [InlineData("1.2.0", "1.2.0-beta.1", true)]
+        [InlineData("1.2.0-beta.2", "1.2.0-beta.1", true)]
+        [InlineData("1.2.0-alpha.1", "1.2.0-beta.1", false)]
+        [InlineData("2.0.0-rc.1", "1.9.9", true)]
+        public void SemVerComparison_HandlesAllEdgeCases(string remote, string installed, bool expectedNewer)
+        {
+            Assert.Equal(expectedNewer, SemVer.IsRemoteNewer(remote, installed));
+        }
+
+        [Fact]
+        public void AutoUpdater_AntiLoopGuard_IgnoresOlderAssetAndDismissedVersion()
+        {
+            const string json = """
+            {
+              "tag_name": "v4.0.1",
+              "name": "RyanPrivacy v4.0.1",
+              "draft": false,
+              "prerelease": false,
+              "assets": [
+                {
+                  "name": "RyanPrivacy-Setup-Windows-4.0.0.exe",
+                  "size": 42000000,
+                  "browser_download_url": "https://github.com/CallMeRyanYT/RyanDPI/releases/download/v4.0.1/RyanPrivacy-Setup-Windows-4.0.0.exe"
+                }
+              ]
+            }
+            """;
+
+            // Installed 4.0.0 must NOT loop on a release tag v4.0.1 whose Windows Setup asset is still 4.0.0
+            var noLoop = AutoUpdateService.ParseReleaseJson(json, new Version(4, 0, 0), UpdateInstallMode.Installer);
+            Assert.True(noLoop.Success);
+            Assert.False(noLoop.UpdateAvailable);
+
+            // Installed 3.2.2 SHOULD update to 4.0.0 unless dismissed
+            var shouldUpdate = AutoUpdateService.ParseReleaseJson(json, new Version(3, 2, 2), UpdateInstallMode.Installer);
+            Assert.True(shouldUpdate.Success);
+            Assert.True(shouldUpdate.UpdateAvailable);
+
+            var dismissed = AutoUpdateService.ParseReleaseJson(json, new Version(3, 2, 2), UpdateInstallMode.Installer, dismissedVersion: "4.0.0");
+            Assert.True(dismissed.Success);
+            Assert.False(dismissed.UpdateAvailable);
+        }
+
+        // ==================== PHASE 4: WIREGUARD PARSER & COUNTRY DETECTION TESTS ====================
+
+        [Fact]
+        public void WireGuardParser_ParsesDualStackKeepaliveAndCommentTags()
+        {
+            // Synthetic RFC 5737 test data ONLY — zero real keys or endpoints!
+            const string sampleConf = """
+            [Interface]
+            # Key for SyntheticTestNL
+            PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+            Address = 10.2.0.2/32, 2001:db8::2/128
+            DNS = 10.2.0.1, 2001:db8::1
+
+            [Peer]
+            # NL-FREE#99
+            PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+            AllowedIPs = 0.0.0.0/0, ::/0
+            Endpoint = 203.0.113.10:51820
+            PersistentKeepalive = 25
+            """;
+
+            Assert.True(WireGuardConfigParser.TryParse(sampleConf, "test_nl.conf", out var parsed, out var err), err);
+            Assert.NotNull(parsed);
+            Assert.Equal("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", parsed!.PrivateKey);
+            Assert.Equal("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=", parsed.PublicKey);
+            Assert.Equal("203.0.113.10", parsed.EndpointHost);
+            Assert.Equal(51820, parsed.EndpointPort);
+            Assert.Equal(25, parsed.PersistentKeepalive);
+            Assert.True(parsed.HasDualStack);
+            Assert.Equal(2, parsed.Addresses.Count);
+            Assert.Equal("NL-FREE#99", parsed.DetectedServerTag);
+
+            var (cc, cn, label) = GeoIpCountryDetector.DetectOffline(parsed, "test_nl.conf");
+            Assert.Equal("NL", cc);
+            Assert.Equal("Netherlands", cn);
+            Assert.Equal("NL-FREE#99", label);
+        }
+
+        [Fact]
+        public void CountryDetector_FallsBackToFilenameWhenCommentMissing()
+        {
+            const string sampleConf = """
+            [Interface]
+            PrivateKey = CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=
+            Address = 10.8.0.2/32
+            [Peer]
+            PublicKey = DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=
+            AllowedIPs = 0.0.0.0/0
+            Endpoint = 198.51.100.42:51820
+            """;
+
+            Assert.True(WireGuardConfigParser.TryParse(sampleConf, "pl_warsaw.conf", out var parsed, out _));
+            var (cc, cn, _) = GeoIpCountryDetector.DetectOffline(parsed!, "pl_warsaw.conf");
+            Assert.Equal("PL", cc);
+            Assert.Equal("Poland", cn);
+        }
+
+        // ==================== PHASE 4: FAILOVER HYSTERESIS & COOLDOWN TESTS ====================
+
+        [Fact]
+        public void StandbyFailover_SwitchesOn3DeadProbes_AndRespectsCooldownAndHysteresis()
+        {
+            var sm = new StandbyFailoverStateMachine
+            {
+                LatencyThresholdMs = 250,
+                FailedProbesThreshold = 3,
+                FailbackCooldown = TimeSpan.FromMinutes(12),
+                FailbackHysteresisMs = 40
+            };
+
+            var t0 = new DateTime(2026, 12, 13, 10, 0, 0, DateTimeKind.Utc);
+            Assert.Equal(FailoverAction.None, sm.EvaluateActiveProbe(false, 0, 1, t0).Action);
+            Assert.Equal(FailoverAction.None, sm.EvaluateActiveProbe(false, 0, 1, t0.AddSeconds(15)).Action);
+
+            var cutover = sm.EvaluateActiveProbe(false, 0, 1, t0.AddSeconds(30));
+            Assert.Equal(FailoverAction.SwitchToBackup, cutover.Action);
+            Assert.True(cutover.ImmediateCutover);
+            Assert.Equal(0, cutover.TargetBackupIndex);
+            Assert.True(sm.IsOnBackup);
+
+            // Before 12m cooldown: failback MUST NOT trigger
+            Assert.False(sm.IsFailbackProbeDue(t0.AddMinutes(5)));
+            Assert.Equal(FailoverAction.None, sm.EvaluatePrimaryFailbackProbe(true, 30, 120, t0.AddMinutes(5)).Action);
+
+            // After 12m cooldown, if primary is only 15ms faster (< 40ms hysteresis), MUST NOT flap!
+            var tAfter12m = t0.AddMinutes(13);
+            Assert.True(sm.IsFailbackProbeDue(tAfter12m));
+            var noFlap = sm.EvaluatePrimaryFailbackProbe(true, 85, 100, tAfter12m);
+            Assert.Equal(FailoverAction.None, noFlap.Action);
+            Assert.True(sm.IsOnBackup);
+
+            // Next cooldown window: Primary is 45ms faster (>= 40ms hysteresis) -> auto-failback!
+            var tAfter25m = tAfter12m.AddMinutes(13);
+            var failback = sm.EvaluatePrimaryFailbackProbe(true, 45, 100, tAfter25m);
+            Assert.Equal(FailoverAction.FailbackToPrimary, failback.Action);
+            Assert.False(sm.IsOnBackup);
+        }
+
+        [Fact]
+        public void StandbyFailover_SwitchesGracefullyOnLatencySpike()
+        {
+            var sm = new StandbyFailoverStateMachine { LatencyThresholdMs = 250 };
+            var t0 = DateTime.UtcNow;
+
+            Assert.Equal(FailoverAction.None, sm.EvaluateActiveProbe(true, 320, 1, t0).Action);
+            var spike = sm.EvaluateActiveProbe(true, 340, 1, t0.AddSeconds(15));
+            Assert.Equal(FailoverAction.SwitchToBackup, spike.Action);
+            Assert.False(spike.ImmediateCutover);
+        }
+
+        // ==================== PHASE 4: SMART FIREFOX BRIDGE FAIL-CLOSED TESTS ====================
+
+        [Fact]
+        public void SmartBridgeStateMachine_EnforcesVmPriorityDebounceAndFailClosed()
+        {
+            var sm = new SmartBridgeStateMachine { VmRecoveryDebounce = TimeSpan.FromSeconds(5) };
+            var t0 = new DateTime(2026, 12, 13, 12, 0, 0, DateTimeKind.Utc);
+
+            // 1. VM proxy ONLINE -> routes to VmProxy (local WG stays stopped)
+            Assert.Equal(SmartBridgeRouteState.VmProxy, sm.Evaluate(true, true, true, true, t0));
+
+            // 2. Single transient miss stays on VmProxy; 2nd consecutive miss switches to LocalWireGuard
+            Assert.Equal(SmartBridgeRouteState.VmProxy, sm.Evaluate(true, false, true, true, t0.AddSeconds(4)));
+            Assert.Equal(SmartBridgeRouteState.LocalWireGuard, sm.Evaluate(true, false, true, true, t0.AddSeconds(8)));
+
+            // 3. VM comes back online -> waits 5s debounce before tearing down local WG
+            Assert.Equal(SmartBridgeRouteState.LocalWireGuard, sm.Evaluate(true, true, true, true, t0.AddSeconds(12)));
+            Assert.Equal(SmartBridgeRouteState.VmProxy, sm.Evaluate(true, true, true, true, t0.AddSeconds(18)));
+
+            // 4. Both VM and local WG unavailable -> STRICT FAIL-CLOSED (never direct!)
+            sm.Evaluate(true, false, false, false, t0.AddSeconds(22));
+            Assert.Equal(SmartBridgeRouteState.FailClosedReject, sm.Evaluate(true, false, false, false, t0.AddSeconds(26)));
+        }
+
+        [Fact]
+        public void SingBoxConfigs_ValidateWithOfficialSingBoxCheckBinary()
+        {
+            var sbExe = RyanVpnController.ResolveSingBoxExePath();
+            if (!File.Exists(sbExe)) return; // Skip binary check only if setup_deps.ps1 hasn't been run
+
+            var primaryCfg = new ParsedWireGuardConfig
+            {
+                PrivateKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                PublicKey = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+                Addresses = new List<string> { "10.2.0.2/32", "2001:db8::2/128" },
+                DnsServers = new List<string> { "10.2.0.1" },
+                AllowedIps = new List<string> { "0.0.0.0/0", "::/0" },
+                EndpointHost = "203.0.113.10",
+                EndpointPort = 51820,
+                PersistentKeepalive = 25
+            };
+            var backupCfg = new ParsedWireGuardConfig
+            {
+                PrivateKey = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=",
+                PublicKey = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=",
+                Addresses = new List<string> { "10.2.0.2/32" },
+                DnsServers = new List<string> { "10.2.0.1" },
+                AllowedIps = new List<string> { "0.0.0.0/0" },
+                EndpointHost = "203.0.113.20",
+                EndpointPort = 51820,
+                PersistentKeepalive = 25
+            };
+
+            var profile = new VpnProfileRecord
+            {
+                Id = "test_nl",
+                DisplayName = "Test NL",
+                FailoverStrategy = FailoverStrategy.SeamlessUrlTest,
+                BackupProfileIds = new List<string> { "test_nl_bak" }
+            };
+
+            var vpnSettings = new VpnSettingsModel
+            {
+                Mode = VpnTunnelMode.SplitTunnel,
+                AllowLanClients = true,
+                LanProxyPort = 25344,
+                Ipv6LeakProtection = true,
+                Mtu = 1380,
+                SplitTunnelApps = DiscordCompatibilityService.BuildSingBoxDiscordProcessNames()
+            };
+
+            var configsToVerify = new[]
+            {
+                SingBoxConfigBuilder.BuildTunConfigJson(vpnSettings, profile, primaryCfg,
+                    new List<(string, ParsedWireGuardConfig)> { ("wg-primary", primaryCfg), ("wg-backup-1", backupCfg) },
+                    19090, "secret1"),
+                SingBoxConfigBuilder.BuildSmartBridgeVmProxyJson(25344, "192.168.1.50", 25344, 19091, "secret2"),
+                SingBoxConfigBuilder.BuildSmartBridgeLocalWgJson(25344, primaryCfg, 1380, 19091, "secret3"),
+                SingBoxConfigBuilder.BuildSmartBridgeFailClosedJson(25344, 19091, "secret4")
+            };
+
+            // Verify VM Proxy bridge config has ZERO wireguard endpoints (1-device safety)
+            Assert.DoesNotContain("\"wireguard\"", configsToVerify[1]);
+            // Verify Fail-Closed bridge config routes inbound to "reject" (never direct!)
+            Assert.Contains("\"action\": \"reject\"", configsToVerify[3]);
+
+            var tmpDir = Path.Combine(Path.GetTempPath(), "rp-sb-tests-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            try
+            {
+                for (int i = 0; i < configsToVerify.Length; i++)
+                {
+                    var path = Path.Combine(tmpDir, $"cfg_{i}.json");
+                    File.WriteAllText(path, configsToVerify[i]);
+                    using var p = Process.Start(new ProcessStartInfo
+                    {
+                        FileName = sbExe,
+                        Arguments = $"check -c \"{path}\"",
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        CreateNoWindow = true
+                    })!;
+                    var stdout = p.StandardOutput.ReadToEnd();
+                    var stderr = p.StandardError.ReadToEnd();
+                    p.WaitForExit(8000);
+                    Assert.True(p.ExitCode == 0, $"sing-box check failed on cfg_{i}: {stdout} {stderr}");
+                }
+            }
+            finally
+            {
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+        }
+
+        // ==================== PHASE 3 & 5: HARMONY + DISCORD PHOENIX & SCREEN SHARE TESTS ====================
+
+        [Fact]
+        public void DiscordPhoenixAndScreenShareSafeMode_AreProperlyEnforced()
+        {
+            var matchers = DiscordCompatibilityService.BuildProxiFyreDiscordAppMatchers(includeUpdaters: true);
+            Assert.Contains("Discord", matchers);
+            Assert.Contains("DiscordPhoenix", matchers);
+            Assert.Contains("discord-phoenix", matchers);
+            Assert.Contains("DiscordDevelopment", matchers);
+            Assert.Contains(@"DiscordPhoenix\Update.exe", matchers);
+
+            var sbProcs = DiscordCompatibilityService.BuildSingBoxDiscordProcessNames();
+            Assert.Contains("Discord.exe", sbProcs);
+            Assert.Contains("discord-phoenix.exe", sbProcs);
+            Assert.Contains("DiscordPhoenix.exe", sbProcs);
+
+            // Screen Share Safe Mode ON + TunnelUdp ON -> must NOT inject -a 1 UDP fake packets OR proxy Discord UDP via ciadpi!
+            var safeDpi = new RyanDpiSettings
+            {
+                Region = RegionPreset.Russia,
+                Profile = BypassProfile.RussiaTspu,
+                TunnelUdp = true,
+                DiscordScreenShareSafeMode = true,
+                VmVpnHarmonyMode = true,
+                BypassLan = false // Harmony mode must override BypassLan to true!
+            };
+
+            var args = safeDpi.BuildCiadpiArguments();
+            Assert.DoesNotContain(" -a ", args);
+
+            var pfJson = RyanDpiEngineService.BuildProxiFyreConfigJson(safeDpi);
+            using var doc = JsonDocument.Parse(pfJson);
+            Assert.True(doc.RootElement.GetProperty("bypassLan").GetBoolean());
+            var excludes = doc.RootElement.GetProperty("excludes").EnumerateArray().Select(e => e.GetString()).ToList();
+            Assert.Contains("sing-box.exe", excludes);
+            Assert.Contains("vmware-vmx", excludes);
+            Assert.Contains("VirtualBoxVM", excludes);
+            Assert.Contains("RyanPrivacy.exe", excludes);
+
+            // Verify only TCP rule exists when DiscordScreenShareSafeMode=true (UDP media untouched!)
+            var proxies = doc.RootElement.GetProperty("proxies").EnumerateArray().ToList();
+            Assert.Single(proxies);
+            var protos = proxies[0].GetProperty("supportedProtocols").EnumerateArray().Select(e => e.GetString()).ToList();
+            Assert.Equal(new[] { "TCP" }, protos);
+
+            // Verify STUN 1200B MTU request/response builder
+            var req1200 = DiscordCompatibilityService.BuildStunBindingRequest(1200);
+            Assert.Equal(1200, req1200.Length);
+            var okResp = (byte[])req1200.Clone();
+            okResp[0] = 0x01; okResp[1] = 0x01;
+            Assert.True(DiscordCompatibilityService.IsValidStunBindingResponse(okResp, req1200));
+            okResp[9] ^= 0xFF;
+            Assert.False(DiscordCompatibilityService.IsValidStunBindingResponse(okResp, req1200));
+        }
+    }
+}

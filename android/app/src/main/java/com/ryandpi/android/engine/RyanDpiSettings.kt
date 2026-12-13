@@ -59,6 +59,7 @@ data class RyanDpiSettings(
     val bypassProfile: BypassProfile = BypassProfile.AUTO_UNIVERSAL,
     val customStrategyArgs: String = AUTO_UNIVERSAL_STRATEGY,
     val udpBypass: Boolean = false,
+    val discordScreenShareSafeMode: Boolean = true,
     val ipv6Enabled: Boolean = false,
     val permanentAlwaysOn: Boolean = false,
     val showLiveTrafficNotification: Boolean = false,
@@ -75,7 +76,9 @@ data class RyanDpiSettings(
         const val VIRTUAL_TUN_IPV4 = "10.10.10.1"
         const val VIRTUAL_DNS_IPV4 = "10.10.10.2"
         const val VIRTUAL_TUN_IPV6 = "fd00::1"
-        const val TUN_MTU = 8500
+        // WebRTC & WireGuard safe MTU (1400): eliminates Discord Go Live black-screen keyframe fragmentation
+        // and slashes lwIP native per-packet buffer RAM inside hev-socks5-tunnel!
+        const val TUN_MTU = 1400
 
         val SUPPORTED_LANGUAGES = listOf("en", "tr", "pt", "ru", "fa", "id", "zh", "ar")
 
@@ -106,9 +109,9 @@ data class RyanDpiSettings(
                 "--auto=torst,redirect,ssl_err --hosts :googlevideo.com --split 2 --disoob 1+s --tlsrec -5+se --split 4:14:3+s " +
                 "--auto=torst,redirect,ssl_err --hosts :googlevideo.com --fake -1 --ttl 3 --fake-sni www.wikipedia.org --fake-tls-mod=rand --tlsrec -5+se --disorder 1+s --split 4:14:3+s " +
                 "--auto=torst,redirect,ssl_err --hosts :googlevideo.com --fake -1 --ttl 7 --fake-sni www.wikipedia.org --fake-tls-mod=rand --tlsrec -5+se --disorder 1+s --split 4:14:3+s " +
-                "--auto=none --split 2 --disorder -1+s --tlsrec 1+s --mod-http=h,d " +
+                "--auto=none --tlsrec 1+s --split 1 --mod-http=h,d " +
+                "--auto=torst,redirect,ssl_err --split 2 --disorder -1+s --tlsrec 1+s --mod-http=h,d " +
                 "--auto=torst,redirect,ssl_err --oob 1+s --tlsrec 1+s " +
-                "--auto=torst,redirect,ssl_err --tlsrec 1+s --split 1 --mod-http=h,d " +
                 "--auto=torst,redirect,ssl_err --fake -1 --ttl 5 --fake-sni www.wikipedia.org --fake-tls-mod=rand --disorder 3+s --tlsrec -5+se " +
                 "--auto=torst,redirect,ssl_err --split 1 --disorder 3+s --tlsrec -5+se --mod-http=h,d " +
                 "--auto=torst,redirect,ssl_err"
@@ -209,6 +212,7 @@ data class RyanDpiSettings(
                 bypassProfile = runCatching { BypassProfile.valueOf(profileName ?: "") }.getOrDefault(BypassProfile.AUTO_UNIVERSAL),
                 customStrategyArgs = rawCustom,
                 udpBypass = prefs.getBoolean("udp_bypass", false),
+                discordScreenShareSafeMode = prefs.getBoolean("discord_screen_share_safe", true),
                 ipv6Enabled = prefs.getBoolean("ipv6_enabled", false),
                 permanentAlwaysOn = prefs.getBoolean("permanent_always_on", false),
                 showLiveTrafficNotification = prefs.getBoolean("live_traffic_notification", false),
@@ -237,6 +241,7 @@ data class RyanDpiSettings(
                 .putString("bypass_profile", settings.bypassProfile.name)
                 .putString("custom_strategy", settings.customStrategyArgs)
                 .putBoolean("udp_bypass", settings.udpBypass)
+                .putBoolean("discord_screen_share_safe", settings.discordScreenShareSafeMode)
                 .putBoolean("ipv6_enabled", settings.ipv6Enabled)
                 .putBoolean("permanent_always_on", settings.permanentAlwaysOn)
                 .putBoolean("live_traffic_notification", settings.showLiveTrafficNotification)
@@ -306,16 +311,26 @@ data class RyanDpiSettings(
             "-T", "2",
             "-L", "3"
         )
-        if (udpBypass) {
-            args.add("-a")
-            args.add("1")
-        }
         val tokens = activeStrategyString()
             .replace('\r', ' ')
             .replace('\n', ' ')
             .trim()
             .split(Regex("\\s+"))
             .filter { it.isNotBlank() }
+            .toMutableList()
+
+        // Attach UDP fake (-a 1) inside the general --auto=none group ONLY when udpBypass=true
+        // AND discordScreenShareSafeMode=false (never corrupt WebRTC video UDP when Screen Share Safe Mode is ON!)
+        if (udpBypass && !discordScreenShareSafeMode && !tokens.contains("-a")) {
+            val autoNoneIdx = tokens.indexOf("--auto=none")
+            if (autoNoneIdx >= 0) {
+                tokens.add(autoNoneIdx + 1, "-a")
+                tokens.add(autoNoneIdx + 2, "1")
+            } else {
+                args.add("-a")
+                args.add("1")
+            }
+        }
         args.addAll(tokens)
         return args
     }

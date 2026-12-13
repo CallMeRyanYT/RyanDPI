@@ -64,8 +64,26 @@ namespace RyanDPI.Services
 
         public static string GetCurrentVersionString()
         {
+            var infoVer = Assembly.GetExecutingAssembly()
+                .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+            if (SemVer.TryParse(infoVer, out var parsed))
+            {
+                return parsed.ToString();
+            }
             var v = GetCurrentVersion();
             return $"{v.Major}.{v.Minor}.{v.Build}";
+        }
+
+        public static SemVer GetCurrentSemVer()
+        {
+            var infoVer = Assembly.GetExecutingAssembly()
+                .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+            if (SemVer.TryParse(infoVer, out var parsed))
+            {
+                return parsed;
+            }
+            var v = GetCurrentVersion();
+            return new SemVer(v.Major, v.Minor, v.Build);
         }
 
         public static Version NormalizeVersion(Version v)
@@ -78,27 +96,8 @@ namespace RyanDPI.Services
 
         public static Version? ParseReleaseVersion(string? tagName)
         {
-            if (string.IsNullOrWhiteSpace(tagName)) return null;
-
-            var cleaned = tagName.Trim();
-            if (cleaned.StartsWith("v", StringComparison.OrdinalIgnoreCase))
-            {
-                cleaned = cleaned[1..];
-            }
-
-            // Strip any pre-release or build metadata suffix
-            var dashIdx = cleaned.IndexOfAny(new[] { '-', '+' });
-            if (dashIdx > 0)
-            {
-                cleaned = cleaned[..dashIdx];
-            }
-
-            if (!Version.TryParse(cleaned, out var parsed))
-            {
-                return null;
-            }
-
-            return NormalizeVersion(parsed);
+            if (!SemVer.TryParse(tagName, out var sv)) return null;
+            return sv.ToSystemVersion();
         }
 
         public static bool IsTrustedGitHubDownloadUrl(string? url)
@@ -164,6 +163,13 @@ namespace RyanDPI.Services
         {
             try
             {
+                using var privKey = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\RyanPrivacy");
+                var privPath = privKey?.GetValue("InstallPath") as string;
+                if (!string.IsNullOrWhiteSpace(privPath))
+                {
+                    return privPath;
+                }
+
                 using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\RyanDPI");
                 var installPath = key?.GetValue("InstallPath") as string;
                 if (!string.IsNullOrWhiteSpace(installPath))
@@ -187,7 +193,7 @@ namespace RyanDPI.Services
             return null;
         }
 
-        public async Task<UpdateCheckResult> CheckForUpdateAsync(CancellationToken ct = default)
+        public async Task<UpdateCheckResult> CheckForUpdateAsync(string? dismissedVersion = null, CancellationToken ct = default)
         {
             var currentVersion = GetCurrentVersion();
             var mode = DetectInstallMode();
@@ -212,7 +218,7 @@ namespace RyanDPI.Services
                 }
 
                 var json = await resp.Content.ReadAsStringAsync(ct);
-                return ParseReleaseJson(json, currentVersion, mode);
+                return ParseReleaseJson(json, currentVersion, mode, dismissedVersion);
             }
             catch (OperationCanceledException)
             {
@@ -236,7 +242,7 @@ namespace RyanDPI.Services
             }
         }
 
-        public static UpdateCheckResult ParseReleaseJson(string json, Version currentVersion, UpdateInstallMode mode)
+        public static UpdateCheckResult ParseReleaseJson(string json, Version currentVersion, UpdateInstallMode mode, string? dismissedVersion = null)
         {
             var dto = JsonSerializer.Deserialize<GitHubReleaseDto>(json);
             if (dto == null || string.IsNullOrWhiteSpace(dto.TagName))
@@ -261,8 +267,7 @@ namespace RyanDPI.Services
                 };
             }
 
-            var latestVersion = ParseReleaseVersion(dto.TagName);
-            if (latestVersion == null)
+            if (!SemVer.TryParse(dto.TagName, out var latestSemVer))
             {
                 return new UpdateCheckResult
                 {
@@ -273,14 +278,18 @@ namespace RyanDPI.Services
                 };
             }
 
-            var isNewer = latestVersion > NormalizeVersion(currentVersion);
-            if (!isNewer)
+            var normCurrent = NormalizeVersion(currentVersion);
+            var currentSemVer = new SemVer(normCurrent.Major, normCurrent.Minor, normCurrent.Build);
+            var latestVersion = latestSemVer.ToSystemVersion();
+
+            // Strict SemVer > check (NEVER !=)
+            if (latestSemVer <= currentSemVer)
             {
                 return new UpdateCheckResult
                 {
                     Success = true,
                     UpdateAvailable = false,
-                    CurrentVersion = currentVersion,
+                    CurrentVersion = normCurrent,
                     LatestVersion = latestVersion,
                     LatestVersionTag = dto.TagName,
                     ReleaseName = dto.Name ?? dto.TagName,
@@ -296,7 +305,7 @@ namespace RyanDPI.Services
                 {
                     Success = false,
                     UpdateAvailable = false,
-                    CurrentVersion = currentVersion,
+                    CurrentVersion = normCurrent,
                     LatestVersion = latestVersion,
                     LatestVersionTag = dto.TagName,
                     InstallMode = mode,
@@ -304,16 +313,55 @@ namespace RyanDPI.Services
                 };
             }
 
+            // Anti-loop guard: if the asset filename itself encodes a version (e.g. RyanPrivacy-Setup-Windows-4.0.0.exe),
+            // verify the asset version is ALSO strictly newer than the installed version!
+            var assetSemVer = SemVer.ExtractVersionFromAssetName(selectedAsset.Name);
+            var effectiveSemVer = (assetSemVer.HasValue && assetSemVer.Value < latestSemVer)
+                ? assetSemVer.Value
+                : latestSemVer;
+            if (effectiveSemVer <= currentSemVer)
+            {
+                return new UpdateCheckResult
+                {
+                    Success = true,
+                    UpdateAvailable = false,
+                    CurrentVersion = normCurrent,
+                    LatestVersion = effectiveSemVer.ToSystemVersion(),
+                    LatestVersionTag = dto.TagName,
+                    ReleaseName = dto.Name ?? dto.TagName,
+                    ReleasePageUrl = dto.HtmlUrl ?? ReleasesPageUrl,
+                    InstallMode = resolvedMode
+                };
+            }
+
+            // Respect user-dismissed version during automatic checks
+            if (!string.IsNullOrWhiteSpace(dismissedVersion) &&
+                SemVer.TryParse(dismissedVersion, out var dismissedSv) &&
+                effectiveSemVer <= dismissedSv)
+            {
+                return new UpdateCheckResult
+                {
+                    Success = true,
+                    UpdateAvailable = false,
+                    CurrentVersion = normCurrent,
+                    LatestVersion = effectiveSemVer.ToSystemVersion(),
+                    LatestVersionTag = dto.TagName,
+                    ReleaseName = dto.Name ?? dto.TagName,
+                    ReleasePageUrl = dto.HtmlUrl ?? ReleasesPageUrl,
+                    InstallMode = resolvedMode
+                };
+            }
+
             return new UpdateCheckResult
             {
                 Success = true,
                 UpdateAvailable = true,
-                CurrentVersion = currentVersion,
-                LatestVersion = latestVersion,
+                CurrentVersion = normCurrent,
+                LatestVersion = effectiveSemVer.ToSystemVersion(),
                 LatestVersionTag = dto.TagName,
-                ReleaseName = string.IsNullOrWhiteSpace(dto.Name) ? $"RyanDPI v{latestVersion}" : dto.Name,
+                ReleaseName = string.IsNullOrWhiteSpace(dto.Name) ? $"RyanPrivacy v{effectiveSemVer}" : dto.Name,
                 ReleasePageUrl = string.IsNullOrWhiteSpace(dto.HtmlUrl) ? ReleasesPageUrl : dto.HtmlUrl,
-                AssetName = selectedAsset.Name ?? "RyanDPI-Update",
+                AssetName = selectedAsset.Name ?? "RyanPrivacy-Update",
                 DownloadUrl = selectedAsset.BrowserDownloadUrl!,
                 ExpectedSize = selectedAsset.Size,
                 ExpectedSha256 = ParseSha256Digest(selectedAsset.Digest),
@@ -335,11 +383,19 @@ namespace RyanDPI.Services
 
             var setupExe = validAssets.FirstOrDefault(a =>
                                a.Name!.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+                               a.Name!.Contains("RyanPrivacy", StringComparison.OrdinalIgnoreCase) &&
+                               a.Name!.Contains("Setup", StringComparison.OrdinalIgnoreCase))
+                           ?? validAssets.FirstOrDefault(a =>
+                               a.Name!.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
                                a.Name!.Contains("Setup", StringComparison.OrdinalIgnoreCase))
                            ?? validAssets.FirstOrDefault(a =>
                                a.Name!.EndsWith(".exe", StringComparison.OrdinalIgnoreCase));
 
             var portableZip = validAssets.FirstOrDefault(a =>
+                                  a.Name!.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
+                                  a.Name!.Contains("RyanPrivacy", StringComparison.OrdinalIgnoreCase) &&
+                                  a.Name!.Contains("Portable", StringComparison.OrdinalIgnoreCase))
+                              ?? validAssets.FirstOrDefault(a =>
                                   a.Name!.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
                                   a.Name!.Contains("Portable", StringComparison.OrdinalIgnoreCase))
                               ?? validAssets.FirstOrDefault(a =>
@@ -374,7 +430,7 @@ namespace RyanDPI.Services
                 return (false, null, "Blocked untrusted download host.");
             }
 
-            var updateDir = Path.Combine(Path.GetTempPath(), "RyanDPI-Update");
+            var updateDir = Path.Combine(Path.GetTempPath(), "RyanPrivacy-Update");
             try
             {
                 if (Directory.Exists(updateDir))
@@ -544,7 +600,7 @@ namespace RyanDPI.Services
                 var scriptPath = Path.Combine(updateDir, "apply_update.ps1");
                 var currentPid = Environment.ProcessId;
                 var currentExe = Environment.ProcessPath
-                                 ?? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "RyanDPI.exe");
+                                 ?? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "RyanPrivacy.exe");
                 var targetDir = NormalizeDirPath(AppDomain.CurrentDomain.BaseDirectory);
                 var newVersionStr = update.LatestVersion?.ToString() ?? update.LatestVersionTag.TrimStart('v', 'V');
                 var updaterLogPath = Path.Combine(LogService.LogsDirectory, "updater.log");
@@ -621,10 +677,14 @@ try {{
 
 $launchExe = '{EscapePsSingleQuoted(fallbackExe)}'
 try {{
-    $regPath = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\RyanDPI' -Name 'InstallPath' -ErrorAction SilentlyContinue).InstallPath
-    if ($regPath) {{
-        $candidate = Join-Path $regPath 'RyanDPI.exe'
-        if (Test-Path $candidate) {{ $launchExe = $candidate }}
+    foreach ($regRoot in @('HKLM:\SOFTWARE\RyanPrivacy', 'HKLM:\SOFTWARE\RyanDPI')) {{
+        $regPath = (Get-ItemProperty -Path $regRoot -Name 'InstallPath' -ErrorAction SilentlyContinue).InstallPath
+        if ($regPath) {{
+            foreach ($exeName in @('RyanPrivacy.exe', 'RyanDPI.exe')) {{
+                $candidate = Join-Path $regPath $exeName
+                if (Test-Path $candidate) {{ $launchExe = $candidate; break }}
+            }}
+        }}
     }}
 }} catch {{}}
 
@@ -672,8 +732,9 @@ try {{
     if (Test-Path $extractDir) {{ Remove-Item -Path $extractDir -Recurse -Force }}
     Expand-Archive -Path '{EscapePsSingleQuoted(zipPath)}' -DestinationPath $extractDir -Force
 
-    $exeFound = Get-ChildItem -Path $extractDir -Filter 'RyanDPI.exe' -Recurse | Select-Object -First 1
-    if (-not $exeFound) {{ throw 'RyanDPI.exe not found inside portable archive.' }}
+    $exeFound = Get-ChildItem -Path $extractDir -Filter 'RyanPrivacy.exe' -Recurse | Select-Object -First 1
+    if (-not $exeFound) {{ $exeFound = Get-ChildItem -Path $extractDir -Filter 'RyanDPI.exe' -Recurse | Select-Object -First 1 }}
+    if (-not $exeFound) {{ throw 'RyanPrivacy.exe not found inside portable archive.' }}
 
     $srcRoot = $exeFound.Directory.FullName
     Write-ULog ""Copying updated portable files from $srcRoot to $target""
@@ -684,7 +745,8 @@ try {{
     Write-ULog ""Portable update failed: $($_.Exception.Message)""
 }}
 
-$launchExe = Join-Path $target 'RyanDPI.exe'
+$launchExe = Join-Path $target 'RyanPrivacy.exe'
+if (-not (Test-Path $launchExe)) {{ $launchExe = Join-Path $target 'RyanDPI.exe' }}
 if (-not (Test-Path $launchExe)) {{ $launchExe = '{EscapePsSingleQuoted(fallbackExe)}' }}
 if (Test-Path $launchExe) {{
     try {{ Start-Process -FilePath 'ie4uinit.exe' -ArgumentList '-show' -WindowStyle Hidden -ErrorAction SilentlyContinue }} catch {{}}
@@ -721,7 +783,7 @@ try {{ Remove-Item -Path '{EscapePsSingleQuoted(tempDir)}' -Recurse -Force -Erro
             {
                 Timeout = timeout
             };
-            http.DefaultRequestHeaders.UserAgent.ParseAdd($"RyanDPI/{GetCurrentVersionString()}");
+            http.DefaultRequestHeaders.UserAgent.ParseAdd($"RyanPrivacy/{GetCurrentVersionString()}");
             return http;
         }
 

@@ -12,6 +12,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Win32;
 using RyanDPI.Models;
+using RyanDPI.Vpn;
 
 namespace RyanDPI.Services
 {
@@ -44,10 +45,10 @@ namespace RyanDPI.Services
         public static readonly string EngineDnsCryptExe = Path.Combine(EngineDnsCryptDir, "dnscrypt-proxy.exe");
         public static readonly string EngineUsqueExe = Path.Combine(EngineUsqueDir, "usque.exe");
         public static readonly string EngineUsqueConfig = Path.Combine(EngineUsqueDir, "config.json");
-        public static readonly string EngineServiceHostExe = Path.Combine(EngineUsqueDir, "RyanDPI.exe");
+        public static readonly string EngineServiceHostExe = Path.Combine(EngineUsqueDir, "RyanPrivacy.exe");
         public static readonly string EnginePsiphonExe = Path.Combine(EnginePsiphonDir, "psiphon-tunnel-core.exe");
         public static readonly string EnginePsiphonUsqueExe = Path.Combine(EnginePsiphonDir, "usque.exe");
-        public static readonly string EnginePsiphonHostExe = Path.Combine(EnginePsiphonDir, "RyanDPI.exe");
+        public static readonly string EnginePsiphonHostExe = Path.Combine(EnginePsiphonDir, "RyanPrivacy.exe");
         public static readonly string EngineNetworkWatchScript = Path.Combine(EngineRootDir, "network-watch.ps1");
         public static readonly string EngineLastNetworkStateFile = Path.Combine(EngineRootDir, "last_net.txt");
 
@@ -535,7 +536,7 @@ namespace RyanDPI.Services
                             File.Copy(srcUsque, EnginePsiphonUsqueExe, overwrite: true);
                         }
                         var appBase = AppDomain.CurrentDomain.BaseDirectory;
-                        foreach (var hostFile in new[] { "RyanDPI.exe", "RyanDPI.dll", "RyanDPI.runtimeconfig.json", "RyanDPI.deps.json" })
+                        foreach (var hostFile in new[] { "RyanPrivacy.exe", "RyanPrivacy.dll", "RyanPrivacy.runtimeconfig.json", "RyanPrivacy.deps.json" })
                         {
                             var srcHost = Path.Combine(appBase, hostFile);
                             if (File.Exists(srcHost))
@@ -1831,7 +1832,7 @@ $evts | Where-Object {
                     if (File.Exists(srcPsiphon) || File.Exists(srcUsque))
                     {
                         var appBase = AppDomain.CurrentDomain.BaseDirectory;
-                        foreach (var hostFile in new[] { "RyanDPI.exe", "RyanDPI.dll", "RyanDPI.runtimeconfig.json", "RyanDPI.deps.json" })
+                        foreach (var hostFile in new[] { "RyanPrivacy.exe", "RyanPrivacy.dll", "RyanPrivacy.runtimeconfig.json", "RyanPrivacy.deps.json" })
                         {
                             var srcHost = Path.Combine(appBase, hostFile);
                             if (File.Exists(srcHost))
@@ -1885,12 +1886,17 @@ $evts | Where-Object {
                 "dnscrypt-proxy.exe",
                 EngineDnsCryptExe,
                 "System",
-                // Third-party VPN coexistence exclusions (prevent routing loops if Proton VPN / WireGuard / WARP / Tailscale is installed or active)
+                // Third-party VPN & RyanPrivacy / VM coexistence exclusions
+                "RyanPrivacy",
+                "RyanPrivacy.exe",
+                "sing-box",
+                "sing-box.exe",
                 "ProtonVPN",
                 "ProtonVPNService",
                 "ProtonVPN.Client",
                 "ProtonVPN.WireGuardService",
                 "wireguard",
+                "wg",
                 "openvpn",
                 "warp-svc",
                 "mullvad-daemon",
@@ -1899,6 +1905,21 @@ $evts | Where-Object {
                 "Tailscale",
                 "zerotier-one_x64"
             };
+
+            if (settings.VmVpnHarmonyMode)
+            {
+                // Phase 3 VM / VPN Harmony Mode: never intercept hypervisor NAT/bridged traffic or local RyanVPN bridge
+                foreach (var vmProc in new[]
+                {
+                    "vmware", "vmware-vmx", "vmnat", "vmnetdhcp",
+                    "VirtualBox", "VirtualBoxVM", "VBoxHeadless", "VBoxNetNAT",
+                    "vmwp", "qemu-system-x86_64"
+                })
+                {
+                    if (!excludes.Contains(vmProc, StringComparer.OrdinalIgnoreCase))
+                        excludes.Add(vmProc);
+                }
+            }
 
             foreach (var userApp in settings.ExcludedApps)
             {
@@ -1914,22 +1935,11 @@ $evts | Where-Object {
 
             if (settings.Region == RegionPreset.Brazil)
             {
-                // Brazil ANPD Discord Screen-Share / Video Split Tunnel:
+                // Brazil ANPD Discord Screen-Share / Video Split Tunnel (includes Discord Phoenix Rust client!):
                 // Routes ONLY Discord (+ optional browsers for Discord Web) through the Geo-Unblock
                 // SOCKS5 tunnel, leaving 100% of games (Valorant, CS2, Roblox, Steam, etc.) completely
                 // direct at 0ms extra ping!
-                var brApps = new List<string>
-                {
-                    "Discord",
-                    "DiscordPTB",
-                    "DiscordCanary",
-                    "Vesktop",
-                    "Equibop",
-                    "Legcord",
-                    @"Discord\Update.exe",
-                    @"DiscordPTB\Update.exe",
-                    @"DiscordCanary\Update.exe"
-                };
+                var brApps = DiscordCompatibilityService.BuildProxiFyreDiscordAppMatchers(includeUpdaters: true);
                 if (settings.BrazilIncludeBrowsers)
                 {
                     brApps.AddRange(new[] { "chrome", "msedge", "firefox", "brave", "opera" });
@@ -1970,27 +1980,16 @@ $evts | Where-Object {
             }
             else
             {
-                // CRITICAL (v3.2.2 Russia fix):
-                // 1. NEVER intercept UDP on catch-all appNames=[""]! Routing every Windows app's UDP (mDNS, STUN,
-                //    Chromium DNS, Steam, games) through ciadpi's WSAPoll FD table broke fresh app launches when
-                //    closing & reopening Discord/apps in Russia! When TunnelUdp=true, target UDP strictly to Discord
-                //    clients (Rule 1) while keeping catch-all [""] strictly TCP-only (Rule 2)!
-                // 2. Keep ProxiFyre DPI rules on rock-solid IPv4 (dnscrypt-proxy sets block_ipv6=true so 100% of
-                //    YouTube/googlevideo/Discord/Roblox domains resolve IPv4 with zero ISP IPv6 leak and zero
-                //    ProxiFyre/ciadpi IPv6 startup hangs).
-                if (settings.TunnelUdp)
+                // CRITICAL (v3.2.2 Russia fix + v4.0.0 Discord Black Screen Share & Phoenix fix):
+                // 1. NEVER intercept UDP on catch-all appNames=[""]!
+                // 2. When DiscordScreenShareSafeMode is ON (default), keep Discord WebRTC video UDP (50000-65535)
+                //    OUT of ciadpi's UDP proxy/fake-packet path so outgoing & incoming Go Live video never turns black!
+                //    Discord & Discord Phoenix TCP (API, Gateway, CDN, Updates) still get clean RFC TLS SNI bypass!
+                if (settings.TunnelUdp && !settings.DiscordScreenShareSafeMode)
                 {
                     rules.Add(new ProxiFyreRuleDto
                     {
-                        AppNames = new List<string>
-                        {
-                            "Discord",
-                            "DiscordPTB",
-                            "DiscordCanary",
-                            "Vesktop",
-                            "Equibop",
-                            "Legcord"
-                        },
+                        AppNames = DiscordCompatibilityService.BuildProxiFyreDiscordAppMatchers(includeUpdaters: false),
                         Socks5ProxyEndpoint = $"127.0.0.1:{RyanDpiSettings.DefaultSocksPort}",
                         SupportedProtocols = new List<string> { "TCP", "UDP" },
                         SupportedAddressFamilies = new List<string> { "IPv4" }
@@ -2000,7 +1999,7 @@ $evts | Where-Object {
                 rules.Add(new ProxiFyreRuleDto
                 {
                     // Empty string "" is ProxiFyre 2.x's global catch-all matcher:
-                    // unlocks EVERY app (Discord, Roblox Studio, Roblox Player, YouTube, browsers, etc.) over TCP!
+                    // unlocks EVERY app (Discord, Discord Phoenix, Roblox Studio, Roblox Player, YouTube, browsers, etc.) over TCP!
                     AppNames = new List<string> { "" },
                     Socks5ProxyEndpoint = $"127.0.0.1:{RyanDpiSettings.DefaultSocksPort}",
                     SupportedProtocols = new List<string> { "TCP" },
@@ -2011,7 +2010,7 @@ $evts | Where-Object {
             var configObj = new ProxiFyreConfigDto
             {
                 LogLevel = "Error",
-                BypassLan = settings.BypassLan,
+                BypassLan = settings.BypassLan || settings.VmVpnHarmonyMode,
                 Proxies = rules,
                 Excludes = excludes
             };
@@ -2078,23 +2077,26 @@ $evts | Where-Object {
                 }
             }
 
-            // Also terminate any lingering Brazil usque SCM host (engine\usque\RyanDPI.exe), never our own GUI process
+            // Also terminate any lingering Brazil usque/psiphon SCM host (engine\*\RyanPrivacy.exe or legacy RyanDPI.exe), never our own GUI process
             int selfPid = Environment.ProcessId;
-            foreach (var p in Process.GetProcessesByName("RyanDPI"))
+            foreach (var hostProcName in new[] { "RyanPrivacy", "RyanDPI" })
             {
-                try
+                foreach (var p in Process.GetProcessesByName(hostProcName))
                 {
-                    if (p.Id == selfPid) continue;
-                    var path = p.MainModule?.FileName;
-                    if (!string.IsNullOrEmpty(path) &&
-                        path.StartsWith(EngineRootDir, StringComparison.OrdinalIgnoreCase))
+                    try
                     {
-                        p.Kill();
-                        p.WaitForExit(2500);
+                        if (p.Id == selfPid) continue;
+                        var path = p.MainModule?.FileName;
+                        if (!string.IsNullOrEmpty(path) &&
+                            path.StartsWith(EngineRootDir, StringComparison.OrdinalIgnoreCase))
+                        {
+                            p.Kill();
+                            p.WaitForExit(2500);
+                        }
                     }
+                    catch { }
+                    finally { try { p.Dispose(); } catch { } }
                 }
-                catch { }
-                finally { try { p.Dispose(); } catch { } }
             }
         }
 
@@ -2337,33 +2339,95 @@ $evts | Where-Object {
         }
 
         private const string QuicBlockRuleName = "RyanDPI Block QUIC UDP-443";
+        private const string VmHarmonyWgRuleName = "RyanPrivacy VM-VPN Harmony WireGuard UDP";
+
+        private static List<string> DiscoverInstalledBrowserPaths()
+        {
+            var found = new List<string>();
+            var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            var pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+            var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            var candidates = new[]
+            {
+                Path.Combine(pf, @"Google\Chrome\Application\chrome.exe"),
+                Path.Combine(pf86, @"Google\Chrome\Application\chrome.exe"),
+                Path.Combine(local, @"Google\Chrome\Application\chrome.exe"),
+                Path.Combine(pf, @"Microsoft\Edge\Application\msedge.exe"),
+                Path.Combine(pf86, @"Microsoft\Edge\Application\msedge.exe"),
+                Path.Combine(pf, @"Mozilla Firefox\firefox.exe"),
+                Path.Combine(pf86, @"Mozilla Firefox\firefox.exe"),
+                Path.Combine(pf, @"BraveSoftware\Brave-Browser\Application\brave.exe"),
+                Path.Combine(local, @"BraveSoftware\Brave-Browser\Application\brave.exe"),
+                Path.Combine(local, @"Programs\Opera\opera.exe"),
+                Path.Combine(local, @"Programs\Opera GX\opera.exe"),
+                Path.Combine(local, @"Vivaldi\Application\vivaldi.exe"),
+                Path.Combine(local, @"Yandex\YandexBrowser\Application\browser.exe")
+            };
+            foreach (var c in candidates)
+            {
+                if (File.Exists(c) && !found.Contains(c, StringComparer.OrdinalIgnoreCase))
+                    found.Add(c);
+            }
+            return found;
+        }
 
         private static void ApplyQuicFallbackRule(RyanDpiSettings? settings)
         {
             RemoveQuicBlockRule();
             // In Global / Russia / Turkey DPI modes (never Brazil, where usque uses WARP MASQUE over UDP/443!),
-            // blocking outbound UDP/443 forces Chrome, Edge, Brave, Opera, Yandex & Firefox to immediately fall back
-            // from ISP-throttled HTTP/3 QUIC to full-speed TCP/443 HTTP/2 routed cleanly through ciadpi!
-            // Zero impact on games (games don't use UDP/443), Discord Voice (UDP 50000-65535), or dnscrypt-proxy (http3=false).
+            // force browsers from ISP-throttled HTTP/3 QUIC to TCP/443 HTTP/2 routed cleanly through ciadpi.
+            // Phase 5 Discord Screen Share Safe Mode: scope the QUIC UDP/443 block strictly to installed browsers
+            // so Discord / Discord Phoenix TURN-over-UDP-443 media fallback and WireGuard are NEVER blocked!
             if (settings != null && settings.Region != RegionPreset.Brazil)
             {
-                var q = CommandRunner.Run("netsh.exe",
-                    $"advfirewall firewall add rule name=\"{QuicBlockRuleName}\" dir=out action=block protocol=UDP remoteport=443 profile=any enable=yes",
-                    10000);
-                if (q.ExitCode == 0)
+                if (settings.DiscordScreenShareSafeMode)
                 {
-                    LogService.Info("Enabled browser QUIC (UDP/443) → TCP/443 HTTP/2 fallback rule for full YouTube/browser unblock.");
+                    var browsers = DiscoverInstalledBrowserPaths();
+                    int added = 0;
+                    foreach (var browserExe in browsers)
+                    {
+                        var r = CommandRunner.Run("netsh.exe",
+                            $"advfirewall firewall add rule name=\"{QuicBlockRuleName}\" dir=out action=block protocol=UDP remoteport=443 program=\"{browserExe}\" profile=any enable=yes",
+                            10000);
+                        if (r.ExitCode == 0) added++;
+                    }
+                    LogService.Info($"Enabled browser-scoped QUIC (UDP/443) → TCP/443 fallback on {added} browser(s) (Discord & WireGuard UDP untouched).");
                 }
                 else
                 {
-                    LogService.Warn($"Could not add QUIC fallback rule (exit {q.ExitCode}): {CollapseWhitespace(q.CombinedOutput)}");
+                    var q = CommandRunner.Run("netsh.exe",
+                        $"advfirewall firewall add rule name=\"{QuicBlockRuleName}\" dir=out action=block protocol=UDP remoteport=443 profile=any enable=yes",
+                        10000);
+                    if (q.ExitCode == 0)
+                    {
+                        LogService.Info("Enabled global QUIC (UDP/443) → TCP/443 HTTP/2 fallback rule.");
+                    }
                 }
+            }
+
+            // Phase 3 VM / VPN Harmony Mode: dynamically allow UDP 51820 + any user WireGuard profile endpoint ports
+            // read at runtime from %APPDATA%\RyanPrivacy\profiles\ (NEVER hardcoded in repo!).
+            CommandRunner.Run("netsh.exe", $"advfirewall firewall delete rule name=\"{VmHarmonyWgRuleName}\"", 8000);
+            if (settings == null || settings.VmVpnHarmonyMode)
+            {
+                var ports = new HashSet<int> { 51820 };
+                var profilesDir = Path.Combine(RyanDpiSettings.RyanPrivacyDataDirectory, "profiles");
+                foreach (var (_, port) in WireGuardConfigParser.DiscoverLocalProfileEndpoints(profilesDir))
+                {
+                    if (port > 0 && port <= 65535) ports.Add(port);
+                }
+                var portCsv = string.Join(",", ports.OrderBy(p => p));
+                CommandRunner.Run("netsh.exe",
+                    $"advfirewall firewall add rule name=\"{VmHarmonyWgRuleName}\" dir=out action=allow protocol=UDP remoteport={portCsv} profile=any enable=yes",
+                    10000);
+                LogService.Info($"VM/VPN Harmony Mode active: WireGuard UDP port(s) [{portCsv}] & hypervisor/bridge traffic excluded from DPI interference.");
             }
         }
 
         private static void RemoveQuicBlockRule()
         {
             CommandRunner.Run("netsh.exe", $"advfirewall firewall delete rule name=\"{QuicBlockRuleName}\"", 8000);
+            CommandRunner.Run("netsh.exe", $"advfirewall firewall delete rule name=\"{VmHarmonyWgRuleName}\"", 8000);
         }
 
         private static async Task ConfigureFirewallRulesAsync(RyanDpiSettings? settings = null)
@@ -2708,7 +2772,7 @@ if ($networkChanged) {{
 
         public static bool IsDiscordRunning()
         {
-            foreach (var name in new[] { "Discord", "DiscordPTB", "DiscordCanary", "Vesktop" })
+            foreach (var name in DiscordCompatibilityService.CanonicalDiscordProcessNames)
             {
                 try
                 {
@@ -2723,7 +2787,7 @@ if ($networkChanged) {{
         }
 
         /// <summary>
-        /// Cleanly restarts Discord as a normal (non-elevated) user process via explorer.exe
+        /// Cleanly restarts Discord / Discord Phoenix as a normal (non-elevated) user process via explorer.exe
         /// so Discord clears any cached Brazil Geo-IP (`2026-08-video-guard`) experiment flag in RAM
         /// and immediately unlocks Video & Screen Share through the active US Geo-Tunnel.
         /// </summary>
@@ -2732,8 +2796,7 @@ if ($networkChanged) {{
             try
             {
                 string? detectedExe = null;
-                var discordNames = new[] { "Discord", "DiscordPTB", "DiscordCanary", "Vesktop" };
-                foreach (var name in discordNames)
+                foreach (var name in DiscordCompatibilityService.CanonicalDiscordProcessNames)
                 {
                     foreach (var p in Process.GetProcessesByName(name))
                     {

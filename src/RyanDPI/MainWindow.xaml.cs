@@ -9,12 +9,14 @@ using System.Windows.Media;
 using Microsoft.Win32;
 using RyanDPI.Models;
 using RyanDPI.Services;
+using RyanDPI.Vpn;
 
 namespace RyanDPI
 {
     public partial class MainWindow : Window
     {
         private readonly RyanDpiEngineService _engine = new();
+        private readonly RyanVpnController _vpnController = new();
         private readonly AutoUpdateService _updater = new();
         private readonly CancellationTokenSource _windowCts = new();
         private RyanDpiSettings _settings;
@@ -72,6 +74,40 @@ namespace RyanDPI
 
             TxtLogs.Text = LogService.GetRecentLogsText();
             LogService.LineLogged += OnLogLineReceived;
+
+            // Bind RyanVPN controller + clean shutdown & mutual-exclusion guard
+            App.CleanupVpnOnExit = () => _vpnController.EmergencyStopAllSync();
+            PageVpn.BindController(
+                _vpnController,
+                getDpiSettings: () => _settings,
+                stopHostRyanDpiAsync: StopRyanDpiForMutualExclusionAsync);
+
+            StateChanged += (_, _) =>
+            {
+                _vpnController.UiVisible = WindowState != WindowState.Minimized;
+            };
+        }
+
+        private async Task StopRyanDpiForMutualExclusionAsync()
+        {
+            var st = await _engine.GetStatusAsync();
+            if (st.IsFullyActive || st.IsPartiallyRunning)
+            {
+                LogService.Info("[Mutual Exclusion] Stopping Host RyanDPI before starting TUN RyanVPN on the same OS...");
+                await _engine.StopAsync();
+                await RefreshStatusAsync();
+                ShowNotice("Stopped Host RyanDPI cleanly before starting TUN RyanVPN (mutual exclusion guard).", isSuccess: true);
+            }
+        }
+
+        private async Task StopTunVpnForMutualExclusionAsync()
+        {
+            if (_vpnController.IsTunRunning)
+            {
+                LogService.Info("[Mutual Exclusion] Stopping TUN RyanVPN before starting Host RyanDPI (Smart Firefox Bridge remains active if running)...");
+                await _vpnController.StopTunAsync();
+                PageVpn.RefreshUiFromStore();
+            }
         }
 
         private async void Window_Loaded(object sender, RoutedEventArgs e)
@@ -102,7 +138,7 @@ namespace RyanDPI
             // directly from the embedded ryandpi.ico so Windows 11 Taskbar never shows a stale cached icon.
             try
             {
-                var sri = Application.GetResourceStream(new Uri("pack://application:,,,/RyanDPI;component/Resources/ryandpi.ico", UriKind.Absolute));
+                var sri = Application.GetResourceStream(new Uri("pack://application:,,,/RyanPrivacy;component/Resources/ryandpi.ico", UriKind.Absolute));
                 if (sri == null) return;
 
                 byte[] icoBytes;
@@ -176,6 +212,7 @@ namespace RyanDPI
         {
             try
             {
+                _vpnController.EmergencyStopAllSync();
                 _windowCts.Cancel();
                 _windowCts.Dispose();
             }
@@ -369,7 +406,8 @@ namespace RyanDPI
                 BtnCloseRegionPicker.Content = LocalizationService.T("Region_PickerClose");
                 BtnCloseLanguagePicker.Content = LocalizationService.T("Close_Tooltip");
 
-                NavHome.Content = LocalizationService.T("Nav_Home");
+                NavHome.Content = "RyanDPI";
+                NavVpn.Content = "RyanVPN";
                 NavSettings.Content = LocalizationService.T("Nav_Settings");
                 NavTools.Content = LocalizationService.T("Nav_Tools");
 
@@ -457,8 +495,8 @@ namespace RyanDPI
                 TxtLogsSectionTitle.Text = LocalizationService.T("Logs_Title");
                 BtnCopyLogs.Content = LocalizationService.T("Btn_Copy");
                 BtnClearLogs.Content = LocalizationService.T("Btn_Clear");
-                TxtAboutVersion.Text = LocalizationService.Tf("About_TitleFmt", AutoUpdateService.GetCurrentVersionString());
-                TxtAboutSubtitle.Text = LocalizationService.T("About_Subtitle");
+                TxtAboutVersion.Text = $"RyanPrivacy v{AutoUpdateService.GetCurrentVersionString()} — RyanDPI + RyanVPN";
+                TxtAboutSubtitle.Text = "Global Zero-Lag DPI Bypass (RyanDPI) + Multi-Profile WireGuard VPN & Smart Firefox Bridge (RyanVPN).";
                 if (!_isBusy)
                 {
                     BtnCheckUpdates.Content = LocalizationService.T("Btn_CheckUpdates");
@@ -533,9 +571,10 @@ namespace RyanDPI
 
         private void Nav_Checked(object sender, RoutedEventArgs e)
         {
-            if (PageHome == null || PageSettings == null || PageTools == null) return;
+            if (PageHome == null || PageVpn == null || PageSettings == null || PageTools == null) return;
 
             PageHome.Visibility = NavHome.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+            PageVpn.Visibility = NavVpn.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             PageSettings.Visibility = NavSettings.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             PageTools.Visibility = NavTools.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         }
@@ -814,6 +853,7 @@ namespace RyanDPI
                 PanelNotice.Visibility = Visibility.Collapsed;
                 try
                 {
+                    await StopTunVpnForMutualExclusionAsync();
                     var res = await _engine.StartAsync(_settings);
                     await ShowResultOrOfferRootAclRepairAsync(res);
                 }
@@ -850,6 +890,7 @@ namespace RyanDPI
 
             try
             {
+                await StopTunVpnForMutualExclusionAsync();
                 var result = await _engine.InstallAndEnableAsync(_settings, progress);
                 await ShowResultOrOfferRootAclRepairAsync(result);
             }
@@ -904,6 +945,66 @@ namespace RyanDPI
             if (confirm == MessageBoxResult.Yes)
             {
                 CommandRunner.Run("shutdown.exe", "/r /t 0", 5000);
+            }
+        }
+
+        private async void BtnRunDiscordDiag_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isBusy) return;
+
+            SetBusy(true, showProgressCard: false);
+            BtnRunDiscordDiag.Content = "Testing Discord...";
+            TxtSelfTestPlaceholder.Visibility = Visibility.Collapsed;
+            _selfTestItems.Clear();
+
+            try
+            {
+                LogService.Info("Running Discord & Discord Phoenix Screen Share / UDP MTU Diagnostic...");
+                var diag = await DiscordCompatibilityService.RunDiscordScreenShareDiagnosticAsync(_settings, _windowCts.Token);
+                var mapped = diag.Select(d => new SelfTestCheckResult
+                {
+                    Name = d.Name,
+                    Passed = d.Passed,
+                    LatencyMs = d.LatencyMs,
+                    Summary = d.Detail
+                }).ToList();
+                _lastSelfTestRaw = mapped;
+                RenderSelfTestResults(mapped);
+            }
+            catch (Exception ex)
+            {
+                LogService.Error($"Discord diagnostic error: {ex.Message}");
+            }
+            finally
+            {
+                BtnRunDiscordDiag.Content = "Test Discord & Phoenix";
+                SetBusy(false);
+            }
+        }
+
+        private async void ChkHarmonyQuick_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isUpdatingLanguage) return;
+            _settings.VmVpnHarmonyMode = ChkVmHarmonyHome.IsChecked == true;
+            ChkVmHarmony.IsChecked = _settings.VmVpnHarmonyMode;
+            _settings.Save();
+            if (_currentStatus?.IsInstalled == true)
+            {
+                await _engine.ApplySettingsAndRestartAsync(_settings);
+                await RefreshStatusAsync();
+            }
+        }
+
+        private async void ChkDiscordSafeQuick_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isUpdatingLanguage) return;
+            _settings.DiscordScreenShareSafeMode = ChkDiscordSafeHome.IsChecked == true;
+            ChkDiscordSafe.IsChecked = _settings.DiscordScreenShareSafeMode;
+            _settings.Save();
+            if (_currentStatus?.IsInstalled == true)
+            {
+                await _engine.ApplySettingsAndRestartAsync(_settings);
+                await RefreshStatusAsync();
             }
         }
 
@@ -975,6 +1076,10 @@ namespace RyanDPI
                 TxtCustomArgs.Text = _settings.CustomStrategyArgs;
                 ChkBypassLan.IsChecked = _settings.BypassLan;
                 ChkTunnelUdp.IsChecked = _settings.TunnelUdp;
+                ChkVmHarmony.IsChecked = _settings.VmVpnHarmonyMode;
+                ChkVmHarmonyHome.IsChecked = _settings.VmVpnHarmonyMode;
+                ChkDiscordSafe.IsChecked = _settings.DiscordScreenShareSafeMode;
+                ChkDiscordSafeHome.IsChecked = _settings.DiscordScreenShareSafeMode;
                 ChkAutoUpdate.IsChecked = _settings.AutoUpdateOnStartup;
 
                 _excludedApps.Clear();
@@ -1218,6 +1323,10 @@ namespace RyanDPI
             _settings.CustomStrategyArgs = TxtCustomArgs.Text.Trim();
             _settings.BypassLan = ChkBypassLan.IsChecked == true;
             _settings.TunnelUdp = ChkTunnelUdp.IsChecked == true;
+            _settings.VmVpnHarmonyMode = ChkVmHarmony.IsChecked == true;
+            _settings.DiscordScreenShareSafeMode = ChkDiscordSafe.IsChecked == true;
+            ChkVmHarmonyHome.IsChecked = _settings.VmVpnHarmonyMode;
+            ChkDiscordSafeHome.IsChecked = _settings.DiscordScreenShareSafeMode;
             _settings.AutoUpdateOnStartup = ChkAutoUpdate.IsChecked == true;
             _settings.ExcludedApps = _excludedApps.ToList();
 
@@ -1404,8 +1513,10 @@ namespace RyanDPI
             UpdateCheckResult check;
             try
             {
-                LogService.Info("Checking GitHub Releases for RyanDPI updates...");
-                check = await _updater.CheckForUpdateAsync(ct);
+                LogService.Info("Checking GitHub Releases for RyanPrivacy updates...");
+                check = await _updater.CheckForUpdateAsync(
+                    dismissedVersion: isManualCheck ? null : _settings.DismissedUpdateVersion,
+                    ct: ct);
             }
             catch
             {

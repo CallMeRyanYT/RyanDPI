@@ -18,11 +18,14 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import java.net.Authenticator
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.PasswordAuthentication
 import java.net.Proxy
 import java.net.Socket
+import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
 
 data class SelfTestItem(
@@ -133,7 +136,9 @@ object SelfTestEngine {
                 listOf(
                     async(Dispatchers.IO) { checkSocksPort("127.0.0.1", RyanDpiSettings.GATEWAY_PORT, s, isBrazil = false) },
                     async(Dispatchers.IO) { checkEncryptedDns(dohResolver, s, isRussia = true) },
-                    async(Dispatchers.IO) { checkEndpoint(testClient, "discord", "Discord", "https://discord.com/api/v10/gateway", s, useGet = true) },
+                    async(Dispatchers.IO) { checkEndpoint(testClient, "discord", "Discord / Phoenix API", "https://discord.com/api/v10/gateway", s, useGet = true) },
+                    async(Dispatchers.IO) { checkEndpoint(testClient, "phoenix_upd", "Phoenix Updates", "https://updates.discord.com/", s) },
+                    async(Dispatchers.IO) { checkUdpStunVideoMtu() },
                     async(Dispatchers.IO) { checkEndpoint(testClient, "youtube", "YouTube", "https://www.youtube.com/", s) },
                     async(Dispatchers.IO) { checkEndpoint(testClient, "yt_video", "YouTube Video (GGC)", "https://redirector.googlevideo.com/report_mapping", s, useGet = true) },
                     async(Dispatchers.IO) { checkEndpoint(testClient, "instagram", "Instagram", "https://www.instagram.com/", s) },
@@ -145,7 +150,9 @@ object SelfTestEngine {
                 listOf(
                     async(Dispatchers.IO) { checkSocksPort("127.0.0.1", RyanDpiSettings.GATEWAY_PORT, s, isBrazil = false) },
                     async(Dispatchers.IO) { checkEncryptedDns(dohResolver, s, isRussia = false) },
-                    async(Dispatchers.IO) { checkEndpoint(testClient, "discord", "Discord", "https://discord.com/api/v10/gateway", s, useGet = true) },
+                    async(Dispatchers.IO) { checkEndpoint(testClient, "discord", "Discord / Phoenix API", "https://discord.com/api/v10/gateway", s, useGet = true) },
+                    async(Dispatchers.IO) { checkEndpoint(testClient, "phoenix_upd", "Phoenix Updates", "https://updates.discord.com/", s) },
+                    async(Dispatchers.IO) { checkUdpStunVideoMtu() },
                     async(Dispatchers.IO) { checkEndpoint(testClient, "roblox_app", s.testRobloxApp, "https://clientsettings.roblox.com/v2/client-version/WindowsPlayer", s, useGet = true) },
                     async(Dispatchers.IO) { checkEndpoint(testClient, "roblox_studio", s.testRobloxStudio, "https://apis.roblox.com/health", s, useGet = true) },
                     async(Dispatchers.IO) { checkEndpoint(testClient, "roblox_web", s.testRobloxWeb, "https://www.roblox.com/", s) },
@@ -279,6 +286,76 @@ object SelfTestEngine {
             val reason = (e.message ?: e.javaClass.simpleName).take(46)
             SelfTestItem(id, name, false, "${s.testBlocked} ($reason)", 0L)
         }
+    }
+
+    internal fun checkUdpStunVideoMtu(): SelfTestItem {
+        val servers = listOf("stun.cloudflare.com" to 3478, "stun.l.google.com" to 19302)
+        val t0 = System.nanoTime()
+        for ((host, port) in servers) {
+            try {
+                val ip = InetAddress.getAllByName(host).firstOrNull { it.address.size == 4 } ?: continue
+                DatagramSocket().use { sock ->
+                    sock.soTimeout = 2200
+                    val smallReq = buildStunBindingRequest(20)
+                    sock.send(DatagramPacket(smallReq, smallReq.size, ip, port))
+                    val r1 = ByteArray(1500)
+                    val p1 = DatagramPacket(r1, r1.size)
+                    sock.receive(p1)
+                    if (!isValidStunReply(r1, p1.length, smallReq)) return@use
+
+                    var largeOk = false
+                    try {
+                        val largeReq = buildStunBindingRequest(1200)
+                        sock.send(DatagramPacket(largeReq, largeReq.size, ip, port))
+                        val r2 = ByteArray(1500)
+                        val p2 = DatagramPacket(r2, r2.size)
+                        sock.receive(p2)
+                        largeOk = isValidStunReply(r2, p2.length, largeReq)
+                    } catch (_: Exception) {
+                        largeOk = false
+                    }
+
+                    val ms = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+                    return if (largeOk) {
+                        SelfTestItem("rtc_mtu", "Discord Screen Share UDP/MTU", true, "STUN + 1200B video frame OK ($host)", ms)
+                    } else {
+                        SelfTestItem("rtc_mtu", "Discord Screen Share UDP/MTU", false, "Small STUN OK, 1200B video UDP dropped", ms)
+                    }
+                }
+            } catch (_: Exception) {
+                // Try next STUN server
+            }
+        }
+        val ms = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+        return SelfTestItem("rtc_mtu", "Discord Screen Share UDP/MTU", false, "WebRTC UDP STUN unreachable", ms)
+    }
+
+    internal fun buildStunBindingRequest(totalBytes: Int): ByteArray {
+        val len = ((totalBytes.coerceAtLeast(20) + 3) and 3.inv())
+        val buf = ByteArray(len)
+        buf[0] = 0x00; buf[1] = 0x01
+        val attrLen = len - 20
+        buf[2] = ((attrLen ushr 8) and 0xFF).toByte()
+        buf[3] = (attrLen and 0xFF).toByte()
+        buf[4] = 0x21; buf[5] = 0x12; buf[6] = 0xA4.toByte(); buf[7] = 0x42
+        val tx = ByteArray(12).also { SecureRandom().nextBytes(it) }
+        System.arraycopy(tx, 0, buf, 8, 12)
+        if (attrLen >= 4) {
+            buf[20] = 0x80.toByte(); buf[21] = 0x26
+            val padVal = attrLen - 4
+            buf[22] = ((padVal ushr 8) and 0xFF).toByte()
+            buf[23] = (padVal and 0xFF).toByte()
+        }
+        return buf
+    }
+
+    internal fun isValidStunReply(resp: ByteArray, length: Int, req: ByteArray): Boolean {
+        if (length < 20 || req.size < 20) return false
+        if (resp[0] != 0x01.toByte() || resp[1] != 0x01.toByte()) return false
+        for (i in 4 until 20) {
+            if (resp[i] != req[i]) return false
+        }
+        return true
     }
 
     private fun isLikelyPoisonedIp(ip: String): Boolean {

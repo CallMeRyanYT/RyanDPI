@@ -154,6 +154,26 @@ class RyanDpiSocksGateway(
         runCatching { dohResolver.close() }
     }
 
+    /**
+     * Aggressively sweeps idle TCP/UDP relay sessions when Android signals memory pressure (onTrimMemory).
+     */
+    fun trimMemory(aggressive: Boolean) {
+        val nowNs = System.nanoTime()
+        val tcpCutoff = if (aggressive) 20_000_000_000L else 60_000_000_000L
+        val udpCutoff = if (aggressive) 8_000_000_000L else 15_000_000_000L
+        for (pair in activeTcpPairs) {
+            if (nowNs - pair.lastActivityNs > tcpCutoff) {
+                pair.close()
+            }
+        }
+        for (sess in activeUdpSessions) {
+            if (nowNs - sess.lastActivityNs > udpCutoff) {
+                sess.close()
+            }
+        }
+        dohResolver.trimMemory(aggressive)
+    }
+
     private fun configureTcpChannel(ch: SocketChannel, blocking: Boolean) {
         runCatching { ch.configureBlocking(blocking) }
         runCatching { ch.setOption(StandardSocketOptions.TCP_NODELAY, true) }

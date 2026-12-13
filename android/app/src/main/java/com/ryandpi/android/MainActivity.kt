@@ -1,10 +1,12 @@
 package com.ryandpi.android
 
 import android.Manifest
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.VpnService
@@ -30,8 +32,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.ryandpi.android.engine.LogLevel
 import com.ryandpi.android.engine.LogRepository
 import com.ryandpi.android.engine.RyanDpiSettings
+import com.ryandpi.android.engine.VpnProcessIpc
 import com.ryandpi.android.engine.VpnStateHolder
 import com.ryandpi.android.engine.VpnStatus
 import com.ryandpi.android.network.AndroidUpdateInfo
@@ -95,20 +99,74 @@ class MainActivity : ComponentActivity() {
             var settingsDirtyWhileConnected by remember { mutableStateOf(false) }
             var installedApps by remember { mutableStateOf<List<InstalledAppItem>>(emptyList()) }
             var isBatteryUnrestricted by remember { mutableStateOf(checkBatteryUnrestricted()) }
+            var uiProcessPssMb by remember { mutableStateOf(VpnProcessIpc.readCurrentProcessMemoryMb().pssMb) }
 
             val lifecycleOwner = LocalLifecycleOwner.current
             DisposableEffect(lifecycleOwner) {
+                val ipcReceiver = object : BroadcastReceiver() {
+                    override fun onReceive(ctx: Context?, intent: Intent?) {
+                        when (intent?.action) {
+                            VpnProcessIpc.ACTION_VPN_STATE_UPDATE -> {
+                                VpnProcessIpc.parseBroadcastIntent(intent)?.let { remote ->
+                                    VpnStateHolder.applyRemoteSnapshot(remote)
+                                }
+                                uiProcessPssMb = VpnProcessIpc.readCurrentProcessMemoryMb().pssMb
+                            }
+                            VpnProcessIpc.ACTION_VPN_LOG_LINE -> {
+                                val lvl = runCatching {
+                                    LogLevel.valueOf(intent.getStringExtra(VpnProcessIpc.EXTRA_LOG_LEVEL) ?: "INFO")
+                                }.getOrDefault(LogLevel.INFO)
+                                val ts = intent.getStringExtra(VpnProcessIpc.EXTRA_LOG_TS) ?: ""
+                                val msg = intent.getStringExtra(VpnProcessIpc.EXTRA_LOG_MSG) ?: ""
+                                if (msg.isNotBlank()) LogRepository.appendRemote(ts, lvl, msg)
+                            }
+                        }
+                    }
+                }
+                var receiverRegistered = false
+
                 val obs = LifecycleEventObserver { _, event ->
                     when (event) {
-                        Lifecycle.Event.ON_START -> VpnStateHolder.setUiVisible(true)
+                        Lifecycle.Event.ON_START -> {
+                            VpnStateHolder.setUiVisible(true)
+                            VpnProcessIpc.readSnapshot(this@MainActivity)?.let {
+                                VpnStateHolder.applyRemoteSnapshot(it)
+                            }
+                            uiProcessPssMb = VpnProcessIpc.readCurrentProcessMemoryMb().pssMb
+                            if (!receiverRegistered) {
+                                val f = IntentFilter().apply {
+                                    addAction(VpnProcessIpc.ACTION_VPN_STATE_UPDATE)
+                                    addAction(VpnProcessIpc.ACTION_VPN_LOG_LINE)
+                                }
+                                ContextCompat.registerReceiver(
+                                    this@MainActivity,
+                                    ipcReceiver,
+                                    f,
+                                    ContextCompat.RECEIVER_NOT_EXPORTED
+                                )
+                                receiverRegistered = true
+                            }
+                            VpnProcessIpc.notifyUiVisibilityToVpnProcess(this@MainActivity, true)
+                        }
                         Lifecycle.Event.ON_RESUME -> isBatteryUnrestricted = checkBatteryUnrestricted()
-                        Lifecycle.Event.ON_STOP -> VpnStateHolder.setUiVisible(false)
+                        Lifecycle.Event.ON_STOP -> {
+                            VpnStateHolder.setUiVisible(false)
+                            VpnProcessIpc.notifyUiVisibilityToVpnProcess(this@MainActivity, false)
+                            if (receiverRegistered) {
+                                runCatching { unregisterReceiver(ipcReceiver) }
+                                receiverRegistered = false
+                            }
+                        }
                         else -> Unit
                     }
                 }
                 lifecycleOwner.lifecycle.addObserver(obs)
                 onDispose {
                     VpnStateHolder.setUiVisible(false)
+                    VpnProcessIpc.notifyUiVisibilityToVpnProcess(this@MainActivity, false)
+                    if (receiverRegistered) {
+                        runCatching { unregisterReceiver(ipcReceiver) }
+                    }
                     lifecycleOwner.lifecycle.removeObserver(obs)
                 }
             }
@@ -117,10 +175,11 @@ class MainActivity : ComponentActivity() {
                 applySystemBars(settings.isDarkTheme)
             }
 
-            // Automatic startup GitHub release check
+            // Automatic startup GitHub release check (strict SemVer + asset version check + dismissed-version memory)
             LaunchedEffect(Unit) {
                 if (settings.autoCheckUpdates) {
-                    val res = UpdateChecker.checkForUpdate()
+                    val dismissed = UpdateChecker.getDismissedVersion(this@MainActivity)
+                    val res = UpdateChecker.checkForUpdate(dismissedVersion = dismissed)
                     if (res.success && res.updateAvailable) {
                         updateInfo = res
                         LogRepository.info("New Android update detected: v${res.latestVersion} (${res.assetName})")
@@ -132,6 +191,7 @@ class MainActivity : ComponentActivity() {
                 RyanDpiMainScreen(
                     settings = settings,
                     vpnState = vpnState,
+                    uiProcessPssMb = uiProcessPssMb,
                     selfTestResults = selfTestResults,
                     isTesting = isTesting,
                     updateInfo = updateInfo,
@@ -140,6 +200,11 @@ class MainActivity : ComponentActivity() {
                     settingsDirtyWhileConnected = settingsDirtyWhileConnected,
                     installedApps = installedApps,
                     isBatteryUnrestricted = isBatteryUnrestricted,
+                    onDismissUpdate = { info ->
+                        UpdateChecker.setDismissedVersion(this@MainActivity, info.latestVersion)
+                        updateInfo = null
+                        updateStatusMsg = null
+                    },
                     onToggleConnection = {
                         when (vpnState.status) {
                             VpnStatus.CONNECTED, VpnStatus.CONNECTING -> {

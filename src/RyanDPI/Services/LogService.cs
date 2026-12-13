@@ -16,15 +16,15 @@ namespace RyanDPI.Services
             get
             {
                 var dir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "RyanDPI",
-                    "Logs");
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    "RyanPrivacy",
+                    "logs");
                 Directory.CreateDirectory(dir);
                 return dir;
             }
         }
 
-        public static string LogFilePath => Path.Combine(LogsDirectory, "ryandpi.log");
+        public static string LogFilePath => Path.Combine(LogsDirectory, "ryanprivacy.log");
 
         public static void Initialize()
         {
@@ -33,12 +33,12 @@ namespace RyanDPI.Services
                 var path = LogFilePath;
                 if (File.Exists(path) && new FileInfo(path).Length > 2 * 1024 * 1024)
                 {
-                    var backup = Path.Combine(LogsDirectory, "ryandpi_prev.log");
+                    var backup = Path.Combine(LogsDirectory, "ryanprivacy_prev.log");
                     if (File.Exists(backup)) File.Delete(backup);
                     File.Move(path, backup);
                 }
 
-                Info($"RyanDPI v{AutoUpdateService.GetCurrentVersionString()} started.");
+                Info($"RyanPrivacy v{AutoUpdateService.GetCurrentVersionString()} started.");
             }
             catch
             {

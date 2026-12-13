@@ -9,10 +9,11 @@ namespace RyanDPI
     public partial class App : Application
     {
         private static Mutex? _singleInstanceMutex;
-        private const string MutexName = "Global\\RyanDPI_SingleInstance_Mutex";
+        private const string MutexName = "Global\\RyanPrivacy_SingleInstance_Mutex";
 
         public static string? UpdatedToVersion { get; private set; }
         public static bool SkipAutoUpdateCheck { get; private set; }
+        public static Action? CleanupVpnOnExit { get; set; }
 
         protected override void OnStartup(StartupEventArgs e)
         {
@@ -80,13 +81,27 @@ namespace RyanDPI
 
             DispatcherUnhandledException += OnDispatcherUnhandledException;
             AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => RunEmergencyShutdownCleanup();
+            Console.CancelKeyPress += (_, _) => RunEmergencyShutdownCleanup();
+        }
+
+        private static void RunEmergencyShutdownCleanup()
+        {
+            try
+            {
+                CleanupVpnOnExit?.Invoke();
+            }
+            catch
+            {
+                // Best-effort process cleanup
+            }
         }
 
         public static void ApplyTheme(bool isDark)
         {
             var path = isDark
-                ? "pack://application:,,,/RyanDPI;component/Themes/DarkTheme.xaml"
-                : "pack://application:,,,/RyanDPI;component/Themes/LightTheme.xaml";
+                ? "pack://application:,,,/RyanPrivacy;component/Themes/DarkTheme.xaml"
+                : "pack://application:,,,/RyanPrivacy;component/Themes/LightTheme.xaml";
             var dictUri = new Uri(path, UriKind.Absolute);
             var dictionaries = Current.Resources.MergedDictionaries;
             dictionaries.Clear();
@@ -164,6 +179,7 @@ namespace RyanDPI
 
         protected override void OnExit(ExitEventArgs e)
         {
+            RunEmergencyShutdownCleanup();
             ReleaseSingleInstanceMutex();
             base.OnExit(e);
         }

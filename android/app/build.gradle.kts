@@ -28,6 +28,13 @@ val hasReleaseSigning = !releaseStoreFilePath.isNullOrBlank() &&
     !releaseKeyPassword.isNullOrBlank() &&
     file(releaseStoreFilePath).exists()
 
+val versionFile = rootProject.file("../VERSION")
+val appVersionName = if (versionFile.exists()) versionFile.readText().trim() else "4.0.0"
+val appVersionParts = appVersionName.split('-', '+')[0].split('.').mapNotNull { it.toIntOrNull() }
+val computedVersionCode = (appVersionParts.getOrElse(0) { 4 } * 10000) +
+    (appVersionParts.getOrElse(1) { 0 } * 100) +
+    appVersionParts.getOrElse(2) { 0 }
+
 android {
     namespace = "com.ryandpi.android"
     compileSdk = 36
@@ -36,8 +43,8 @@ android {
         applicationId = "com.ryandpi.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 321
-        versionName = "3.2.1"
+        versionCode = computedVersionCode
+        versionName = appVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

@@ -10,6 +10,7 @@ import androidx.annotation.RequiresApi
 import com.ryandpi.android.MainActivity
 import com.ryandpi.android.engine.RegionPreset
 import com.ryandpi.android.engine.RyanDpiSettings
+import com.ryandpi.android.engine.VpnProcessIpc
 import com.ryandpi.android.engine.VpnStateHolder
 import com.ryandpi.android.engine.VpnStatus
 
@@ -23,7 +24,7 @@ class RyanDpiTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        val current = VpnStateHolder.state.value.status
+        val current = VpnProcessIpc.readSnapshot(this)?.status ?: VpnStateHolder.state.value.status
         if (current == VpnStatus.CONNECTED || current == VpnStatus.CONNECTING) {
             RyanDpiSettings.setUserWantsConnected(this, false)
             RyanDpiVpnService.stopService(this)
@@ -59,7 +60,7 @@ class RyanDpiTileService : TileService() {
     }
 
     private fun syncTileState() {
-        val status = VpnStateHolder.state.value.status
+        val status = VpnProcessIpc.readSnapshot(this)?.status ?: VpnStateHolder.state.value.status
         val tileState = when (status) {
             VpnStatus.CONNECTED, VpnStatus.CONNECTING -> Tile.STATE_ACTIVE
             else -> Tile.STATE_INACTIVE
@@ -77,7 +78,7 @@ class RyanDpiTileService : TileService() {
             RegionPreset.GLOBAL_UNIVERSAL -> "GLOBAL"
         }
         tile.state = state
-        tile.label = "RyanDPI"
+        tile.label = "RyanPrivacy"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val activeWord = when (settings.language) {
                 "tr" -> "Aktif"

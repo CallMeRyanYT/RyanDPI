@@ -53,10 +53,12 @@ class UsqueProcessManager(private val context: Context) {
             var regOk = false
             for (attempt in 1..2) {
                 regOk = runCatching {
-                    val regProc = ProcessBuilder(binary.absolutePath, "register", "-a", "-c", configFile.absolutePath)
+                    val regPb = ProcessBuilder(binary.absolutePath, "register", "-a", "-c", configFile.absolutePath)
                         .directory(context.filesDir)
                         .redirectErrorStream(true)
-                        .start()
+                    regPb.environment()["GOMEMLIMIT"] = "32MiB"
+                    regPb.environment()["GOGC"] = "25"
+                    val regProc = regPb.start()
                     regProc.waitFor(20, TimeUnit.SECONDS)
                     isValidConfig(configFile)
                 }.getOrDefault(false)
@@ -74,7 +76,7 @@ class UsqueProcessManager(private val context: Context) {
 
         LogRepository.info("Starting Brazil Discord Split-Tunnel engine (WARP MASQUE on 127.0.0.1:$listenPort)...")
         return try {
-            val proc = ProcessBuilder(
+            val pb = ProcessBuilder(
                 binary.absolutePath,
                 "socks",
                 "-c", configFile.absolutePath,
@@ -85,7 +87,10 @@ class UsqueProcessManager(private val context: Context) {
             )
                 .directory(context.filesDir)
                 .redirectErrorStream(true)
-                .start()
+            // Strict Go mobile RAM budget (Phase 7): cuts heap usage >60% so Android LMKD never kills background apps!
+            pb.environment()["GOMEMLIMIT"] = "32MiB"
+            pb.environment()["GOGC"] = "25"
+            val proc = pb.start()
 
             process = proc
             running.set(true)

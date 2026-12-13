@@ -32,7 +32,8 @@ class RyanDpiAndroidTests {
         val auto = RyanDpiSettings(
             dnsMode = DnsMode.ENCRYPTED_DOH,
             bypassProfile = BypassProfile.AUTO_UNIVERSAL,
-            udpBypass = true
+            udpBypass = true,
+            discordScreenShareSafeMode = false
         )
         assertEquals(1081, auto.activeCiadpiPort())
         val args = auto.buildCiadpiArgList()
@@ -40,9 +41,23 @@ class RyanDpiAndroidTests {
         assertTrue(args.contains("127.0.0.1"))
         assertTrue(args.contains("1081"))
         assertTrue(args.contains("-a"))
+        // Verify -a 1 is placed after --auto=none (not trapped in Group 0!)
+        val autoNonePos = args.indexOf("--auto=none")
+        val aPos = args.indexOf("-a")
+        assertTrue("Expected -a after --auto=none", aPos > autoNonePos)
         assertTrue(args.contains("--tlsrec"))
         assertTrue(args.contains("1+s"))
         assertTrue(args.contains("--auto=torst,redirect,ssl_err"))
+
+        // Discord Screen Share Safe Mode (default ON): MUST omit -a 1 to prevent WebRTC video black screen!
+        val safeAuto = RyanDpiSettings(
+            dnsMode = DnsMode.ENCRYPTED_DOH,
+            bypassProfile = BypassProfile.AUTO_UNIVERSAL,
+            udpBypass = true,
+            discordScreenShareSafeMode = true
+        )
+        assertFalse("Screen Share Safe Mode must not inject -a UDP fake", safeAuto.buildCiadpiArgList().contains("-a"))
+        assertEquals("WebRTC/WireGuard safe MTU should be 1400", 1400, RyanDpiSettings.TUN_MTU)
 
         val direct = RyanDpiSettings(
             dnsMode = DnsMode.DIRECT_NATIVE_DNS,
@@ -360,6 +375,57 @@ class RyanDpiAndroidTests {
         assertFalse(UpdateChecker.isTrustedGitHubUrl("https://evil-github.com/test.apk"))
         assertNotNull(UpdateChecker.parseSha256Digest("sha256:" + "a".repeat(64)))
         assertNull(UpdateChecker.parseSha256Digest("sha256:short"))
+
+        // Phase 6 strict SemVer & infinite-update-loop regression tests:
+        assertFalse("v1.2.0 vs 1.2.0 must NOT prompt", UpdateChecker.isRemoteNewer("v1.2.0", "1.2.0"))
+        assertFalse("V1.2.0+build99 vs 1.2.0 must NOT prompt", UpdateChecker.isRemoteNewer(" V1.2.0+build99 ", "1.2.0"))
+        assertTrue("1.2.1 vs 1.2.0 MUST prompt", UpdateChecker.isRemoteNewer("1.2.1", "1.2.0"))
+        assertFalse("1.1.9 vs 1.2.0 must NOT prompt", UpdateChecker.isRemoteNewer("1.1.9", "1.2.0"))
+        assertFalse("1.2.0-beta.1 vs 1.2.0 must NOT prompt (pre-release < stable)", UpdateChecker.isRemoteNewer("1.2.0-beta.1", "1.2.0"))
+        assertTrue("1.2.0 vs 1.2.0-beta.1 MUST prompt (stable > pre-release)", UpdateChecker.isRemoteNewer("1.2.0", "1.2.0-beta.1"))
+        assertTrue("1.2.0-beta.2 vs 1.2.0-beta.1 MUST prompt", UpdateChecker.isRemoteNewer("1.2.0-beta.2", "1.2.0-beta.1"))
+
+        // Exact real-world infinite loop scenario: v3.2.2 release tag shipping RyanDPI-Android-3.2.1.apk
+        val mismatchedTagJson = """
+        {
+          "tag_name": "v3.2.2",
+          "name": "RyanDPI v3.2.2",
+          "draft": false,
+          "prerelease": false,
+          "assets": [
+            {
+              "name": "RyanDPI-Android-3.2.1.apk",
+              "size": 8341834,
+              "browser_download_url": "https://github.com/CallMeRyanYT/RyanDPI/releases/download/v3.2.2/RyanDPI-Android-3.2.1.apk"
+            }
+          ]
+        }
+        """.trimIndent()
+        val noLoop = UpdateChecker.parseReleaseJson(mismatchedTagJson, "3.2.1")
+        assertTrue(noLoop.success)
+        assertFalse("Tag v3.2.2 with 3.2.1 APK must NOT trigger loop on installed 3.2.1!", noLoop.updateAvailable)
+
+        // Dismissed version guard
+        val dismissed = UpdateChecker.parseReleaseJson(sampleJson, "2.4.0", dismissedVersion = "3.0.0")
+        assertTrue(dismissed.success)
+        assertFalse("Dismissed version 3.0.0 must not re-prompt", dismissed.updateAvailable)
+    }
+
+    @Test
+    fun discordStunPacketBuilderAndValidatorWork() {
+        val req1200 = SelfTestEngine.buildStunBindingRequest(1200)
+        assertEquals(1200, req1200.size)
+        assertEquals(0x00.toByte(), req1200[0])
+        assertEquals(0x01.toByte(), req1200[1])
+        assertEquals(0x21.toByte(), req1200[4])
+        assertEquals(0x12.toByte(), req1200[5])
+
+        val fakeResp = req1200.copyOf(20)
+        fakeResp[0] = 0x01
+        fakeResp[1] = 0x01
+        assertTrue(SelfTestEngine.isValidStunReply(fakeResp, 20, req1200))
+        fakeResp[10] = (fakeResp[10].toInt() xor 0xFF).toByte()
+        assertFalse(SelfTestEngine.isValidStunReply(fakeResp, 20, req1200))
     }
 
     @Test
@@ -392,8 +458,10 @@ class RyanDpiAndroidTests {
         assertEquals(BypassProfile.RUSSIA_TSPU, ruPreset.bypassProfile)
         assertTrue(ruPreset.udpBypass)
         assertTrue(ruPreset.buildCiadpiArgList().contains("--fake-sni"))
-        assertTrue(ruPreset.buildCiadpiArgList().contains("-a"))
-        assertTrue(ruPreset.buildCiadpiArgList().contains("1"))
+        // With Screen Share Safe Mode disabled, -a 1 appears after --auto=none
+        val ruLegacyUdp = ruPreset.copy(discordScreenShareSafeMode = false).buildCiadpiArgList()
+        assertTrue(ruLegacyUdp.contains("-a"))
+        assertTrue(ruLegacyUdp.contains("1"))
 
         val brPreset = RyanDpiSettings().withRegionPreset(RegionPreset.BRAZIL)
         assertEquals(RegionPreset.BRAZIL, brPreset.region)

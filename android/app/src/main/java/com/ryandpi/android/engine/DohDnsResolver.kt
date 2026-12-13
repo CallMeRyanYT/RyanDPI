@@ -28,7 +28,8 @@ class DohDnsResolver(
 ) {
     companion object {
         private val DNS_MESSAGE_MEDIA_TYPE = "application/dns-message".toMediaType()
-        private const val MAX_CACHE_ENTRIES = 1024
+        private const val MAX_CACHE_ENTRIES = 512
+        private const val TRIMMED_CACHE_ENTRIES = 64
         private const val MIN_TTL_SEC = 30L
         private const val MAX_TTL_SEC = 3600L
         private const val OFFLINE_COOLDOWN_MS = 2500L
@@ -219,6 +220,21 @@ class DohDnsResolver(
         offlineCooldownUntilMs.set(0L)
         runCatching { directClient.connectionPool.evictAll() }
         runCatching { socksFallbackClient?.connectionPool?.evictAll() }
+    }
+
+    fun trimMemory(aggressive: Boolean) {
+        runCatching { directClient.connectionPool.evictAll() }
+        runCatching { socksFallbackClient?.connectionPool?.evictAll() }
+        synchronized(cacheLock) {
+            if (aggressive) {
+                cache.clear()
+            } else {
+                while (cache.size > TRIMMED_CACHE_ENTRIES) {
+                    val oldestKey = cache.entries.firstOrNull()?.key ?: break
+                    cache.remove(oldestKey)
+                }
+            }
+        }
     }
 
     fun close() {

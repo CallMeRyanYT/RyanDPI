@@ -1,3 +1,13 @@
+# User VPN profiles & secrets (NEVER commit personal WireGuard configs)
+*.conf
+profiles/
+**/profiles/
+vpn-settings.json
+runtime-profiles/
+
+# Downloaded official runtime binaries (fetched & SHA-256 verified via setup_deps.ps1)
+src/RyanDPI/Resources/singbox/sing-box.exe
+
 # Build outputs
 **/bin/
 **/obj/

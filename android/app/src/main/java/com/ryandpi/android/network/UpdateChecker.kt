@@ -2,7 +2,10 @@ package com.ryandpi.android.network
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import androidx.core.content.FileProvider
 import com.ryandpi.android.BuildConfig
 import com.ryandpi.android.engine.LogRepository
@@ -17,6 +20,46 @@ import java.net.URI
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+
+data class ParsedSemVer(
+    val major: Int,
+    val minor: Int,
+    val patch: Int,
+    val preRelease: String? = null
+) : Comparable<ParsedSemVer> {
+    override fun compareTo(other: ParsedSemVer): Int {
+        if (major != other.major) return major.compareTo(other.major)
+        if (minor != other.minor) return minor.compareTo(other.minor)
+        if (patch != other.patch) return patch.compareTo(other.patch)
+
+        val thisPre = !preRelease.isNullOrEmpty()
+        val otherPre = !other.preRelease.isNullOrEmpty()
+        if (!thisPre && !otherPre) return 0
+        if (!thisPre && otherPre) return 1
+        if (thisPre && !otherPre) return -1
+
+        val aParts = preRelease!!.split('.')
+        val bParts = other.preRelease!!.split('.')
+        val n = minOf(aParts.size, bParts.size)
+        for (i in 0 until n) {
+            val aNum = aParts[i].toIntOrNull()
+            val bNum = bParts[i].toIntOrNull()
+            when {
+                aNum != null && bNum != null -> if (aNum != bNum) return aNum.compareTo(bNum)
+                aNum != null -> return -1
+                bNum != null -> return 1
+                else -> {
+                    val c = aParts[i].compareTo(bParts[i])
+                    if (c != 0) return c
+                }
+            }
+        }
+        return aParts.size.compareTo(bParts.size)
+    }
+
+    override fun toString(): String =
+        if (preRelease.isNullOrEmpty()) "$major.$minor.$patch" else "$major.$minor.$patch-$preRelease"
+}
 
 data class AndroidUpdateInfo(
     val success: Boolean,
@@ -38,6 +81,13 @@ object UpdateChecker {
     const val LATEST_RELEASE_API_URL = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
     const val RELEASES_PAGE_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases"
 
+    private const val PREFS_UPDATE = "ryanprivacy_updater"
+    private const val KEY_DISMISSED_VERSION = "dismissed_update_version"
+
+    private val ASSET_VERSION_REGEX = Regex(
+        """(?:^|[-_vV])(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?=\.apk$|[-_.])"""
+    )
+
     private val TRUSTED_HOSTS = setOf(
         "github.com",
         "objects.githubusercontent.com",
@@ -53,39 +103,58 @@ object UpdateChecker {
             .build()
     }
 
-    suspend fun checkForUpdate(currentVersion: String = BuildConfig.VERSION_NAME): AndroidUpdateInfo =
-        withContext(Dispatchers.IO) {
-            try {
-                val req = Request.Builder()
-                    .url(LATEST_RELEASE_API_URL)
-                    .header("Accept", "application/vnd.github+json")
-                    .header("X-GitHub-Api-Version", "2022-11-28")
-                    .header("User-Agent", "RyanDPI-Android/$currentVersion")
-                    .build()
+    fun getDismissedVersion(context: Context): String {
+        return context.getSharedPreferences(PREFS_UPDATE, Context.MODE_PRIVATE)
+            .getString(KEY_DISMISSED_VERSION, "")
+            .orEmpty()
+    }
 
-                httpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        return@withContext AndroidUpdateInfo(
-                            success = false,
-                            updateAvailable = false,
-                            currentVersion = currentVersion,
-                            errorMessage = "GitHub API returned HTTP ${resp.code}"
-                        )
-                    }
-                    val body = resp.body?.string().orEmpty()
-                    parseReleaseJson(body, currentVersion)
+    fun setDismissedVersion(context: Context, version: String) {
+        context.getSharedPreferences(PREFS_UPDATE, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_DISMISSED_VERSION, version.trim())
+            .apply()
+    }
+
+    suspend fun checkForUpdate(
+        currentVersion: String = BuildConfig.VERSION_NAME,
+        dismissedVersion: String? = null
+    ): AndroidUpdateInfo = withContext(Dispatchers.IO) {
+        try {
+            val req = Request.Builder()
+                .url(LATEST_RELEASE_API_URL)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .header("User-Agent", "RyanPrivacy-Android/$currentVersion")
+                .build()
+
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@withContext AndroidUpdateInfo(
+                        success = false,
+                        updateAvailable = false,
+                        currentVersion = currentVersion,
+                        errorMessage = "GitHub API returned HTTP ${resp.code}"
+                    )
                 }
-            } catch (e: Exception) {
-                AndroidUpdateInfo(
-                    success = false,
-                    updateAvailable = false,
-                    currentVersion = currentVersion,
-                    errorMessage = e.message ?: "Update check failed"
-                )
+                val body = resp.body?.string().orEmpty()
+                parseReleaseJson(body, currentVersion, dismissedVersion)
             }
+        } catch (e: Exception) {
+            AndroidUpdateInfo(
+                success = false,
+                updateAvailable = false,
+                currentVersion = currentVersion,
+                errorMessage = e.message ?: "Update check failed"
+            )
         }
+    }
 
-    fun parseReleaseJson(json: String, currentVersion: String): AndroidUpdateInfo {
+    fun parseReleaseJson(
+        json: String,
+        currentVersion: String,
+        dismissedVersion: String? = null
+    ): AndroidUpdateInfo {
         return try {
             val root = JSONObject(json)
             val tagName = root.optString("tag_name", "").trim()
@@ -96,19 +165,20 @@ object UpdateChecker {
                 return AndroidUpdateInfo(true, false, currentVersion)
             }
 
-            val latestClean = cleanVersion(tagName)
+            val tagSemVer = parseSemVer(tagName)
                 ?: return AndroidUpdateInfo(false, false, currentVersion, errorMessage = "Invalid version tag: $tagName")
-            val currentClean = cleanVersion(currentVersion) ?: "0.0.0"
+            val currentSemVer = parseSemVer(currentVersion) ?: ParsedSemVer(0, 0, 0)
 
-            val releaseName = root.optString("name", "").ifBlank { "RyanDPI v$latestClean" }
+            val releaseName = root.optString("name", "").ifBlank { "RyanPrivacy v$tagSemVer" }
             val releaseUrl = root.optString("html_url", RELEASES_PAGE_URL).ifBlank { RELEASES_PAGE_URL }
 
-            if (compareVersions(latestClean, currentClean) <= 0) {
+            // Strict SemVer > check (NEVER !=)
+            if (tagSemVer <= currentSemVer) {
                 return AndroidUpdateInfo(
                     success = true,
                     updateAvailable = false,
-                    currentVersion = currentClean,
-                    latestVersion = latestClean,
+                    currentVersion = currentSemVer.toString(),
+                    latestVersion = tagSemVer.toString(),
                     releaseName = releaseName,
                     releaseUrl = releaseUrl
                 )
@@ -122,6 +192,7 @@ object UpdateChecker {
 
             if (assets != null) {
                 var fallbackApkIdx = -1
+                var legacyApkIdx = -1
                 var preferredApkIdx = -1
                 for (i in 0 until assets.length()) {
                     val item = assets.optJSONObject(i) ?: continue
@@ -130,15 +201,22 @@ object UpdateChecker {
                     if (!name.lowercase(Locale.ROOT).endsWith(".apk")) continue
                     if (!isTrustedGitHubUrl(url)) continue
                     if (fallbackApkIdx == -1) fallbackApkIdx = i
-                    if (name.contains("Android", ignoreCase = true) || name.contains("RyanDPI", ignoreCase = true)) {
+                    if (name.contains("RyanPrivacy", ignoreCase = true) && name.contains("Android", ignoreCase = true)) {
                         preferredApkIdx = i
                         break
                     }
+                    if (legacyApkIdx == -1 && (name.contains("Android", ignoreCase = true) || name.contains("RyanDPI", ignoreCase = true))) {
+                        legacyApkIdx = i
+                    }
                 }
-                val idx = if (preferredApkIdx >= 0) preferredApkIdx else fallbackApkIdx
+                val idx = when {
+                    preferredApkIdx >= 0 -> preferredApkIdx
+                    legacyApkIdx >= 0 -> legacyApkIdx
+                    else -> fallbackApkIdx
+                }
                 if (idx >= 0) {
                     val asset = assets.getJSONObject(idx)
-                    chosenName = asset.optString("name", "RyanDPI-Android-$latestClean.apk")
+                    chosenName = asset.optString("name", "RyanPrivacy-Android-$tagSemVer.apk")
                     chosenUrl = asset.optString("browser_download_url", "")
                     chosenSize = asset.optLong("size", 0L)
                     chosenSha256 = parseSha256Digest(asset.optString("digest", ""))
@@ -149,19 +227,52 @@ object UpdateChecker {
                 return AndroidUpdateInfo(
                     success = false,
                     updateAvailable = false,
-                    currentVersion = currentClean,
-                    latestVersion = latestClean,
+                    currentVersion = currentSemVer.toString(),
+                    latestVersion = tagSemVer.toString(),
                     releaseName = releaseName,
                     releaseUrl = releaseUrl,
                     errorMessage = "No Android APK found in release $tagName."
                 )
             }
 
+            // INFINITE-LOOP KILLER: If the release tag was bumped for desktop-only (e.g. v3.2.2)
+            // while shipping an older Android APK (e.g. RyanDPI-Android-3.2.1.apk), compare the
+            // APK asset's own version so Android NEVER loops installing the same APK forever!
+            val assetSemVer = extractVersionFromAssetName(chosenName)
+            val effectiveSemVer = if (assetSemVer != null && assetSemVer < tagSemVer) assetSemVer else tagSemVer
+            if (effectiveSemVer <= currentSemVer) {
+                return AndroidUpdateInfo(
+                    success = true,
+                    updateAvailable = false,
+                    currentVersion = currentSemVer.toString(),
+                    latestVersion = effectiveSemVer.toString(),
+                    releaseName = releaseName,
+                    releaseUrl = releaseUrl,
+                    assetName = chosenName
+                )
+            }
+
+            // Respect user-dismissed version during automatic startup checks
+            if (!dismissedVersion.isNullOrBlank()) {
+                val dismissedSv = parseSemVer(dismissedVersion)
+                if (dismissedSv != null && effectiveSemVer <= dismissedSv) {
+                    return AndroidUpdateInfo(
+                        success = true,
+                        updateAvailable = false,
+                        currentVersion = currentSemVer.toString(),
+                        latestVersion = effectiveSemVer.toString(),
+                        releaseName = releaseName,
+                        releaseUrl = releaseUrl,
+                        assetName = chosenName
+                    )
+                }
+            }
+
             AndroidUpdateInfo(
                 success = true,
                 updateAvailable = true,
-                currentVersion = currentClean,
-                latestVersion = latestClean,
+                currentVersion = currentSemVer.toString(),
+                latestVersion = effectiveSemVer.toString(),
                 releaseName = releaseName,
                 releaseUrl = releaseUrl,
                 assetName = chosenName,
@@ -184,17 +295,17 @@ object UpdateChecker {
         }
 
         val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-        // Clean old cached APKs
+        // ALWAYS purge stale cached APKs and .part files before downloading
         updatesDir.listFiles()?.forEach { runCatching { it.delete() } }
 
-        val safeName = File(update.assetName.ifBlank { "RyanDPI-Android-${update.latestVersion}.apk" }).name
+        val safeName = File(update.assetName.ifBlank { "RyanPrivacy-Android-${update.latestVersion}.apk" }).name
         val partFile = File(updatesDir, "$safeName.part")
         val finalFile = File(updatesDir, safeName)
 
         try {
             val req = Request.Builder()
                 .url(update.downloadUrl)
-                .header("User-Agent", "RyanDPI-Android/${BuildConfig.VERSION_NAME}")
+                .header("User-Agent", "RyanPrivacy-Android/${BuildConfig.VERSION_NAME}")
                 .build()
 
             httpClient.newCall(req).execute().use { resp ->
@@ -241,7 +352,6 @@ object UpdateChecker {
                     return@withContext Result.failure(IllegalStateException("Downloaded APK size mismatch"))
                 }
 
-                // Verify APK ZIP magic header ('P','K')
                 val magic = ByteArray(2)
                 partFile.inputStream().use { it.read(magic) }
                 if (magic[0] != 0x50.toByte() || magic[1] != 0x4B.toByte()) {
@@ -249,7 +359,6 @@ object UpdateChecker {
                     return@withContext Result.failure(IllegalStateException("Downloaded file is not a valid APK"))
                 }
 
-                // Verify SHA-256 checksum when provided by GitHub API
                 val expectedHash = update.expectedSha256
                 if (!expectedHash.isNullOrBlank()) {
                     val actualHash = digest.digest().joinToString("") { "%02x".format(it) }
@@ -265,12 +374,49 @@ object UpdateChecker {
                     partFile.copyTo(finalFile, overwrite = true)
                     partFile.delete()
                 }
+
+                // Pre-install APK manifest check: refuse to re-install same or older APK!
+                val archiveCheck = verifyDownloadedApkIsNewer(context, finalFile)
+                if (archiveCheck.isFailure) {
+                    runCatching { finalFile.delete() }
+                    return@withContext Result.failure(archiveCheck.exceptionOrNull()!!)
+                }
+
                 onProgress(100)
                 Result.success(finalFile)
             }
         } catch (e: Exception) {
             runCatching { partFile.delete() }
             Result.failure(e)
+        }
+    }
+
+    private fun verifyDownloadedApkIsNewer(context: Context, apkFile: File): Result<Unit> {
+        return runCatching {
+            val pm = context.packageManager
+            val info: PackageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageArchiveInfo(apkFile.absolutePath, 0)
+            } ?: return Result.failure(IllegalStateException("Downloaded APK could not be parsed by PackageManager."))
+
+            val apkVerName = info.versionName.orEmpty()
+            val apkVerCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode else {
+                @Suppress("DEPRECATION")
+                info.versionCode.toLong()
+            }
+
+            val isNewerBySemVer = isRemoteNewer(apkVerName, BuildConfig.VERSION_NAME)
+            val isNewerByCode = apkVerCode > BuildConfig.VERSION_CODE.toLong()
+
+            if (!isNewerBySemVer && !isNewerByCode) {
+                return Result.failure(
+                    IllegalStateException(
+                        "Downloaded APK (v$apkVerName / code $apkVerCode) is not newer than installed v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})."
+                    )
+                )
+            }
         }
     }
 
@@ -307,28 +453,54 @@ object UpdateChecker {
         return cleaned.lowercase(Locale.ROOT)
     }
 
-    fun cleanVersion(raw: String?): String? {
+    fun parseSemVer(raw: String?): ParsedSemVer? {
         if (raw.isNullOrBlank()) return null
-        var s = raw.trim().removePrefix("v").removePrefix("V")
-        val cut = s.indexOfAny(charArrayOf('-', '+'))
-        if (cut > 0) s = s.substring(0, cut)
+        var s = raw.trim()
+        if (s.startsWith("v", ignoreCase = true)) {
+            s = s.substring(1).trim()
+        }
+        // Strip SemVer build metadata (+...)
+        val plusIdx = s.indexOf('+')
+        if (plusIdx >= 0) {
+            s = s.substring(0, plusIdx)
+        }
+
+        var preRelease: String? = null
+        val dashIdx = s.indexOf('-')
+        if (dashIdx >= 0) {
+            preRelease = s.substring(dashIdx + 1).trim()
+            if (preRelease.isEmpty()) return null
+            s = s.substring(0, dashIdx)
+        }
+
         val parts = s.split('.')
         if (parts.isEmpty() || parts.size > 4) return null
-        if (parts.any { it.toIntOrNull() == null }) return null
-        return when (parts.size) {
-            1 -> "${parts[0]}.0.0"
-            2 -> "${parts[0]}.${parts[1]}.0"
-            else -> "${parts[0]}.${parts[1]}.${parts[2]}"
-        }
+        val nums = parts.map { it.toIntOrNull() ?: return null }
+        if (nums.any { it < 0 }) return null
+
+        val major = nums[0]
+        val minor = nums.getOrElse(1) { 0 }
+        val patch = nums.getOrElse(2) { 0 }
+        return ParsedSemVer(major, minor, patch, preRelease)
     }
 
+    fun extractVersionFromAssetName(assetName: String?): ParsedSemVer? {
+        if (assetName.isNullOrBlank()) return null
+        val match = ASSET_VERSION_REGEX.find(assetName.trim()) ?: return null
+        return parseSemVer(match.groupValues[1])
+    }
+
+    fun cleanVersion(raw: String?): String? = parseSemVer(raw)?.toString()
+
     fun compareVersions(a: String, b: String): Int {
-        val pa = (cleanVersion(a) ?: "0.0.0").split('.').map { it.toInt() }
-        val pb = (cleanVersion(b) ?: "0.0.0").split('.').map { it.toInt() }
-        for (i in 0 until 3) {
-            val diff = pa[i] - pb[i]
-            if (diff != 0) return diff
-        }
-        return 0
+        val pa = parseSemVer(a) ?: ParsedSemVer(0, 0, 0)
+        val pb = parseSemVer(b) ?: ParsedSemVer(0, 0, 0)
+        return pa.compareTo(pb)
+    }
+
+    fun isRemoteNewer(remoteVersion: String?, installedVersion: String?): Boolean {
+        val r = parseSemVer(remoteVersion) ?: return false
+        val i = parseSemVer(installedVersion) ?: return false
+        return r > i
     }
 }

@@ -113,12 +113,22 @@ namespace RyanDPI.Models
         public string CustomStrategyArgs { get; set; } = AutoUniversalStrategy;
         public bool BypassLan { get; set; } = true;
         public bool TunnelUdp { get; set; } = false;
+        public bool VmVpnHarmonyMode { get; set; } = true;
+        public bool DiscordScreenShareSafeMode { get; set; } = true;
+        public string DismissedUpdateVersion { get; set; } = string.Empty;
         public List<string> ExcludedApps { get; set; } = new();
 
-        public static string SettingsDirectory =>
+        public static string RyanPrivacyDataDirectory =>
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "RyanPrivacy");
+
+        public static string LegacySettingsDirectory =>
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RyanDPI");
 
-        public static string SettingsFilePath => Path.Combine(SettingsDirectory, "settings.json");
+        public static string SettingsDirectory => RyanPrivacyDataDirectory;
+
+        public static string SettingsFilePath => Path.Combine(SettingsDirectory, "dpi-settings.json");
+
+        public static string LegacySettingsFilePath => Path.Combine(LegacySettingsDirectory, "settings.json");
 
         public bool UsesBuiltInUsqueService =>
             Region == RegionPreset.Brazil && BrazilTunnel == BrazilTunnelMode.BuiltInWarpMasque;
@@ -185,9 +195,10 @@ namespace RyanDPI.Models
                 rawStrategy.Replace("\r", " ").Replace("\n", " ")
                     .Split(' ', StringSplitOptions.RemoveEmptyEntries));
 
-            // Attach UDP fake (-a 1) to the general (--auto=none) group so Discord Voice UDP actually matches
-            // instead of being trapped inside Group 0 (--hosts :googlevideo.com)!
-            if (TunnelUdp && !sanitized.Contains(" -a ") && !sanitized.StartsWith("-a "))
+            // Attach UDP fake (-a 1) ONLY when TunnelUdp is ON AND DiscordScreenShareSafeMode is OFF!
+            // In Discord Screen Share Safe Mode (default ON), we never inject corrupted UDP fake packets into
+            // WebRTC Go Live video streams (UDP 50000-65535), preventing outgoing/incoming black screens!
+            if (TunnelUdp && !DiscordScreenShareSafeMode && !sanitized.Contains(" -a ") && !sanitized.StartsWith("-a "))
             {
                 const string autoNoneToken = "--auto=none ";
                 int idx = sanitized.IndexOf(autoNoneToken, StringComparison.Ordinal);
@@ -227,9 +238,21 @@ namespace RyanDPI.Models
         {
             try
             {
+                string? sourcePath = null;
+                bool migratedFromLegacy = false;
                 if (File.Exists(SettingsFilePath))
                 {
-                    var json = File.ReadAllText(SettingsFilePath);
+                    sourcePath = SettingsFilePath;
+                }
+                else if (File.Exists(LegacySettingsFilePath))
+                {
+                    sourcePath = LegacySettingsFilePath;
+                    migratedFromLegacy = true;
+                }
+
+                if (sourcePath != null)
+                {
+                    var json = File.ReadAllText(sourcePath);
                     var loaded = JsonSerializer.Deserialize<RyanDpiSettings>(json);
                     if (loaded != null)
                     {
@@ -238,9 +261,15 @@ namespace RyanDPI.Models
                         loaded.CustomSocksEndpoint ??= string.Empty;
                         loaded.CustomSocksUsername ??= string.Empty;
                         loaded.CustomSocksPassword ??= string.Empty;
+                        loaded.DismissedUpdateVersion ??= string.Empty;
                         if (string.IsNullOrWhiteSpace(loaded.CustomStrategyArgs))
                         {
                             loaded.CustomStrategyArgs = AutoUniversalStrategy;
+                        }
+                        if (migratedFromLegacy)
+                        {
+                            // Preserve backward compatibility safely by copying legacy RyanDPI settings into %APPDATA%\RyanPrivacy
+                            loaded.Save();
                         }
                         return loaded;
                     }
