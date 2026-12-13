@@ -575,7 +575,6 @@ namespace RyanDPI
             UpdateThemeIcon();
 
             // Re-apply semantic brushes from the newly loaded dictionary
-            ApplyActiveTabChromeTheme(NavVpn.IsChecked == true);
             if (_currentStatus != null)
             {
                 RenderStatus(_currentStatus);
@@ -600,102 +599,10 @@ namespace RyanDPI
         {
             if (PageHome == null || PageVpn == null || PageSettings == null || PageTools == null) return;
 
-            bool isVpn = NavVpn.IsChecked == true;
             PageHome.Visibility = NavHome.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
-            PageVpn.Visibility = isVpn ? Visibility.Visible : Visibility.Collapsed;
+            PageVpn.Visibility = NavVpn.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             PageSettings.Visibility = NavSettings.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             PageTools.Visibility = NavTools.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
-
-            ApplyActiveTabChromeTheme(isVpn);
-        }
-
-        /// <summary>
-        /// Transforms the entire app chrome (window canvas, outer border, top-left RP logo,
-        /// brand badge, nav bar, and header buttons) to Electric Purple on the RyanVPN tab,
-        /// and clean Monochrome Black & White on RyanDPI / Settings / Diagnostics.
-        /// </summary>
-        private void ApplyActiveTabChromeTheme(bool isVpn)
-        {
-            if (RootWindowBorder == null || BrandLogoOuter == null || NavBarBorder == null) return;
-
-            if (isVpn)
-            {
-                var vpnCanvas = (Brush)FindResource("VpnCanvasBgBrush");
-                var vpnWinBorder = (Brush)FindResource("VpnWindowBorderBrush");
-                var vpnCard = (Brush)FindResource("VpnCardBgBrush");
-                var vpnCardAlt = (Brush)FindResource("VpnCardAltBgBrush");
-                var vpnSubtle = (Brush)FindResource("VpnBorderSubtleBrush");
-                var vpnLight = (Brush)FindResource("VpnAccentLightBrush");
-
-                Background = vpnCanvas;
-                RootWindowBorder.Background = vpnCanvas;
-                RootWindowBorder.BorderBrush = vpnWinBorder;
-
-                // Top-left RyanPrivacy (RP) shield logo -> Electric Purple!
-                BrandLogoOuter.Background = new SolidColorBrush(Color.FromRgb(12, 6, 24));
-                BrandLogoOuter.BorderBrush = new SolidColorBrush(Color.FromRgb(192, 132, 252)); // #C084FC
-                BrandLogoGlow.Color = Color.FromRgb(168, 85, 247); // #A855F7
-                BrandLogoGlow.Opacity = 0.65;
-                BrandLogoShieldOuter.Fill = new SolidColorBrush(Color.FromRgb(18, 8, 36));
-                BrandLogoShieldOuter.Stroke = new SolidColorBrush(Color.FromRgb(192, 132, 252));
-                BrandLogoShieldInner.Stroke = new SolidColorBrush(Color.FromArgb(150, 168, 85, 247));
-                BrandLogoText.Foreground = new SolidColorBrush(Color.FromRgb(233, 213, 255)); // #E9D5FF
-                BrandLogoBar.Background = new SolidColorBrush(Color.FromRgb(168, 85, 247));
-
-                TxtBrandTitle.Foreground = new SolidColorBrush(_settings.IsDarkTheme
-                    ? Color.FromRgb(243, 232, 255)
-                    : Color.FromRgb(59, 7, 100));
-                BrandBadgeBorder.Background = vpnCardAlt;
-                BrandBadgeBorder.BorderBrush = vpnSubtle;
-                TxtBrandBadge.Foreground = vpnLight;
-
-                NavBarBorder.Background = vpnCard;
-                NavBarBorder.BorderBrush = vpnSubtle;
-
-                BtnRegionPicker.Background = vpnCardAlt;
-                BtnRegionPicker.BorderBrush = vpnSubtle;
-                BtnLanguageToggle.Background = vpnCardAlt;
-                BtnLanguageToggle.BorderBrush = vpnSubtle;
-                BtnLanguageToggle.Foreground = vpnLight;
-            }
-            else
-            {
-                var bgCanvas = (Brush)FindResource("BgCanvasBrush");
-                var bgCard = (Brush)FindResource("BgCardBrush");
-                var bgCardAlt = (Brush)FindResource("BgCardAltBrush");
-                var borderSubtle = (Brush)FindResource("BorderSubtleBrush");
-                var accent = (Brush)FindResource("AccentCyanBrush");
-                var textPrimary = (Brush)FindResource("TextPrimaryBrush");
-
-                Background = bgCanvas;
-                RootWindowBorder.Background = bgCanvas;
-                RootWindowBorder.BorderBrush = borderSubtle;
-
-                // Top-left RyanPrivacy (RP) shield logo -> Pure Monochrome Black & White!
-                BrandLogoOuter.Background = new SolidColorBrush(Color.FromRgb(5, 5, 7));
-                BrandLogoOuter.BorderBrush = new SolidColorBrush(Color.FromArgb(217, 255, 255, 255));
-                BrandLogoGlow.Color = Colors.White;
-                BrandLogoGlow.Opacity = 0.30;
-                BrandLogoShieldOuter.Fill = new SolidColorBrush(Color.FromRgb(8, 8, 10));
-                BrandLogoShieldOuter.Stroke = Brushes.White;
-                BrandLogoShieldInner.Stroke = new SolidColorBrush(Color.FromArgb(153, 255, 255, 255));
-                BrandLogoText.Foreground = Brushes.White;
-                BrandLogoBar.Background = Brushes.White;
-
-                TxtBrandTitle.Foreground = textPrimary;
-                BrandBadgeBorder.Background = bgCardAlt;
-                BrandBadgeBorder.BorderBrush = borderSubtle;
-                TxtBrandBadge.Foreground = accent;
-
-                NavBarBorder.Background = bgCard;
-                NavBarBorder.BorderBrush = borderSubtle;
-
-                BtnRegionPicker.Background = bgCardAlt;
-                BtnRegionPicker.BorderBrush = borderSubtle;
-                BtnLanguageToggle.Background = bgCardAlt;
-                BtnLanguageToggle.BorderBrush = borderSubtle;
-                BtnLanguageToggle.Foreground = accent;
-            }
         }
 
         #endregion
@@ -732,6 +639,7 @@ namespace RyanDPI
                 StatusOrbOuter.Background = successBg;
                 StatusOrbOuter.BorderBrush = successBrush;
                 StatusShieldPath.Stroke = successBrush;
+                StatusShieldInnerPath.Stroke = new SolidColorBrush(Color.FromArgb(130, 0, 230, 118));
                 StatusShieldText.Foreground = successBrush;
                 StatusShieldGlow.Color = (Color)FindResource("SuccessColor");
 
@@ -750,6 +658,7 @@ namespace RyanDPI
                 StatusOrbOuter.Background = warnBg;
                 StatusOrbOuter.BorderBrush = warnBrush;
                 StatusShieldPath.Stroke = warnBrush;
+                StatusShieldInnerPath.Stroke = new SolidColorBrush(Color.FromArgb(130, 255, 176, 32));
                 StatusShieldText.Foreground = warnBrush;
                 StatusShieldGlow.Color = (Color)FindResource("WarningColor");
 
@@ -772,8 +681,10 @@ namespace RyanDPI
                     : cardAltBrush;
                 StatusOrbOuter.BorderBrush = accentBrush;
                 StatusShieldPath.Stroke = accentBrush;
+                var standbyCol = (Color)FindResource("AccentCyanColor");
+                StatusShieldInnerPath.Stroke = new SolidColorBrush(Color.FromArgb(136, standbyCol.R, standbyCol.G, standbyCol.B));
                 StatusShieldText.Foreground = accentBrush;
-                StatusShieldGlow.Color = (Color)FindResource("AccentCyanColor");
+                StatusShieldGlow.Color = standbyCol;
 
                 TxtStatusHeadline.Text = LocalizationService.T("Status_ReadyHeadline");
                 TxtStatusSubtitle.Text = status.HasLegacyServices

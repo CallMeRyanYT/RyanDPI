@@ -68,37 +68,4 @@
         <GradientStop Color="#059669" Offset="1"/>
     </LinearGradientBrush>
 
-    <!-- RyanVPN Full-App Electric Purple Theme Palette (Light Mode) -->
-    <Color x:Key="VpnCanvasBgColor">#F5F0FF</Color>
-    <Color x:Key="VpnWindowBorderColor">#C4B5FD</Color>
-    <Color x:Key="VpnAccentColor">#7C3AED</Color>
-    <Color x:Key="VpnAccentLightColor">#9333EA</Color>
-    <Color x:Key="VpnAccentDeepColor">#5B21B6</Color>
-    <Color x:Key="VpnCardBgColor">#FFFFFF</Color>
-    <Color x:Key="VpnCardAltBgColor">#F3ECFF</Color>
-    <Color x:Key="VpnInputBgColor">#EFE7FF</Color>
-    <Color x:Key="VpnBorderSubtleColor">#DDD6FE</Color>
-    <Color x:Key="VpnBorderHoverColor">#7C3AED</Color>
-
-    <SolidColorBrush x:Key="VpnCanvasBgBrush" Color="{StaticResource VpnCanvasBgColor}"/>
-    <SolidColorBrush x:Key="VpnWindowBorderBrush" Color="{StaticResource VpnWindowBorderColor}"/>
-    <SolidColorBrush x:Key="VpnAccentBrush" Color="{StaticResource VpnAccentColor}"/>
-    <SolidColorBrush x:Key="VpnAccentLightBrush" Color="{StaticResource VpnAccentLightColor}"/>
-    <SolidColorBrush x:Key="VpnAccentDeepBrush" Color="{StaticResource VpnAccentDeepColor}"/>
-    <SolidColorBrush x:Key="VpnCardBgBrush" Color="{StaticResource VpnCardBgColor}"/>
-    <SolidColorBrush x:Key="VpnCardAltBgBrush" Color="{StaticResource VpnCardAltBgColor}"/>
-    <SolidColorBrush x:Key="VpnInputBgBrush" Color="{StaticResource VpnInputBgColor}"/>
-    <SolidColorBrush x:Key="VpnBorderSubtleBrush" Color="{StaticResource VpnBorderSubtleColor}"/>
-    <SolidColorBrush x:Key="VpnBorderHoverBrush" Color="{StaticResource VpnBorderHoverColor}"/>
-
-    <LinearGradientBrush x:Key="VpnGradientBrush" StartPoint="0,0" EndPoint="1,1">
-        <GradientStop Color="#9333EA" Offset="0"/>
-        <GradientStop Color="#6D28D9" Offset="1"/>
-    </LinearGradientBrush>
-
-    <LinearGradientBrush x:Key="VpnGradientHoverBrush" StartPoint="0,0" EndPoint="1,1">
-        <GradientStop Color="#A855F7" Offset="0"/>
-        <GradientStop Color="#7C3AED" Offset="1"/>
-    </LinearGradientBrush>
-
 </ResourceDictionary>
