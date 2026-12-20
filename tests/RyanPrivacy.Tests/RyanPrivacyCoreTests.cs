@@ -164,11 +164,19 @@ namespace RyanPrivacy.Tests
         [Fact]
         public void StandbyFailover_SwitchesGracefullyOnLatencySpike()
         {
-            var sm = new StandbyFailoverStateMachine { LatencyThresholdMs = 250 };
+            var sm = new StandbyFailoverStateMachine { LatencyThresholdMs = 1500, SlowProbesThreshold = 3 };
             var t0 = DateTime.UtcNow;
 
-            Assert.Equal(FailoverAction.None, sm.EvaluateActiveProbe(true, 320, 1, t0).Action);
-            var spike = sm.EvaluateActiveProbe(true, 340, 1, t0.AddSeconds(15));
+            // Normal 324ms cold HTTPS probe over cross-Europe WireGuard MUST NOT trigger failover!
+            Assert.Equal(FailoverAction.None, sm.EvaluateActiveProbe(true, 324, 1, t0).Action);
+            Assert.Equal(FailoverAction.None, sm.EvaluateActiveProbe(true, 380, 1, t0.AddSeconds(20)).Action);
+            Assert.Equal(FailoverAction.None, sm.EvaluateActiveProbe(true, 410, 1, t0.AddSeconds(40)).Action);
+            Assert.False(sm.IsOnBackup);
+
+            // Sustained severe latency (>1500ms x3) switches gracefully
+            Assert.Equal(FailoverAction.None, sm.EvaluateActiveProbe(true, 1800, 1, t0.AddSeconds(60)).Action);
+            Assert.Equal(FailoverAction.None, sm.EvaluateActiveProbe(true, 1900, 1, t0.AddSeconds(80)).Action);
+            var spike = sm.EvaluateActiveProbe(true, 2100, 1, t0.AddSeconds(100));
             Assert.Equal(FailoverAction.SwitchToBackup, spike.Action);
             Assert.False(spike.ImmediateCutover);
         }
@@ -239,8 +247,9 @@ namespace RyanPrivacy.Tests
                 Mode = VpnTunnelMode.SplitTunnel,
                 AllowLanClients = true,
                 LanProxyPort = 25344,
+                LanAllowedClientIp = "192.168.43.1",
                 Ipv6LeakProtection = true,
-                Mtu = 1380,
+                Mtu = 1280,
                 SplitTunnelApps = DiscordCompatibilityService.BuildSingBoxDiscordProcessNames()
             };
 
@@ -248,12 +257,16 @@ namespace RyanPrivacy.Tests
             {
                 SingBoxConfigBuilder.BuildTunConfigJson(vpnSettings, profile, primaryCfg,
                     new List<(string, ParsedWireGuardConfig)> { ("wg-primary", primaryCfg), ("wg-backup-1", backupCfg) },
-                    19090, "secret1"),
-                SingBoxConfigBuilder.BuildSmartBridgeVmProxyJson(25344, "192.168.1.50", 25344, 19091, "secret2"),
-                SingBoxConfigBuilder.BuildSmartBridgeLocalWgJson(25344, primaryCfg, 1380, 19091, "secret3"),
+                    19090, "secret1", lanBindIpv4: "192.168.43.128"),
+                SingBoxConfigBuilder.BuildSmartBridgeVmProxyJson(25344, "192.168.43.128", 25344, 19091, "secret2"),
+                SingBoxConfigBuilder.BuildSmartBridgeLocalWgJson(25344, primaryCfg, 1280, 19091, "secret3"),
                 SingBoxConfigBuilder.BuildSmartBridgeFailClosedJson(25344, 19091, "secret4")
             };
 
+            // Verify LAN share binds strictly to RFC1918 VM IP (never 127.0.0.1) and uses MTU 1280 + Keepalive 25
+            Assert.Contains("\"listen\": \"192.168.43.128\"", configsToVerify[0]);
+            Assert.Contains("\"mtu\": 1280", configsToVerify[0]);
+            Assert.Contains("\"persistent_keepalive_interval\": 25", configsToVerify[0]);
             // Verify VM Proxy bridge config has ZERO wireguard endpoints (1-device safety)
             Assert.DoesNotContain("\"wireguard\"", configsToVerify[1]);
             // Verify Fail-Closed bridge config routes inbound to "reject" (never direct!)
@@ -405,6 +418,115 @@ namespace RyanPrivacy.Tests
             // Rate-limit web redirect URL tag extractor
             Assert.Equal("v4.1.1", AutoUpdateService.ExtractTagFromReleaseUrl("https://github.com/CallMeRyanYT/RyanDPI/releases/tag/v4.1.1"));
             Assert.Null(AutoUpdateService.ExtractTagFromReleaseUrl("https://github.com/CallMeRyanYT/RyanDPI/releases"));
+        }
+
+        // ==================== HARDENING: ROBLOX TLS FAILOVER, LAN GATE, BACKOFF, FIREWALL DIFF & MODE C ====================
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData("")]
+        [InlineData("127.0.0.1")]
+        [InlineData("169.254.70.16")]
+        [InlineData("172.19.0.1")]
+        [InlineData("0.0.0.0")]
+        [InlineData("8.8.8.8")]
+        public void SingBoxConfigBuilder_RejectsNonRfc1918OrLoopbackLanBindIp(string? badIp)
+        {
+            var cfg = new ParsedWireGuardConfig
+            {
+                PrivateKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                PublicKey = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+                Addresses = new List<string> { "10.2.0.2/32" },
+                DnsServers = new List<string> { "10.2.0.1" },
+                AllowedIps = new List<string> { "0.0.0.0/0" },
+                EndpointHost = "203.0.113.10",
+                EndpointPort = 51820,
+                PersistentKeepalive = null // Missing keepalive must default to 25!
+            };
+            var prof = new VpnProfileRecord { Id = "nl_primary", DisplayName = "NL Primary" };
+            var settings = new VpnSettingsModel { AllowLanClients = true, LanProxyPort = 25344 };
+
+            Assert.Throws<InvalidOperationException>(() =>
+                SingBoxConfigBuilder.BuildTunConfigJson(settings, prof, cfg, null, 19090, "sec", lanBindIpv4: badIp));
+
+            // Valid VMware NAT RFC1918 IP succeeds and injects default MTU=1280 + Keepalive=25
+            var okJson = SingBoxConfigBuilder.BuildTunConfigJson(settings, prof, cfg, null, 19090, "sec", lanBindIpv4: "192.168.43.128");
+            Assert.Contains("\"listen\": \"192.168.43.128\"", okJson);
+            Assert.Contains("\"mtu\": 1280", okJson);
+            Assert.Contains("\"persistent_keepalive_interval\": 25", okJson);
+        }
+
+        [Fact]
+        public void StandbyFailover_RobloxTlsGuard_ReturnsToWorkingPrimary_AndSkipsBlockedBackup()
+        {
+            var sm = new StandbyFailoverStateMachine { LatencyThresholdMs = 250, RobloxFailedProbesThreshold = 2 };
+            var t0 = new DateTime(2026, 12, 20, 0, 0, 0, DateTimeKind.Utc);
+            var backups = new[] { "vm_nl_bak" };
+
+            // Suppose we are currently on Backup (e.g., NL-FREE#49) where general connectivity works but Roblox TLS resets
+            sm.MarkManualBackupSwitch(0, t0);
+            Assert.Equal(FailoverAction.None, sm.EvaluateRobloxTlsProbe(true, false, "vm_nl", "vm_nl_bak", backups, t0.AddSeconds(20)).Action);
+
+            // 2nd consecutive Roblox TLS failure marks vm_nl_bak Roblox-blocked and returns to Primary (vm_nl)
+            var backToPrimary = sm.EvaluateRobloxTlsProbe(true, false, "vm_nl", "vm_nl_bak", backups, t0.AddSeconds(40));
+            Assert.Equal(FailoverAction.FailbackToPrimary, backToPrimary.Action);
+            Assert.False(sm.IsOnBackup);
+            Assert.True(sm.IsNodeRobloxBlocked("vm_nl_bak", t0.AddMinutes(1)));
+
+            // Now Primary has a transient latency spike (>1500ms): MUST NOT silently fail over onto Roblox-blocked backup!
+            var skip1 = sm.EvaluateActiveProbe(true, 1800, backups, t0.AddMinutes(2));
+            var skip2 = sm.EvaluateActiveProbe(true, 1900, backups, t0.AddMinutes(2).AddSeconds(20));
+            var skip3 = sm.EvaluateActiveProbe(true, 2000, backups, t0.AddMinutes(2).AddSeconds(40));
+            Assert.Equal(FailoverAction.None, skip1.Action);
+            Assert.Equal(FailoverAction.None, skip2.Action);
+            Assert.Equal(FailoverAction.None, skip3.Action);
+            Assert.False(sm.IsOnBackup);
+
+            // If Primary ALSO fails Roblox TLS 2x while Backup is already marked Roblox-blocked, MUST NOT ping-pong!
+            Assert.Equal(FailoverAction.None, sm.EvaluateRobloxTlsProbe(true, false, "vm_nl", "vm_nl", backups, t0.AddMinutes(3)).Action);
+            Assert.Equal(FailoverAction.None, sm.EvaluateRobloxTlsProbe(true, false, "vm_nl", "vm_nl", backups, t0.AddMinutes(3).AddSeconds(20)).Action);
+        }
+
+        [Fact]
+        public void RecoveryBackoffPolicy_AndFirewallRuleSyncState_PreventCpuFlapLoops()
+        {
+            var backoff = new RecoveryBackoffPolicy();
+            Assert.Equal(TimeSpan.FromSeconds(3), backoff.NextDelay());
+            Assert.Equal(TimeSpan.FromSeconds(10), backoff.NextDelay());
+            Assert.Equal(TimeSpan.FromSeconds(30), backoff.NextDelay());
+            Assert.Equal(TimeSpan.FromSeconds(30), backoff.NextDelay());
+            backoff.Reset();
+            Assert.Equal(TimeSpan.FromSeconds(3), backoff.NextDelay());
+
+            var fw = new FirewallRuleSyncState();
+            var eps = new[] { ("203.0.113.10", 51820), ("203.0.113.20", 51820) };
+            Assert.True(fw.NeedsKillSwitchUpdate(true, @"C:\RyanPrivacy\res\singbox\sing-box.exe", eps));
+            fw.MarkKillSwitchApplied(true, @"C:\RyanPrivacy\res\singbox\sing-box.exe", eps);
+            // Identical rules (even in reverse endpoint order) must NOT trigger netsh rewrite!
+            Assert.False(fw.NeedsKillSwitchUpdate(true, @"C:\RyanPrivacy\res\singbox\sing-box.exe", eps.Reverse()));
+
+            // LAN share rule diff detects VM NAT IP change cleanly
+            Assert.True(fw.NeedsLanShareUpdate(true, 25344, "192.168.43.1", "192.168.43.128"));
+            fw.MarkLanShareApplied(true, 25344, "192.168.43.1", "192.168.43.128");
+            Assert.False(fw.NeedsLanShareUpdate(true, 25344, "192.168.43.1", "192.168.43.128"));
+            Assert.True(fw.NeedsLanShareUpdate(true, 25344, "192.168.43.1", "192.168.43.129"));
+        }
+
+        [Fact]
+        public void ModeCMutualExclusion_EnforcesExclusivityBothWays()
+        {
+            var s = new VpnSettingsModel { AllowLanClients = true, SmartBridgeEnabled = false };
+            var (disabledLan, notice1) = ModeCMutualExclusion.Apply(s, ModeCFeature.HostSmartFirefoxBridge);
+            Assert.True(disabledLan);
+            Assert.False(s.AllowLanClients);
+            Assert.True(s.SmartBridgeEnabled);
+            Assert.Contains("Allow LAN Clients", notice1);
+
+            var (disabledBridge, notice2) = ModeCMutualExclusion.Apply(s, ModeCFeature.VmLanProxyShare);
+            Assert.True(disabledBridge);
+            Assert.True(s.AllowLanClients);
+            Assert.False(s.SmartBridgeEnabled);
+            Assert.Contains("Smart Firefox Bridge", notice2);
         }
     }
 }

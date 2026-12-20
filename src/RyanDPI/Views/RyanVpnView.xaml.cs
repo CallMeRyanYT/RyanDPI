@@ -267,11 +267,21 @@ namespace RyanDPI.Views
         {
             Dispatcher.BeginInvoke(() =>
             {
-                TxtVpnHeadline.Text = snap.TunRunning
-                    ? $"Connected — {snap.ActiveNodeName}"
-                    : (snap.SmartBridgeRunning ? $"Smart Firefox Bridge — {snap.ActiveNodeName}" : "RyanVPN Disconnected");
+                if (snap.IsRecovering)
+                {
+                    TxtVpnHeadline.Text = string.IsNullOrWhiteSpace(snap.RecoveryStatus)
+                        ? "Recovering network..."
+                        : snap.RecoveryStatus;
+                    TxtActiveNodeBadge.Text = "RECOVERING";
+                }
+                else
+                {
+                    TxtVpnHeadline.Text = snap.TunRunning
+                        ? $"Connected — {snap.ActiveNodeName}"
+                        : (snap.SmartBridgeRunning ? $"Smart Firefox Bridge — {snap.ActiveNodeName}" : "RyanVPN Disconnected");
+                    TxtActiveNodeBadge.Text = snap.ActiveNodeRole.ToUpperInvariant();
+                }
 
-                TxtActiveNodeBadge.Text = snap.ActiveNodeRole.ToUpperInvariant();
                 TxtActiveEndpoint.Text = string.IsNullOrWhiteSpace(snap.ActiveEndpoint)
                     ? "Endpoint: —"
                     : $"Endpoint: {snap.ActiveEndpoint}" + (string.IsNullOrEmpty(snap.LanShareAddress) ? "" : $" | LAN Share: {snap.LanShareAddress}");
@@ -373,9 +383,27 @@ namespace RyanDPI.Views
                 if (_vpn.IsSmartBridgeRunning)
                 {
                     await _vpn.StopSmartFirefoxBridgeAsync();
+                    HideModeCNotice();
                 }
                 else
                 {
+                    // Mode C Mutual Exclusion: starting Smart Firefox Bridge disables Inside VM Allow LAN Clients!
+                    bool hadLanShare = _vpn.Store.Settings.AllowLanClients || ChkAllowLanClients.IsChecked == true;
+                    if (hadLanShare)
+                    {
+                        var (_, notice) = ModeCMutualExclusion.Apply(_vpn.Store.Settings, ModeCFeature.HostSmartFirefoxBridge);
+                        _vpn.Store.Save();
+                        _isLoadingUi = true;
+                        ChkAllowLanClients.IsChecked = false;
+                        PanelLanShareInfo.Visibility = Visibility.Collapsed;
+                        _isLoadingUi = false;
+                        ShowModeCNotice(notice);
+                    }
+                    else
+                    {
+                        HideModeCNotice();
+                    }
+
                     var (ok, msg) = await _vpn.StartSmartFirefoxBridgeAsync(_getDpiSettings());
                     if (!ok)
                     {
@@ -388,6 +416,19 @@ namespace RyanDPI.Views
             {
                 BtnToggleSmartBridge.IsEnabled = true;
             }
+        }
+
+        private void ShowModeCNotice(string message)
+        {
+            if (string.IsNullOrWhiteSpace(message)) return;
+            TxtModeCNotice.Text = message;
+            BannerModeCNotice.Visibility = Visibility.Visible;
+        }
+
+        private void HideModeCNotice()
+        {
+            TxtModeCNotice.Text = string.Empty;
+            BannerModeCNotice.Visibility = Visibility.Collapsed;
         }
 
         private async void BtnForceBackup_Click(object sender, RoutedEventArgs e)
@@ -638,11 +679,44 @@ namespace RyanDPI.Views
             SaveOptionsFromUi();
         }
 
-        private void VpnOption_Changed(object sender, RoutedEventArgs e)
+        private async void VpnOption_Changed(object sender, RoutedEventArgs e)
+        {
+            if (_isLoadingUi || _vpn == null) return;
+
+            // Mode C Mutual Exclusion: turning ON 'Inside VM: Allow LAN Clients' stops & disables Smart Firefox Bridge!
+            if (ReferenceEquals(sender, ChkAllowLanClients) && ChkAllowLanClients.IsChecked == true)
+            {
+                bool hadBridge = _vpn.IsSmartBridgeRunning || _vpn.Store.Settings.SmartBridgeEnabled;
+                var (_, notice) = ModeCMutualExclusion.Apply(_vpn.Store.Settings, ModeCFeature.VmLanProxyShare);
+                if (_vpn.IsSmartBridgeRunning)
+                {
+                    await _vpn.StopSmartFirefoxBridgeAsync();
+                }
+                if (hadBridge)
+                {
+                    ShowModeCNotice(string.IsNullOrWhiteSpace(notice)
+                        ? "Stopped 'On Host PC: Smart Firefox Bridge' automatically — VM LAN Proxy Share and Smart Firefox Bridge cannot run on the same machine."
+                        : notice);
+                }
+                else
+                {
+                    HideModeCNotice();
+                }
+            }
+            else if (ReferenceEquals(sender, ChkAllowLanClients) && ChkAllowLanClients.IsChecked == false)
+            {
+                HideModeCNotice();
+            }
+
+            SaveOptionsFromUi();
+            PanelLanShareInfo.Visibility = ChkAllowLanClients.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+            UpdateConnectionButtons();
+        }
+
+        private void TxtLanAllowedHostIp_LostFocus(object sender, RoutedEventArgs e)
         {
             if (_isLoadingUi || _vpn == null) return;
             SaveOptionsFromUi();
-            PanelLanShareInfo.Visibility = ChkAllowLanClients.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private void TxtVpnMtu_LostFocus(object sender, RoutedEventArgs e)

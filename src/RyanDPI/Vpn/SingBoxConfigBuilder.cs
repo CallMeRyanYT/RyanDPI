@@ -24,7 +24,8 @@ namespace RyanDPI.Vpn
             ParsedWireGuardConfig activeConfig,
             List<(string Tag, ParsedWireGuardConfig Config)>? urlTestGroupNodes,
             int clashApiPort,
-            string clashApiSecret)
+            string clashApiSecret,
+            string? lanBindIpv4 = null)
         {
             int effectiveMtu = ClampMtu(vpnSettings.Mtu, activeConfig.Mtu);
             bool useUrlTest = primaryProfile.FailoverStrategy == FailoverStrategy.SeamlessUrlTest &&
@@ -105,15 +106,21 @@ namespace RyanDPI.Vpn
                 new Dictionary<string, object> { ["protocol"] = "dns", ["action"] = "hijack-dns" }
             };
 
-            // Optional Mode C (Inside VM): Allow LAN Clients no-auth SOCKS5 inbound restricted strictly to RFC1918 or explicit Host IP
+            // Optional Mode C (Inside VM): Allow LAN Clients no-auth SOCKS5 inbound bound strictly to valid RFC1918 LAN IP
             if (vpnSettings.AllowLanClients)
             {
                 int lanPort = vpnSettings.LanProxyPort is > 1024 and <= 65535 ? vpnSettings.LanProxyPort : 25344;
+                if (!IsValidRfc1918LanBindIp(lanBindIpv4))
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to bind VM LAN Proxy Share to invalid/non-RFC1918 IP '{lanBindIpv4 ?? "<null>"}' (127.0.0.1, 169.254.x.x, and 0.0.0.0 fallback are forbidden).");
+                }
+                string listenIp = lanBindIpv4!.Trim();
                 inbounds.Add(new Dictionary<string, object>
                 {
                     ["type"] = "socks",
                     ["tag"] = "lan-socks-in",
-                    ["listen"] = "0.0.0.0",
+                    ["listen"] = listenIp,
                     ["listen_port"] = lanPort
                 });
 
@@ -466,10 +473,10 @@ namespace RyanDPI.Vpn
             {
                 peer["pre_shared_key"] = cfg.PresharedKey;
             }
-            if (cfg.PersistentKeepalive.HasValue && cfg.PersistentKeepalive.Value > 0)
-            {
-                peer["persistent_keepalive_interval"] = cfg.PersistentKeepalive.Value;
-            }
+            // Always ensure PersistentKeepalive (default 25s) so NAT/VM sleep never leaves a zombie WireGuard session
+            peer["persistent_keepalive_interval"] = (cfg.PersistentKeepalive.HasValue && cfg.PersistentKeepalive.Value > 0)
+                ? cfg.PersistentKeepalive.Value
+                : 25;
 
             var endpoint = new Dictionary<string, object>
             {
@@ -504,9 +511,23 @@ namespace RyanDPI.Vpn
             return new[] { "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8" };
         }
 
+        public static bool IsValidRfc1918LanBindIp(string? ip)
+        {
+            if (string.IsNullOrWhiteSpace(ip)) return false;
+            if (!System.Net.IPAddress.TryParse(ip.Trim(), out var parsed)) return false;
+            if (parsed.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) return false;
+            var b = parsed.GetAddressBytes();
+            if (b[0] == 0 || b[0] == 127 || (b[0] == 169 && b[1] == 254)) return false;
+            if (b[0] == 172 && b[1] == 19 && b[2] == 0) return false; // Our TUN subnet
+            return b[0] == 10 ||
+                   (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
+                   (b[0] == 192 && b[1] == 168);
+        }
+
         private static int ClampMtu(int configuredMtu, int? profileMtu)
         {
             int mtu = profileMtu ?? configuredMtu;
+            if (mtu <= 0) return 1280;
             if (mtu < 1280) return 1280;
             if (mtu > 1420) return 1420;
             return mtu;

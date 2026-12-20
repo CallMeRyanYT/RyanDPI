@@ -97,6 +97,7 @@ namespace RyanDPI.Services
         private static string _vpnServiceDataDir = string.Empty;
         private static RyanDPI.Vpn.RyanVpnController? _vpnServiceController;
         private static volatile bool _vpnRebindRequested = false;
+        private static volatile bool _vpnPowerResumeRequested = false;
         private static long _lastVpnNetChangeTick = 0;
 
         private const string CloudflareMasqueH2Ipv4 = "162.159.198.2";
@@ -306,26 +307,31 @@ namespace RyanDPI.Services
 
         private static void OnVpnNetworkAddressChanged(object? sender, EventArgs e)
         {
-            long now = Environment.TickCount64;
-            if (now - Interlocked.Read(ref _lastVpnNetChangeTick) < 4000) return;
-            Interlocked.Exchange(ref _lastVpnNetChangeTick, now);
+            if (StopEvent.IsSet) return;
+            // Ignore self-induced NetworkAddressChanged bursts fired when sing-box creates/destroys RyanPrivacyTUN!
+            var ctrl = _vpnServiceController;
+            if (ctrl != null && ctrl.IsInTunTransitionOrGraceWindow) return;
+
+            Interlocked.Exchange(ref _lastVpnNetChangeTick, Environment.TickCount64);
             _vpnRebindRequested = true;
         }
 
         private static void OnVpnPowerModeChanged(object? sender, Microsoft.Win32.PowerModeChangedEventArgs e)
         {
+            if (StopEvent.IsSet) return;
             if (e.Mode == Microsoft.Win32.PowerModes.Resume)
             {
-                WriteUsqueLog("[RyanVPN-24x7] System resumed from sleep -> scheduling tunnel verification/rebind.");
+                WriteUsqueLog("[RyanVPN-24x7] System resumed from sleep -> scheduling debounced wake recovery.");
+                Interlocked.Exchange(ref _lastVpnNetChangeTick, Environment.TickCount64);
+                _vpnPowerResumeRequested = true;
                 _vpnRebindRequested = true;
             }
         }
 
         private static void SuperviseRyanVpnLoop()
         {
-            int backoffMs = 2000;
-            long lastHealthTick = 0;
-            int consecutiveUnhealthy = 0;
+            var backoff = new RyanDPI.Vpn.RecoveryBackoffPolicy();
+            long healthySinceTick = 0;
 
             while (!StopEvent.IsSet)
             {
@@ -334,8 +340,8 @@ namespace RyanDPI.Services
 
                 try
                 {
-                    // Ensure sing-box TUN engine stays alive 24/7
-                    if (!ctrl.IsLocalTunProcessAlive)
+                    // 1. Ensure sing-box TUN engine stays alive 24/7 (never race with an in-flight recovery!)
+                    if (!ctrl.IsLocalTunProcessAlive && !ctrl.IsInTunTransitionOrGraceWindow)
                     {
                         ctrl.Store.LoadAndDiscover();
                         var profileId = ctrl.Store.Settings.SelectedProfileId;
@@ -351,15 +357,15 @@ namespace RyanDPI.Services
                             WriteUsqueLog($"[RyanVPN-24x7] StartTunInProcessAsync ok={ok}: {msg}");
                             if (ok)
                             {
-                                backoffMs = 2000;
-                                consecutiveUnhealthy = 0;
-                                lastHealthTick = Environment.TickCount64;
+                                healthySinceTick = Environment.TickCount64;
                                 _vpnRebindRequested = false;
+                                _vpnPowerResumeRequested = false;
                             }
                             else
                             {
-                                StopEvent.Wait(backoffMs);
-                                backoffMs = Math.Min(15000, backoffMs + 2000);
+                                var delay = backoff.NextDelay();
+                                WriteUsqueLog($"[RyanVPN-24x7] Retry backoff: waiting {delay.TotalSeconds:0}s...");
+                                StopEvent.Wait(delay);
                                 continue;
                             }
                         }
@@ -370,52 +376,69 @@ namespace RyanDPI.Services
                         }
                     }
 
-                    // Network switch / sleep-resume recovery check
-                    if (_vpnRebindRequested)
+                    // Reset exponential backoff once tunnel has remained continuously alive for >= 30s
+                    if (ctrl.IsLocalTunProcessAlive && healthySinceTick > 0 && Environment.TickCount64 - healthySinceTick >= 30000)
                     {
-                        _vpnRebindRequested = false;
-                        StopEvent.Wait(2500);
-                        if (StopEvent.IsSet) break;
-                        bool okNow = ctrl.CheckActiveTunHealthAsync(CancellationToken.None).GetAwaiter().GetResult();
-                        if (!okNow)
-                        {
-                            WriteUsqueLog("[RyanVPN-24x7] Network/resume detected dead tunnel -> restarting sing-box cleanly...");
-                            ctrl.RestartActiveTunForRecoveryAsync("Network change / wake recovery").GetAwaiter().GetResult();
-                            consecutiveUnhealthy = 0;
-                            lastHealthTick = Environment.TickCount64;
-                        }
+                        backoff.Reset();
                     }
 
-                    // Periodic 24/7 liveness watchdog (every 45s): if Clash API + HTTP 204 fails 3x in a row, restart TUN
-                    long now = Environment.TickCount64;
-                    if (now - lastHealthTick >= 45000)
+                    // 2. Debounced wake / real physical network-change recovery (5s trailing debounce + self-event suppression)
+                    if (_vpnRebindRequested)
                     {
-                        lastHealthTick = now;
-                        bool healthy = ctrl.CheckActiveTunHealthAsync(CancellationToken.None).GetAwaiter().GetResult();
-                        if (healthy)
+                        long elapsedSinceEvent = Environment.TickCount64 - Interlocked.Read(ref _lastVpnNetChangeTick);
+                        if (elapsedSinceEvent < 5000)
                         {
-                            consecutiveUnhealthy = 0;
+                            StopEvent.Wait((int)Math.Clamp(5000 - elapsedSinceEvent, 500, 5000));
+                            continue;
                         }
-                        else
+
+                        bool wasResume = _vpnPowerResumeRequested;
+                        _vpnRebindRequested = false;
+                        _vpnPowerResumeRequested = false;
+
+                        if (StopEvent.IsSet) break;
+                        if (!wasResume && ctrl.IsInTunTransitionOrGraceWindow) continue;
+
+                        bool lanChanged = ctrl.Store.Settings.AllowLanClients &&
+                                          RyanDPI.Vpn.RyanVpnController.TryDetectValidRfc1918LanIpv4(out var liveLanIp) &&
+                                          !string.IsNullOrWhiteSpace(ctrl.ActiveLanBindIp) &&
+                                          !string.Equals(liveLanIp, ctrl.ActiveLanBindIp, StringComparison.OrdinalIgnoreCase);
+
+                        bool needsRecovery = wasResume || lanChanged;
+                        if (!needsRecovery)
                         {
-                            consecutiveUnhealthy++;
-                            WriteUsqueLog($"[RyanVPN-24x7] Health probe missed ({consecutiveUnhealthy}/3).");
-                            if (consecutiveUnhealthy >= 3)
+                            bool okNow = ctrl.CheckActiveTunHealthAsync(CancellationToken.None).GetAwaiter().GetResult();
+                            needsRecovery = !okNow;
+                        }
+
+                        if (needsRecovery)
+                        {
+                            string reason = wasResume
+                                ? "Power resume wake recovery"
+                                : (lanChanged ? "VM LAN IP change recovery" : "Network interface change recovery");
+                            WriteUsqueLog($"[RyanVPN-24x7] Triggering {reason}...");
+                            bool recovered = ctrl.RestartActiveTunForRecoveryAsync(reason).GetAwaiter().GetResult();
+                            if (recovered)
                             {
-                                WriteUsqueLog("[RyanVPN-24x7] 3 consecutive health misses -> auto-restarting RyanVPN TUN...");
-                                ctrl.RestartActiveTunForRecoveryAsync("24/7 Watchdog Auto-Reconnect").GetAwaiter().GetResult();
-                                consecutiveUnhealthy = 0;
+                                healthySinceTick = Environment.TickCount64;
+                            }
+                            else
+                            {
+                                var delay = backoff.NextDelay();
+                                WriteUsqueLog($"[RyanVPN-24x7] Recovery did not succeed; backing off {delay.TotalSeconds:0}s...");
+                                StopEvent.Wait(delay);
                             }
                         }
                     }
 
-                    StopEvent.Wait(2500);
+                    // Idle wait: in-tunnel liveness, Roblox TLS, anti-zombie, and failover run in RyanVpnController's single 20s watchdog.
+                    StopEvent.Wait(3000);
                 }
                 catch (Exception ex)
                 {
                     WriteUsqueLog($"[RyanVPN-24x7] Supervisor exception: {ex.Message}");
-                    StopEvent.Wait(backoffMs);
-                    backoffMs = Math.Min(15000, backoffMs + 2000);
+                    var delay = backoff.NextDelay();
+                    StopEvent.Wait(delay);
                 }
             }
         }

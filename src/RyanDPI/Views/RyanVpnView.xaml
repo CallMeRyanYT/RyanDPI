@@ -350,7 +350,7 @@
                     </ItemsControl>
 
                     <TextBlock x:Name="TxtFailoverHint"
-                               Text="Standby Failover keeps only the active tunnel handshaking (1-device safe), switches on >250ms spike or 3 failed probes, and probes Primary again after 12m cooldown with 40ms hysteresis."
+                               Text="Standby Failover keeps only the active tunnel handshaking (1-device safe), switches on dead probes, Roblox TLS blocks, or sustained &gt;1500ms HTTPS lag, and probes Primary again after 12m cooldown with 40ms hysteresis."
                                FontSize="10.5"
                                Foreground="{DynamicResource TextSecondaryBrush}"
                                TextWrapping="Wrap"
@@ -367,6 +367,23 @@
                                Foreground="{DynamicResource TextPrimaryBrush}"
                                Margin="0,0,0,8"/>
 
+                    <!-- Inline Mode C Mutual Exclusion Notice -->
+                    <Border x:Name="BannerModeCNotice"
+                            Visibility="Collapsed"
+                            Background="{DynamicResource WarningBgBrush}"
+                            BorderBrush="{DynamicResource WarningBrush}"
+                            BorderThickness="1"
+                            CornerRadius="8"
+                            Padding="10,7"
+                            Margin="0,0,0,10">
+                        <TextBlock x:Name="TxtModeCNotice"
+                                   Text=""
+                                   FontSize="11"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource WarningBrush}"
+                                   TextWrapping="Wrap"/>
+                    </Border>
+
                     <!-- Inside VM Toggle -->
                     <Grid Margin="0,0,0,8">
                         <Grid.ColumnDefinitions>
@@ -375,22 +392,33 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel Grid.Column="0" Margin="0,0,10,0">
                             <TextBlock Text="Inside VM: Allow LAN Clients (No-Auth SOCKS5)" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}"/>
-                            <TextBlock Text="OFF by default. Exposes RFC1918-restricted no-auth SOCKS5 on port 25344 for Host Firefox while Full Tunnel runs inside VM." FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+                            <TextBlock Text="OFF by default. Exposes RFC1918-restricted no-auth SOCKS5 on port 25344 for Host Firefox while Full Tunnel runs inside VM. Mutually exclusive with Smart Firefox Bridge." FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
                         </StackPanel>
                         <CheckBox x:Name="ChkAllowLanClients" Grid.Column="1" Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center" Checked="VpnOption_Changed" Unchecked="VpnOption_Changed"/>
                     </Grid>
 
-                    <Border x:Name="PanelLanShareInfo" Background="{DynamicResource BgCardAltBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="8" Padding="10,7" Margin="0,0,0,10" Visibility="Collapsed">
+                    <Border x:Name="PanelLanShareInfo" Background="{DynamicResource BgCardAltBrush}" BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="1" CornerRadius="8" Padding="10,9" Margin="0,0,0,10" Visibility="Collapsed">
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0">
-                                <TextBlock x:Name="TxtVmLanShareEndpoint" Text="VM LAN Proxy: —" FontFamily="Consolas" FontWeight="Bold" FontSize="12" Foreground="#00E676"/>
-                                <TextBox x:Name="TxtLanAllowedHostIp" Style="{StaticResource ModernTextBoxStyle}" Height="30" FontSize="11" Margin="0,5,0,0" ToolTip="Optional: restrict to one exact Host LAN IP (leave empty for all RFC1918 LAN)"/>
+                                <TextBlock x:Name="TxtVmLanShareEndpoint" Text="VM LAN Proxy: —" FontFamily="Consolas" FontWeight="Bold" FontSize="12" Foreground="#00E676" TextWrapping="Wrap"/>
+                                <TextBlock Text="Allowlisted Host LAN IP (optional — leave empty for all RFC1918 LAN):" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,6,0,4"/>
+                                <TextBox x:Name="TxtLanAllowedHostIp"
+                                         Style="{StaticResource ModernTextBoxStyle}"
+                                         MinHeight="36"
+                                         Height="36"
+                                         Padding="10,5"
+                                         FontFamily="Consolas"
+                                         FontSize="12"
+                                         VerticalContentAlignment="Center"
+                                         TextBlock.LineHeight="18"
+                                         LostFocus="TxtLanAllowedHostIp_LostFocus"
+                                         ToolTip="Optional: restrict to one exact Host LAN IP (e.g. 192.168.43.1), or leave empty for all RFC1918 LAN"/>
                             </StackPanel>
-                            <Button Grid.Column="1" Content="Copy" Style="{StaticResource SecondaryButtonStyle}" Height="28" Padding="10,0" FontSize="11" VerticalAlignment="Top" Margin="8,0,0,0" Click="BtnCopyVmLanEndpoint_Click"/>
+                            <Button Grid.Column="1" Content="Copy" Style="{StaticResource SecondaryButtonStyle}" Height="30" Padding="10,0" FontSize="11" VerticalAlignment="Top" Margin="8,0,0,0" Click="BtnCopyVmLanEndpoint_Click"/>
                         </Grid>
                     </Border>
 
@@ -407,12 +435,19 @@
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
                         <StackPanel Grid.Column="0">
-                            <TextBlock Text="VM LAN Proxy (&lt;VM_LAN_IP&gt;:25344, optional):" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,3"/>
-                            <TextBox x:Name="TxtSmartBridgeVmEndpoint" Style="{StaticResource ModernTextBoxStyle}" Height="34" FontFamily="Consolas" FontSize="11.5"/>
+                            <TextBlock Text="VM LAN Proxy (&lt;VM_LAN_IP&gt;:25344, optional):" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
+                            <TextBox x:Name="TxtSmartBridgeVmEndpoint"
+                                     Style="{StaticResource ModernTextBoxStyle}"
+                                     MinHeight="36"
+                                     Height="36"
+                                     Padding="10,5"
+                                     FontFamily="Consolas"
+                                     FontSize="12"
+                                     VerticalContentAlignment="Center"/>
                         </StackPanel>
                         <StackPanel Grid.Column="2">
-                            <TextBlock Text="Local Fallback WireGuard Profile:" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,3"/>
-                            <ComboBox x:Name="CmbSmartBridgeFallback" Style="{StaticResource ModernComboBoxStyle}" Height="34"/>
+                            <TextBlock Text="Local Fallback WireGuard Profile:" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,4"/>
+                            <ComboBox x:Name="CmbSmartBridgeFallback" Style="{StaticResource ModernComboBoxStyle}" Height="36"/>
                         </StackPanel>
                     </Grid>
 
@@ -498,9 +533,9 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel Grid.Column="0" Margin="0,0,10,0">
                             <TextBlock Text="WireGuard / TUN MTU (1280–1420)" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}"/>
-                            <TextBlock Text="Default 1380 prevents WebRTC Discord Go Live video keyframe fragmentation drops. Lower to 1280 on strict ISPs." FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+                            <TextBlock Text="Default 1280 prevents VMware NAT / Roblox TLS &amp; Discord WebRTC fragmentation drops." FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
                         </StackPanel>
-                        <TextBox x:Name="TxtVpnMtu" Grid.Column="1" Style="{StaticResource ModernTextBoxStyle}" Height="34" FontFamily="Consolas" Text="1380" LostFocus="TxtVpnMtu_LostFocus"/>
+                        <TextBox x:Name="TxtVpnMtu" Grid.Column="1" Style="{StaticResource ModernTextBoxStyle}" MinHeight="36" Height="36" Padding="10,5" FontFamily="Consolas" FontSize="12" Text="1280" LostFocus="TxtVpnMtu_LostFocus"/>
                     </Grid>
 
                     <!-- Split-Tunnel App Rules + Discord/Phoenix Preset -->

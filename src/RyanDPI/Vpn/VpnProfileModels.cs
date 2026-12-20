@@ -63,7 +63,7 @@ namespace RyanDPI.Vpn
         public int UrlTestToleranceMs { get; set; } = 60;
 
         [JsonPropertyName("standbyLatencyThresholdMs")]
-        public int StandbyLatencyThresholdMs { get; set; } = 250;
+        public int StandbyLatencyThresholdMs { get; set; } = 1500;
 
         [JsonPropertyName("standbyFailedProbesThreshold")]
         public int StandbyFailedProbesThreshold { get; set; } = 3;
@@ -117,7 +117,7 @@ namespace RyanDPI.Vpn
         public string SmartBridgeFallbackProfileId { get; set; } = string.Empty;
 
         [JsonPropertyName("mtu")]
-        public int Mtu { get; set; } = 1380;
+        public int Mtu { get; set; } = 1280;
 
         [JsonPropertyName("amneziaObfuscationEnabled")]
         public bool AmneziaObfuscationEnabled { get; set; } = false;
@@ -151,6 +151,8 @@ namespace RyanDPI.Vpn
         [JsonPropertyName("connectedSinceUtc")] public DateTime? ConnectedSinceUtc { get; set; }
         [JsonPropertyName("lastSwitchReason")] public string LastSwitchReason { get; set; } = string.Empty;
         [JsonPropertyName("lastSwitchAtUtc")] public DateTime? LastSwitchAtUtc { get; set; }
+        [JsonPropertyName("recovering")] public bool Recovering { get; set; }
+        [JsonPropertyName("recoveryStatus")] public string RecoveryStatus { get; set; } = string.Empty;
         [JsonPropertyName("updatedAtUtc")] public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
     }
 
@@ -194,5 +196,7 @@ namespace RyanDPI.Vpn
         public string LastSwitchReason { get; init; } = string.Empty;
         public DateTime? LastSwitchAtUtc { get; init; }
         public string LanShareAddress { get; init; } = string.Empty;
+        public bool IsRecovering { get; init; }
+        public string RecoveryStatus { get; init; } = string.Empty;
     }
 }

@@ -34,6 +34,9 @@ namespace RyanDPI.Vpn
         public VpnProfileStore Store { get; }
 
         private readonly object _procLock = new();
+        private readonly SemaphoreSlim _tunLifecycleGate = new(1, 1);
+        private readonly FirewallRuleSyncState _firewallSync = new();
+        private readonly RecoveryBackoffPolicy _tunBackoff = new();
         private Process? _tunProcess;
         private Process? _bridgeProcess;
         private string _tunApiSecret = string.Empty;
@@ -62,11 +65,24 @@ namespace RyanDPI.Vpn
         private long _prevTxBytes;
         private DateTime _prevSampleUtc = DateTime.UtcNow;
 
+        private volatile bool _isTunTransitioning;
+        private volatile bool _isRecovering;
+        private string _recoveryStatus = string.Empty;
+        private long _ignoreNetEventsUntilTick;
+        private long _lastDhcpRenewTick;
+        private long _lastHealthySinceTick;
+        private long _inProcNetDebounceTick;
+        private bool _inProcPowerHooksRegistered;
+
         public volatile bool UiVisible = true;
         public bool IsLocalTunProcessAlive => IsProcessAlive(_tunProcess);
         public bool IsVpnServiceRunning => !_isServiceHost && ServiceControlHelper.QueryServiceState(VpnServiceName) == ComponentState.Running;
         public bool IsTunRunning => IsLocalTunProcessAlive || IsVpnServiceRunning;
         public bool IsSmartBridgeRunning => IsProcessAlive(_bridgeProcess) || _bridgeMonitorCts != null;
+        public bool IsInTunTransitionOrGraceWindow =>
+            _isTunTransitioning || Environment.TickCount64 < Interlocked.Read(ref _ignoreNetEventsUntilTick);
+        public string ActiveLanBindIp => _activeLanBindIp;
+        public bool IsRecovering => _isRecovering;
 
         public event Action<VpnTelemetrySnapshot>? TelemetryUpdated;
         public event Action<string>? StatusChanged;
@@ -102,8 +118,22 @@ namespace RyanDPI.Vpn
             return bundled;
         }
 
-        public static string DetectPrimaryLanIpv4()
+        private string _activeLanBindIp = string.Empty;
+
+        public static bool IsValidRfc1918Ipv4(IPAddress addr)
         {
+            if (addr.AddressFamily != AddressFamily.InterNetwork) return false;
+            var b = addr.GetAddressBytes();
+            if (b[0] == 127 || (b[0] == 169 && b[1] == 254)) return false; // Reject loopback & APIPA
+            if (b[0] == 172 && b[1] == 19 && b[2] == 0) return false;       // Reject our TUN 172.19.0.x
+            return b[0] == 10 ||
+                   (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
+                   (b[0] == 192 && b[1] == 168);
+        }
+
+        public static bool TryDetectValidRfc1918LanIpv4(out string lanIp)
+        {
+            lanIp = string.Empty;
             try
             {
                 foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
@@ -111,28 +141,126 @@ namespace RyanDPI.Vpn
                     if (ni.OperationalStatus != OperationalStatus.Up) continue;
                     if (ni.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel) continue;
                     var desc = ni.Description ?? string.Empty;
+                    var name = ni.Name ?? string.Empty;
                     if (desc.Contains("TAP", StringComparison.OrdinalIgnoreCase) ||
                         desc.Contains("TUN", StringComparison.OrdinalIgnoreCase) ||
                         desc.Contains("Wintun", StringComparison.OrdinalIgnoreCase) ||
                         desc.Contains("WireGuard", StringComparison.OrdinalIgnoreCase) ||
-                        desc.Contains("RyanPrivacy", StringComparison.OrdinalIgnoreCase))
+                        desc.Contains("RyanPrivacy", StringComparison.OrdinalIgnoreCase) ||
+                        name.Contains("RyanPrivacy", StringComparison.OrdinalIgnoreCase))
                         continue;
 
                     var props = ni.GetIPProperties();
-                    if (props.GatewayAddresses.Count == 0) continue;
+                    bool hasValidV4Gw = props.GatewayAddresses.Any(g =>
+                        g.Address.AddressFamily == AddressFamily.InterNetwork &&
+                        !IPAddress.IsLoopback(g.Address) &&
+                        !g.Address.Equals(IPAddress.Any));
+                    if (!hasValidV4Gw) continue;
+
                     foreach (var ua in props.UnicastAddresses)
                     {
-                        if (ua.Address.AddressFamily == AddressFamily.InterNetwork &&
-                            !IPAddress.IsLoopback(ua.Address) &&
-                            !ua.Address.ToString().StartsWith("169.254."))
+                        if (IsValidRfc1918Ipv4(ua.Address))
                         {
-                            return ua.Address.ToString();
+                            lanIp = ua.Address.ToString();
+                            return true;
                         }
                     }
                 }
             }
             catch { }
-            return "127.0.0.1";
+            return false;
+        }
+
+        public static string DetectPrimaryLanIpv4()
+        {
+            return TryDetectValidRfc1918LanIpv4(out var ip) ? ip : "No LAN IP";
+        }
+
+        private async Task<string?> WaitForValidLanIpv4Async(int maxWaitMs = 15000, bool allowRenew = true)
+        {
+            if (TryDetectValidRfc1918LanIpv4(out var ip)) return ip;
+
+            // Rate-limit ipconfig /renew to at most once every 60 seconds so we never spam DHCP / Netprofm!
+            long now = Environment.TickCount64;
+            long prevRenew = Interlocked.Read(ref _lastDhcpRenewTick);
+            if (allowRenew && (prevRenew == 0 || now - prevRenew >= 60000))
+            {
+                Interlocked.Exchange(ref _lastDhcpRenewTick, now);
+                LogService.Warn("[RyanVPN] No valid RFC1918 LAN IPv4/gateway detected (APIPA/waking) — running rate-limited ipconfig /renew...");
+                await Task.Run(() => CommandRunner.Run("ipconfig.exe", "/renew", 10000));
+            }
+
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < maxWaitMs)
+            {
+                if (TryDetectValidRfc1918LanIpv4(out ip)) return ip;
+                await Task.Delay(500);
+            }
+            return null;
+        }
+
+        private void ExtendNetEventGraceWindow(int graceMs = 12000)
+        {
+            long target = Environment.TickCount64 + graceMs;
+            long cur = Interlocked.Read(ref _ignoreNetEventsUntilTick);
+            if (target > cur)
+            {
+                Interlocked.Exchange(ref _ignoreNetEventsUntilTick, target);
+            }
+        }
+
+        private void EnsureInProcessPowerNetworkHooks()
+        {
+            if (_isServiceHost || _inProcPowerHooksRegistered) return;
+            _inProcPowerHooksRegistered = true;
+            NetworkChange.NetworkAddressChanged += OnInProcessNetworkChanged;
+            try { Microsoft.Win32.SystemEvents.PowerModeChanged += OnInProcessPowerModeChanged; } catch { }
+        }
+
+        private void RemoveInProcessPowerNetworkHooks()
+        {
+            if (!_inProcPowerHooksRegistered) return;
+            _inProcPowerHooksRegistered = false;
+            try { NetworkChange.NetworkAddressChanged -= OnInProcessNetworkChanged; } catch { }
+            try { Microsoft.Win32.SystemEvents.PowerModeChanged -= OnInProcessPowerModeChanged; } catch { }
+        }
+
+        private void OnInProcessNetworkChanged(object? sender, EventArgs e)
+        {
+            if (!IsLocalTunProcessAlive || IsInTunTransitionOrGraceWindow) return;
+            long now = Environment.TickCount64;
+            if (now - Interlocked.Read(ref _inProcNetDebounceTick) < 6000) return;
+            Interlocked.Exchange(ref _inProcNetDebounceTick, now);
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(4000);
+                if (!IsLocalTunProcessAlive || IsInTunTransitionOrGraceWindow) return;
+                string curIp = string.Empty;
+                bool lanChanged = Store.Settings.AllowLanClients &&
+                                  TryDetectValidRfc1918LanIpv4(out curIp) &&
+                                  !string.Equals(curIp, _activeLanBindIp, StringComparison.OrdinalIgnoreCase);
+                if (lanChanged)
+                {
+                    await RestartActiveTunForRecoveryAsync($"VM LAN IP changed ({_activeLanBindIp} -> {curIp})");
+                    return;
+                }
+                var probe = await ProbeActiveTunnelHealthAsync(TunClashApiPort, _tunApiSecret, checkAppTls: false, CancellationToken.None);
+                if (!probe.ConnectivityOk)
+                {
+                    await RestartActiveTunForRecoveryAsync("Network interface change recovery");
+                }
+            });
+        }
+
+        private void OnInProcessPowerModeChanged(object? sender, Microsoft.Win32.PowerModeChangedEventArgs e)
+        {
+            if (e.Mode != Microsoft.Win32.PowerModes.Resume || !IsLocalTunProcessAlive) return;
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(3000);
+                if (!IsLocalTunProcessAlive) return;
+                await RestartActiveTunForRecoveryAsync("System wake recovery");
+            });
         }
 
         /// <summary>
@@ -195,6 +323,21 @@ namespace RyanDPI.Vpn
             if (stopHostRyanDpiIfActive != null)
             {
                 await stopHostRyanDpiIfActive();
+            }
+
+            // Mode C Mutual Exclusion: if Inside VM Allow LAN Clients is ON, stop any Smart Firefox Bridge!
+            if (Store.Settings.AllowLanClients)
+            {
+                var (disabledOther, notice) = ModeCMutualExclusion.Apply(Store.Settings, ModeCFeature.VmLanProxyShare);
+                if (IsSmartBridgeRunning)
+                {
+                    await StopSmartFirefoxBridgeAsync();
+                }
+                if (disabledOther)
+                {
+                    LogService.Info($"[Mode C Guard] {notice}");
+                    StatusChanged?.Invoke(notice);
+                }
             }
 
             Store.Settings.SelectedProfileId = primary.Id;
@@ -327,88 +470,220 @@ namespace RyanDPI.Vpn
                 await stopHostRyanDpiIfActive();
             }
 
-            await StopLocalTunOnlyAsync();
-
-            Store.Settings.SelectedProfileId = primary.Id;
-            Store.Save();
-
-            _activeTunPrimary = primary;
-            _activeTunCurrentNode = primary;
-            _activeTunCurrentCfg = primaryCfg;
-            _tunFailover.LatencyThresholdMs = Math.Clamp(primary.StandbyLatencyThresholdMs, 80, 2000);
-            _tunFailover.FailedProbesThreshold = Math.Clamp(primary.StandbyFailedProbesThreshold, 1, 10);
-            _tunFailover.FailbackCooldown = TimeSpan.FromMinutes(Math.Clamp(primary.FailbackCooldownMinutes, 1, 60));
-            _tunFailover.FailbackHysteresisMs = Math.Clamp(primary.FailbackHysteresisMs, 10, 300);
-            _tunFailover.ResetToPrimary("Connected to Primary");
-            _lastSwitchReason = "Connected to Primary";
-            _lastSwitchAtUtc = DateTime.UtcNow;
-
-            var ok = await LaunchTunProcessAsync(primary, primary, primaryCfg);
-            if (!ok.Success)
+            // Mode C Mutual Exclusion: if Inside VM Allow LAN Clients is ON, stop any Smart Firefox Bridge!
+            if (Store.Settings.AllowLanClients)
             {
-                _activeTunPrimary = null;
-                _activeTunCurrentNode = null;
-                _activeTunCurrentCfg = null;
-                return ok;
+                ModeCMutualExclusion.Apply(Store.Settings, ModeCFeature.VmLanProxyShare);
+                if (IsSmartBridgeRunning)
+                {
+                    await StopSmartFirefoxBridgeAsync();
+                }
             }
 
-            _connectedSinceUtc = DateTime.UtcNow;
-            _prevRxBytes = 0;
-            _prevTxBytes = 0;
-            _prevSampleUtc = DateTime.UtcNow;
+            await _tunLifecycleGate.WaitAsync();
+            _isTunTransitioning = true;
+            try
+            {
+                await StopLocalTunOnlyLockedAsync(preserveFirewallForRestart: false);
 
-            WriteServiceStateFile();
-            StartTunStandbyMonitorLoop();
-            if (!_isServiceHost) EnsureTelemetryLoopRunning();
+                Store.Settings.SelectedProfileId = primary.Id;
+                Store.Save();
 
-            var modeDesc = Store.Settings.Mode == VpnTunnelMode.SplitTunnel
-                ? $"Per-App Split Tunnel ({Store.Settings.SplitTunnelApps.Count} app rules)"
-                : "Full Tunnel";
-            var lanInfo = Store.Settings.AllowLanClients
-                ? $" | LAN Proxy: {DetectPrimaryLanIpv4()}:{Store.Settings.LanProxyPort}"
-                : "";
-            var msg = $"RyanVPN connected ({modeDesc}): {primary.FlagEmoji} {primary.DisplayName}{lanInfo}";
-            LogService.Info(msg);
-            StatusChanged?.Invoke(msg);
-            PublishTelemetrySnapshot(0, 0, 0, 0, 0);
-            return (true, msg);
+                _activeTunPrimary = primary;
+                _activeTunCurrentNode = primary;
+                _activeTunCurrentCfg = primaryCfg;
+                _tunBackoff.Reset();
+                // Cold HTTPS URL-test probes over cross-continent WireGuard routinely take 200-450ms
+                // (DNS + TCP + TLS + HTTP), so enforce a 1200ms floor to avoid false latency failovers!
+                _tunFailover.LatencyThresholdMs = Math.Clamp(Math.Max(1200, primary.StandbyLatencyThresholdMs), 1200, 5000);
+                _tunFailover.FailedProbesThreshold = Math.Clamp(primary.StandbyFailedProbesThreshold, 2, 10);
+                _tunFailover.SlowProbesThreshold = 3;
+                _tunFailover.FailbackCooldown = TimeSpan.FromMinutes(Math.Clamp(primary.FailbackCooldownMinutes, 1, 60));
+                _tunFailover.FailbackHysteresisMs = Math.Clamp(primary.FailbackHysteresisMs, 10, 300);
+                _tunFailover.ResetToPrimary("Connected to Primary");
+                _lastSwitchReason = "Connected to Primary";
+                _lastSwitchAtUtc = DateTime.UtcNow;
+
+                var ok = await LaunchTunProcessLockedAsync(primary, primary, primaryCfg, dropKillSwitchFirst: true);
+                if (!ok.Success)
+                {
+                    _activeTunPrimary = null;
+                    _activeTunCurrentNode = null;
+                    _activeTunCurrentCfg = null;
+                    return ok;
+                }
+
+                _connectedSinceUtc = DateTime.UtcNow;
+                _prevRxBytes = 0;
+                _prevTxBytes = 0;
+                _prevSampleUtc = DateTime.UtcNow;
+                _lastHealthySinceTick = Environment.TickCount64;
+
+                WriteServiceStateFile();
+                StartTunStandbyMonitorLoop();
+                EnsureInProcessPowerNetworkHooks();
+                if (!_isServiceHost) EnsureTelemetryLoopRunning();
+
+                var modeDesc = Store.Settings.Mode == VpnTunnelMode.SplitTunnel
+                    ? $"Per-App Split Tunnel ({Store.Settings.SplitTunnelApps.Count} app rules)"
+                    : "Full Tunnel";
+                var lanInfo = Store.Settings.AllowLanClients
+                    ? $" | LAN Proxy: {_activeLanBindIp}:{Store.Settings.LanProxyPort}"
+                    : "";
+                var msg = $"RyanVPN connected ({modeDesc}): {primary.FlagEmoji} {primary.DisplayName}{lanInfo}";
+                LogService.Info(msg);
+                StatusChanged?.Invoke(msg);
+                PublishTelemetrySnapshot(0, 0, 0, 0, 0);
+                return (true, msg);
+            }
+            finally
+            {
+                _isTunTransitioning = false;
+                ExtendNetEventGraceWindow(12000);
+                _tunLifecycleGate.Release();
+            }
         }
 
         public async Task<bool> CheckActiveTunHealthAsync(CancellationToken ct)
         {
             if (!IsLocalTunProcessAlive) return false;
-            var (reachable, _) = await ProbeActiveTunnelViaClashOrHttpAsync(TunClashApiPort, _tunApiSecret, ct);
-            return reachable;
+            var probe = await ProbeActiveTunnelHealthAsync(TunClashApiPort, _tunApiSecret, checkAppTls: false, ct);
+            return probe.ConnectivityOk;
         }
 
-        public async Task RestartActiveTunForRecoveryAsync(string reason)
+        public async Task<bool> RestartActiveTunForRecoveryAsync(string reason)
         {
-            if (_activeTunPrimary == null || _activeTunCurrentNode == null || _activeTunCurrentCfg == null)
+            if (!await _tunLifecycleGate.WaitAsync(0))
             {
-                StopProcessSafe(ref _tunProcess);
-                return;
+                // Another TUN lifecycle transition/recovery is already in flight — never overlap!
+                return false;
             }
-            _lastSwitchReason = reason;
-            _lastSwitchAtUtc = DateTime.UtcNow;
-            var res = await LaunchTunProcessAsync(_activeTunPrimary, _activeTunCurrentNode, _activeTunCurrentCfg);
-            if (res.Success)
+            _isTunTransitioning = true;
+            _isRecovering = true;
+            _recoveryStatus = "Recovering network...";
+            try
             {
+                if (_activeTunPrimary == null || _activeTunCurrentNode == null || _activeTunCurrentCfg == null)
+                {
+                    StopProcessSafe(ref _tunProcess);
+                    RemoveKillSwitchRules();
+                    return false;
+                }
+
                 WriteServiceStateFile();
-                LogService.Info($"[RyanVPN-24x7] Recovery succeeded ({reason}).");
+                StatusChanged?.Invoke("Recovering network...");
+                PublishTelemetrySnapshot(0, 0, 0, 0, 0);
+
+                // Stop stale sing-box first (Kill Switch ALREADY permits DHCP IN/OUT + RFC1918 LAN,
+                // so we only lift Kill Switch if LAN IP is missing/APIPA and needs fallback recovery!)
+                ExtendNetEventGraceWindow(15000);
+                StopProcessSafe(ref _tunProcess);
+
+                _lastSwitchReason = reason;
+                _lastSwitchAtUtc = DateTime.UtcNow;
+                var res = await LaunchTunProcessLockedAsync(_activeTunPrimary, _activeTunCurrentNode, _activeTunCurrentCfg, dropKillSwitchFirst: false);
+                if (res.Success)
+                {
+                    _isRecovering = false;
+                    _recoveryStatus = string.Empty;
+                    WriteServiceStateFile();
+
+                    // Anti-zombie check: verify recovered tunnel passes traffic after WireGuard handshake settles
+                    await Task.Delay(3000);
+                    var probe = await ProbeActiveTunnelHealthAsync(TunClashApiPort, _tunApiSecret, checkAppTls: false, CancellationToken.None);
+                    if (!probe.ConnectivityOk && _activeTunPrimary.BackupProfileIds.Count > 0)
+                    {
+                        var altNode = PickNonBlockedAlternateNode(_activeTunPrimary, DateTime.UtcNow);
+                        if (altNode != null && Store.TryLoadParsedConfig(altNode, out var altCfg, out _) && altCfg != null)
+                        {
+                            LogService.Warn($"[RyanVPN-24x7] Tunnel still 0-RX after recovery -> failing over to {altNode.DisplayName}...");
+                            _activeTunCurrentNode = altNode;
+                            _activeTunCurrentCfg = altCfg;
+                            _lastSwitchReason = $"{reason} -> Failover to {altNode.DisplayName}";
+                            _lastSwitchAtUtc = DateTime.UtcNow;
+                            if (altNode.Id == _activeTunPrimary.Id) _tunFailover.ResetToPrimary(_lastSwitchReason);
+                            else
+                            {
+                                int bakIdx = _activeTunPrimary.BackupProfileIds.FindIndex(id => id.Equals(altNode.Id, StringComparison.OrdinalIgnoreCase));
+                                _tunFailover.MarkManualBackupSwitch(Math.Max(0, bakIdx), DateTime.UtcNow, _lastSwitchReason);
+                            }
+                            await LaunchTunProcessLockedAsync(_activeTunPrimary, altNode, altCfg, dropKillSwitchFirst: false);
+                            WriteServiceStateFile();
+                        }
+                    }
+
+                    LogService.Info($"[RyanVPN-24x7] Recovery succeeded ({reason}).");
+                    PublishTelemetrySnapshot(0, 0, 0, 0, 0);
+                    return true;
+                }
+                else
+                {
+                    LogService.Warn($"[RyanVPN-24x7] Recovery attempt failed ({reason}): {res.Message}");
+                    return false;
+                }
             }
-            else
+            finally
             {
-                LogService.Warn($"[RyanVPN-24x7] Recovery attempt failed ({reason}): {res.Message}");
+                _isRecovering = false;
+                _recoveryStatus = string.Empty;
+                _isTunTransitioning = false;
+                ExtendNetEventGraceWindow(12000);
+                WriteServiceStateFile();
+                _tunLifecycleGate.Release();
             }
         }
 
-        private async Task<(bool Success, string Message)> LaunchTunProcessAsync(
+        private VpnProfileRecord? PickNonBlockedAlternateNode(VpnProfileRecord primary, DateTime nowUtc)
+        {
+            if (_tunFailover.IsOnBackup)
+            {
+                return primary;
+            }
+            foreach (var bakId in primary.BackupProfileIds)
+            {
+                if (!_tunFailover.IsNodeRobloxBlocked(bakId, nowUtc))
+                {
+                    var bak = Store.FindById(bakId);
+                    if (bak != null) return bak;
+                }
+            }
+            return primary.BackupProfileIds.Count > 0 ? Store.FindById(primary.BackupProfileIds[0]) : null;
+        }
+
+        private async Task<(bool Success, string Message)> LaunchTunProcessLockedAsync(
             VpnProfileRecord primary,
             VpnProfileRecord activeNode,
-            ParsedWireGuardConfig activeCfg)
+            ParsedWireGuardConfig activeCfg,
+            bool dropKillSwitchFirst)
         {
             var sbExe = ResolveSingBoxExePath();
             _tunApiSecret = GenerateRandomSecret();
+
+            ExtendNetEventGraceWindow(15000);
+            StopProcessSafe(ref _tunProcess);
+
+            if (dropKillSwitchFirst)
+            {
+                RemoveKillSwitchRules();
+            }
+
+            // Valid RFC1918 LAN IP Gate: wait for non-TUN adapter with valid IPv4 + gateway (rate-limited ipconfig /renew once if APIPA)
+            var validLanIp = await WaitForValidLanIpv4Async(15000, allowRenew: true);
+            if (string.IsNullOrWhiteSpace(validLanIp))
+            {
+                // If Kill Switch was still active and somehow interfered with lease, drop it once and retry
+                if (!dropKillSwitchFirst)
+                {
+                    RemoveKillSwitchRules();
+                    validLanIp = await WaitForValidLanIpv4Async(10000, allowRenew: true);
+                }
+                if (string.IsNullOrWhiteSpace(validLanIp))
+                {
+                    _activeLanBindIp = string.Empty;
+                    return (false, "No valid RFC1918 LAN IPv4/gateway available (refusing broken 127.0.0.1 / 169.254.x.x bind). Check VM network/DHCP.");
+                }
+            }
+            _activeLanBindIp = validLanIp;
 
             // Build urltest group ONLY if SeamlessUrlTest is enabled and backups exist
             List<(string Tag, ParsedWireGuardConfig Config)>? urlNodes = null;
@@ -426,13 +701,22 @@ namespace RyanDPI.Vpn
                 }
             }
 
-            var json = SingBoxConfigBuilder.BuildTunConfigJson(
-                Store.Settings,
-                primary,
-                activeCfg,
-                urlNodes,
-                TunClashApiPort,
-                _tunApiSecret);
+            string json;
+            try
+            {
+                json = SingBoxConfigBuilder.BuildTunConfigJson(
+                    Store.Settings,
+                    primary,
+                    activeCfg,
+                    urlNodes,
+                    TunClashApiPort,
+                    _tunApiSecret,
+                    lanBindIpv4: Store.Settings.AllowLanClients ? validLanIp : null);
+            }
+            catch (Exception ex)
+            {
+                return (false, ex.Message);
+            }
 
             Directory.CreateDirectory(RuntimeDir);
             var cfgPath = Path.Combine(RuntimeDir, "singbox-tun.json");
@@ -447,31 +731,8 @@ namespace RyanDPI.Vpn
                 return (false, $"Invalid sing-box TUN configuration: {err}");
             }
 
-            if (!_bridgeOnlyNoFirewall)
-            {
-                EnsureSingBoxFirewallAllowed(sbExe);
-            }
-
-            // Configure LAN Proxy Share firewall rule (strictly RFC1918 or explicit host LAN IP)
-            RemoveLanShareFirewallRule();
-            if (Store.Settings.AllowLanClients)
-            {
-                ApplyLanShareFirewallRule(Store.Settings.LanProxyPort, Store.Settings.LanAllowedClientIp);
-            }
-
-            // Configure optional Kill Switch (Full Tunnel only)
-            RemoveKillSwitchRules();
-            if (Store.Settings.KillSwitchEnabled && Store.Settings.Mode == VpnTunnelMode.FullTunnel)
-            {
-                var allowedEps = new List<(string Host, int Port)> { (activeCfg.EndpointHost, activeCfg.EndpointPort) };
-                foreach (var bakId in primary.BackupProfileIds)
-                {
-                    var bak = Store.FindById(bakId);
-                    if (bak != null && Store.TryLoadParsedConfig(bak, out var bakCfg, out _) && bakCfg != null)
-                        allowedEps.Add((bakCfg.EndpointHost, bakCfg.EndpointPort));
-                }
-                ApplyKillSwitchRules(sbExe, allowedEps);
-            }
+            // Diff-based Windows Firewall synchronization: ZERO netsh calls if rules are already identical!
+            SyncFirewallRulesForTunLocked(sbExe, primary, activeCfg, validLanIp);
 
             StopProcessSafe(ref _tunProcess);
 
@@ -497,24 +758,89 @@ namespace RyanDPI.Vpn
                 return (false, "sing-box TUN engine exited during startup (ensure RyanPrivacy is running as Administrator for TUN mode).");
             }
 
+            ExtendNetEventGraceWindow(12000);
             return (true, $"Connected to {activeNode.DisplayName}");
         }
 
-        private async Task StopLocalTunOnlyAsync()
+        private void SyncFirewallRulesForTunLocked(
+            string sbExe,
+            VpnProfileRecord primary,
+            ParsedWireGuardConfig activeCfg,
+            string validLanIp)
+        {
+            if (!_bridgeOnlyNoFirewall && _firewallSync.NeedsSingBoxAllowUpdate(sbExe))
+            {
+                EnsureSingBoxFirewallAllowed(sbExe);
+                _firewallSync.MarkSingBoxAllowApplied(sbExe);
+            }
+
+            // Diff LAN Proxy Share rule (auto-refreshes if VM NAT IP, port, or allowlist changes; skipped when identical!)
+            bool allowLan = Store.Settings.AllowLanClients;
+            int lanPort = Store.Settings.LanProxyPort is > 1024 and <= 65535 ? Store.Settings.LanProxyPort : 25344;
+            string remoteScope = string.IsNullOrWhiteSpace(Store.Settings.LanAllowedClientIp)
+                ? "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+                : Store.Settings.LanAllowedClientIp.Trim();
+
+            if (_firewallSync.NeedsLanShareUpdate(allowLan, lanPort, remoteScope, validLanIp))
+            {
+                RemoveLanShareFirewallRule();
+                if (allowLan)
+                {
+                    ApplyLanShareFirewallRule(lanPort, remoteScope, validLanIp);
+                }
+                _firewallSync.MarkLanShareApplied(allowLan, lanPort, remoteScope, validLanIp);
+            }
+
+            // Diff Kill Switch rules (Full Tunnel only) — never churns WFP/Netprofm on identical reconnect!
+            bool wantKs = Store.Settings.KillSwitchEnabled && Store.Settings.Mode == VpnTunnelMode.FullTunnel;
+            var allowedEps = new List<(string Host, int Port)>();
+            if (wantKs)
+            {
+                allowedEps.Add((activeCfg.EndpointHost, activeCfg.EndpointPort));
+                foreach (var bakId in primary.BackupProfileIds)
+                {
+                    var bak = Store.FindById(bakId);
+                    if (bak != null && Store.TryLoadParsedConfig(bak, out var bakCfg, out _) && bakCfg != null)
+                        allowedEps.Add((bakCfg.EndpointHost, bakCfg.EndpointPort));
+                }
+            }
+
+            if (_firewallSync.NeedsKillSwitchUpdate(wantKs, sbExe, allowedEps))
+            {
+                if (wantKs)
+                {
+                    DeleteKillSwitchAllowRulesOnly();
+                    ApplyKillSwitchRules(sbExe, allowedEps);
+                }
+                else
+                {
+                    RemoveKillSwitchRules();
+                }
+                _firewallSync.MarkKillSwitchApplied(wantKs, sbExe, allowedEps);
+            }
+        }
+
+        private async Task StopLocalTunOnlyLockedAsync(bool preserveFirewallForRestart)
         {
             await Task.Run(() =>
             {
                 try { _tunMonitorCts?.Cancel(); _tunMonitorCts?.Dispose(); } catch { }
                 _tunMonitorCts = null;
 
+                ExtendNetEventGraceWindow(10000);
                 StopProcessSafe(ref _tunProcess);
-                RemoveKillSwitchRules();
-                RemoveLanShareFirewallRule();
+                if (!preserveFirewallForRestart)
+                {
+                    RemoveKillSwitchRules();
+                    RemoveLanShareFirewallRule();
+                    _firewallSync.InvalidateAll();
+                }
                 TryDeleteServiceStateFile();
 
                 _activeTunPrimary = null;
                 _activeTunCurrentNode = null;
                 _activeTunCurrentCfg = null;
+                _activeLanBindIp = string.Empty;
                 if (!IsSmartBridgeRunning) _connectedSinceUtc = null;
             });
         }
@@ -527,26 +853,40 @@ namespace RyanDPI.Vpn
                 Store.Save();
             }
 
-            await Task.Run(() =>
+            await _tunLifecycleGate.WaitAsync();
+            _isTunTransitioning = true;
+            try
             {
-                if (!_isServiceHost)
+                await Task.Run(() =>
                 {
-                    ServiceControlHelper.StopAndDeleteService(VpnServiceName, 8000);
-                }
+                    RemoveInProcessPowerNetworkHooks();
+                    if (!_isServiceHost)
+                    {
+                        ServiceControlHelper.StopAndDeleteService(VpnServiceName, 8000);
+                    }
 
-                try { _tunMonitorCts?.Cancel(); _tunMonitorCts?.Dispose(); } catch { }
-                _tunMonitorCts = null;
+                    try { _tunMonitorCts?.Cancel(); _tunMonitorCts?.Dispose(); } catch { }
+                    _tunMonitorCts = null;
 
-                StopProcessSafe(ref _tunProcess);
-                RemoveKillSwitchRules();
-                RemoveLanShareFirewallRule();
-                TryDeleteServiceStateFile();
+                    ExtendNetEventGraceWindow(10000);
+                    StopProcessSafe(ref _tunProcess);
+                    RemoveKillSwitchRules();
+                    RemoveLanShareFirewallRule();
+                    _firewallSync.InvalidateAll();
+                    TryDeleteServiceStateFile();
 
-                _activeTunPrimary = null;
-                _activeTunCurrentNode = null;
-                _activeTunCurrentCfg = null;
-                if (!IsSmartBridgeRunning) _connectedSinceUtc = null;
-            });
+                    _activeTunPrimary = null;
+                    _activeTunCurrentNode = null;
+                    _activeTunCurrentCfg = null;
+                    _activeLanBindIp = string.Empty;
+                    if (!IsSmartBridgeRunning) _connectedSinceUtc = null;
+                });
+            }
+            finally
+            {
+                _isTunTransitioning = false;
+                _tunLifecycleGate.Release();
+            }
 
             StatusChanged?.Invoke("RyanVPN disconnected (24/7 service stopped).");
             PublishTelemetrySnapshot(0, 0, 0, 0, 0);
@@ -557,46 +897,59 @@ namespace RyanDPI.Vpn
             if (!IsTunRunning || _activeTunPrimary == null)
                 return (false, "RyanVPN TUN is not currently running.");
 
-            if (returnToPrimary)
+            await _tunLifecycleGate.WaitAsync();
+            _isTunTransitioning = true;
+            try
             {
-                if (!Store.TryLoadParsedConfig(_activeTunPrimary, out var pCfg, out var err) || pCfg == null)
-                    return (false, $"Cannot load primary config: {err}");
+                if (returnToPrimary)
+                {
+                    if (!Store.TryLoadParsedConfig(_activeTunPrimary, out var pCfg, out var err) || pCfg == null)
+                        return (false, $"Cannot load primary config: {err}");
 
-                _activeTunCurrentNode = _activeTunPrimary;
-                _activeTunCurrentCfg = pCfg;
-                _tunFailover.ResetToPrimary("Manual return to Primary");
-                _lastSwitchReason = "Manual return to Primary";
+                    _activeTunCurrentNode = _activeTunPrimary;
+                    _activeTunCurrentCfg = pCfg;
+                    _tunFailover.ResetToPrimary("Manual return to Primary");
+                    _lastSwitchReason = "Manual return to Primary";
+                    _lastSwitchAtUtc = DateTime.UtcNow;
+
+                    var res = await LaunchTunProcessLockedAsync(_activeTunPrimary, _activeTunPrimary, pCfg, dropKillSwitchFirst: false);
+                    if (res.Success) LogService.Info($"RyanVPN manually returned to Primary ({_activeTunPrimary.DisplayName}).");
+                    WriteServiceStateFile();
+                    PublishTelemetrySnapshot(0, 0, 0, 0, 0);
+                    return res;
+                }
+
+                if (_activeTunPrimary.BackupProfileIds.Count == 0)
+                    return (false, "No backup sub-config attached to this profile.");
+
+                int nextIdx = _tunFailover.IsOnBackup
+                    ? (_tunFailover.ActiveBackupIndex + 1) % _activeTunPrimary.BackupProfileIds.Count
+                    : 0;
+
+                var bak = Store.FindById(_activeTunPrimary.BackupProfileIds[nextIdx]);
+                if (bak == null)
+                    return (false, $"Backup #{nextIdx + 1} profile was not found.");
+                if (!Store.TryLoadParsedConfig(bak, out var bCfg, out var bErr) || bCfg == null)
+                    return (false, $"Cannot load Backup #{nextIdx + 1}: {bErr}");
+
+                _activeTunCurrentNode = bak;
+                _activeTunCurrentCfg = bCfg;
+                _tunFailover.MarkManualBackupSwitch(nextIdx, DateTime.UtcNow, $"Manual switch to Backup #{nextIdx + 1} ({bak.DisplayName})");
+                _lastSwitchReason = _tunFailover.LastSwitchReason;
                 _lastSwitchAtUtc = DateTime.UtcNow;
 
-                var res = await LaunchTunProcessAsync(_activeTunPrimary, _activeTunPrimary, pCfg);
-                if (res.Success) LogService.Info($"RyanVPN manually returned to Primary ({_activeTunPrimary.DisplayName}).");
+                var swRes = await LaunchTunProcessLockedAsync(_activeTunPrimary, bak, bCfg, dropKillSwitchFirst: false);
+                if (swRes.Success) LogService.Info($"RyanVPN switched to Backup #{nextIdx + 1}: {bak.DisplayName}");
+                WriteServiceStateFile();
                 PublishTelemetrySnapshot(0, 0, 0, 0, 0);
-                return res;
+                return swRes;
             }
-
-            if (_activeTunPrimary.BackupProfileIds.Count == 0)
-                return (false, "No backup sub-config attached to this profile.");
-
-            int nextIdx = _tunFailover.IsOnBackup
-                ? (_tunFailover.ActiveBackupIndex + 1) % _activeTunPrimary.BackupProfileIds.Count
-                : 0;
-
-            var bak = Store.FindById(_activeTunPrimary.BackupProfileIds[nextIdx]);
-            if (bak == null)
-                return (false, $"Backup #{nextIdx + 1} profile was not found.");
-            if (!Store.TryLoadParsedConfig(bak, out var bCfg, out var bErr) || bCfg == null)
-                return (false, $"Cannot load Backup #{nextIdx + 1}: {bErr}");
-
-            _activeTunCurrentNode = bak;
-            _activeTunCurrentCfg = bCfg;
-            _tunFailover.MarkManualBackupSwitch(nextIdx, DateTime.UtcNow, $"Manual switch to Backup #{nextIdx + 1} ({bak.DisplayName})");
-            _lastSwitchReason = _tunFailover.LastSwitchReason;
-            _lastSwitchAtUtc = DateTime.UtcNow;
-
-            var swRes = await LaunchTunProcessAsync(_activeTunPrimary, bak, bCfg);
-            if (swRes.Success) LogService.Info($"RyanVPN switched to Backup #{nextIdx + 1}: {bak.DisplayName}");
-            PublishTelemetrySnapshot(0, 0, 0, 0, 0);
-            return swRes;
+            finally
+            {
+                _isTunTransitioning = false;
+                ExtendNetEventGraceWindow(12000);
+                _tunLifecycleGate.Release();
+            }
         }
 
         private void StartTunStandbyMonitorLoop()
@@ -607,66 +960,170 @@ namespace RyanDPI.Vpn
 
             _ = Task.Run(async () =>
             {
-                while (!ct.IsCancellationRequested && IsTunRunning)
+                int zombieStreak = 0;
+                int probeTickCount = 0;
+                while (!ct.IsCancellationRequested && _activeTunPrimary != null)
                 {
                     try
                     {
-                        await Task.Delay(TimeSpan.FromSeconds(15), ct);
-                        if (!IsTunRunning || _activeTunPrimary == null) break;
+                        // 20-second in-tunnel watchdog (with zero CPU busy-waiting)
+                        await Task.Delay(TimeSpan.FromSeconds(20), ct);
+                        if (ct.IsCancellationRequested || _activeTunPrimary == null) break;
+                        if (IsInTunTransitionOrGraceWindow) continue;
+
+                        // 1. Check if sing-box exited unexpectedly
+                        if (!IsLocalTunProcessAlive)
+                        {
+                            var delay = _tunBackoff.NextDelay();
+                            LogService.Warn($"[Watchdog] sing-box exited unexpectedly -> recovering after {delay.TotalSeconds:0}s backoff...");
+                            await Task.Delay(delay, ct);
+                            await RestartActiveTunForRecoveryAsync("Watchdog: sing-box exited");
+                            continue;
+                        }
+
+                        // 2. Check if VM LAN IP changed while Allow LAN Clients is active -> auto-rebind & refresh firewall rule
+                        if (Store.Settings.AllowLanClients &&
+                            TryDetectValidRfc1918LanIpv4(out var currentLanIp) &&
+                            !string.IsNullOrWhiteSpace(_activeLanBindIp) &&
+                            !string.Equals(currentLanIp, _activeLanBindIp, StringComparison.OrdinalIgnoreCase))
+                        {
+                            LogService.Warn($"[Watchdog] VM LAN IP changed ({_activeLanBindIp} -> {currentLanIp}) -> rebinding LAN Share & firewall...");
+                            await RestartActiveTunForRecoveryAsync($"VM LAN IP changed ({_activeLanBindIp} -> {currentLanIp})");
+                            continue;
+                        }
+
+                        // 3. Probe active tunnel connectivity, live RX bytes, and (every 3rd tick = 60s or on 1st tick) Roblox/Discord TLS!
+                        probeTickCount++;
+                        bool runAppTlsProbe = Store.Settings.Mode == VpnTunnelMode.FullTunnel && (probeTickCount == 1 || probeTickCount % 3 == 0);
+                        var probe = await ProbeActiveTunnelHealthAsync(TunClashApiPort, _tunApiSecret, checkAppTls: runAppTlsProbe, ct);
+
+                        // 4. Anti-zombie check: if connected with 0 B RX and probe fails (or 2 consecutive failed probes), recover with backoff!
+                        if (!probe.ConnectivityOk)
+                        {
+                            zombieStreak++;
+                            if ((probe.TotalRxBytes == 0 && zombieStreak >= 1) || zombieStreak >= 2)
+                            {
+                                zombieStreak = 0;
+                                var delay = _tunBackoff.NextDelay();
+                                LogService.Warn($"[Anti-Zombie] Tunnel failed probe (RX={probe.TotalRxBytes} B) -> recovering after {delay.TotalSeconds:0}s backoff...");
+                                await Task.Delay(delay, ct);
+                                if (ct.IsCancellationRequested) break;
+                                await RestartActiveTunForRecoveryAsync(probe.TotalRxBytes == 0 ? "Anti-zombie 0-RX recovery" : "Watchdog dead-tunnel recovery");
+                                continue;
+                            }
+                        }
+                        else
+                        {
+                            zombieStreak = 0;
+                            if (Environment.TickCount64 - _lastHealthySinceTick >= 30000)
+                            {
+                                _tunBackoff.Reset();
+                            }
+                        }
+
+                        // 5. Roblox HTTPS TLS probe failover guard (prevents silently landing on a Roblox-blocked NL exit IP!)
+                        if (runAppTlsProbe && probe.ConnectivityOk && _activeTunCurrentNode != null && _activeTunPrimary.BackupProfileIds.Count > 0)
+                        {
+                            var rbxDecision = _tunFailover.EvaluateRobloxTlsProbe(
+                                connectivityOk: probe.ConnectivityOk,
+                                robloxTlsOk: probe.RobloxOk,
+                                primaryId: _activeTunPrimary.Id,
+                                activeNodeId: _activeTunCurrentNode.Id,
+                                backupIds: _activeTunPrimary.BackupProfileIds,
+                                nowUtc: DateTime.UtcNow);
+
+                            if (rbxDecision.Action != FailoverAction.None)
+                            {
+                                await ApplyFailoverDecisionAsync(rbxDecision);
+                                continue;
+                            }
+                            if (!probe.RobloxOk && !string.IsNullOrWhiteSpace(rbxDecision.Reason))
+                            {
+                                LogService.Warn($"[Roblox TLS Watchdog] {rbxDecision.Reason}");
+                            }
+                        }
+
                         if (_activeTunPrimary.FailoverStrategy != FailoverStrategy.SingleSessionStandby) continue;
                         if (_activeTunPrimary.BackupProfileIds.Count == 0) continue;
 
-                        // Probe active tunnel reachability & latency via Clash API delay test (or HTTPS 204)
-                        var (reachable, latencyMs) = await ProbeActiveTunnelViaClashOrHttpAsync(TunClashApiPort, _tunApiSecret, ct);
-
                         var decision = _tunFailover.EvaluateActiveProbe(
-                            reachable, latencyMs, _activeTunPrimary.BackupProfileIds.Count, DateTime.UtcNow);
+                            probe.ConnectivityOk, probe.LatencyMs, _activeTunPrimary.BackupProfileIds, DateTime.UtcNow);
 
-                        if (decision.Action == FailoverAction.SwitchToBackup &&
-                            decision.TargetBackupIndex >= 0 &&
-                            decision.TargetBackupIndex < _activeTunPrimary.BackupProfileIds.Count)
+                        if (decision.Action != FailoverAction.None)
                         {
-                            var bak = Store.FindById(_activeTunPrimary.BackupProfileIds[decision.TargetBackupIndex]);
-                            if (bak != null && Store.TryLoadParsedConfig(bak, out var bCfg, out _) && bCfg != null)
-                            {
-                                LogService.Warn($"[Failover] {decision.Reason} -> Switching cleanly to Backup #{decision.TargetBackupIndex + 1} ({bak.DisplayName})...");
-                                _activeTunCurrentNode = bak;
-                                _activeTunCurrentCfg = bCfg;
-                                _lastSwitchReason = decision.Reason;
-                                _lastSwitchAtUtc = DateTime.UtcNow;
-                                await LaunchTunProcessAsync(_activeTunPrimary, bak, bCfg);
-                                WriteServiceStateFile();
-                                StatusChanged?.Invoke($"Switched to Backup #{decision.TargetBackupIndex + 1}: {bak.DisplayName}");
-                            }
+                            await ApplyFailoverDecisionAsync(decision);
                             continue;
                         }
 
                         // Auto-failback check after cooldown (default 12 min so 10-min Proton WG session expires cleanly!)
                         if (_tunFailover.IsFailbackProbeDue(DateTime.UtcNow) &&
+                            !_tunFailover.IsNodeRobloxBlocked(_activeTunPrimary.Id, DateTime.UtcNow) &&
                             Store.TryLoadParsedConfig(_activeTunPrimary, out var pCfg, out _) && pCfg != null)
                         {
                             var (pReachable, pPing) = await ProbeEndpointPingAsync(pCfg.EndpointHost, ct);
-                            var fbDecision = _tunFailover.EvaluatePrimaryFailbackProbe(pReachable, pPing, latencyMs, DateTime.UtcNow);
+                            var fbDecision = _tunFailover.EvaluatePrimaryFailbackProbe(pReachable, pPing, probe.LatencyMs, DateTime.UtcNow);
                             if (fbDecision.Action == FailoverAction.FailbackToPrimary)
                             {
-                                LogService.Info($"[Auto-Failback] {fbDecision.Reason}");
-                                _activeTunCurrentNode = _activeTunPrimary;
-                                _activeTunCurrentCfg = pCfg;
-                                _lastSwitchReason = fbDecision.Reason;
-                                _lastSwitchAtUtc = DateTime.UtcNow;
-                                await LaunchTunProcessAsync(_activeTunPrimary, _activeTunPrimary, pCfg);
-                                WriteServiceStateFile();
-                                StatusChanged?.Invoke($"Auto-failed back to Primary: {_activeTunPrimary.DisplayName}");
+                                await ApplyFailoverDecisionAsync(fbDecision);
                             }
                         }
                     }
                     catch (OperationCanceledException) { break; }
                     catch (Exception ex)
                     {
-                        LogService.Warn($"Standby failover monitor warning: {ex.Message}");
+                        LogService.Warn($"Watchdog monitor warning: {ex.Message}");
                     }
                 }
             }, ct);
+        }
+
+        private async Task ApplyFailoverDecisionAsync(FailoverDecision decision)
+        {
+            if (_activeTunPrimary == null) return;
+            await _tunLifecycleGate.WaitAsync();
+            _isTunTransitioning = true;
+            try
+            {
+                if (decision.Action == FailoverAction.FailbackToPrimary)
+                {
+                    if (Store.TryLoadParsedConfig(_activeTunPrimary, out var pCfg, out _) && pCfg != null)
+                    {
+                        LogService.Info($"[Failover] {decision.Reason}");
+                        _activeTunCurrentNode = _activeTunPrimary;
+                        _activeTunCurrentCfg = pCfg;
+                        _lastSwitchReason = decision.Reason;
+                        _lastSwitchAtUtc = DateTime.UtcNow;
+                        await LaunchTunProcessLockedAsync(_activeTunPrimary, _activeTunPrimary, pCfg, dropKillSwitchFirst: false);
+                        WriteServiceStateFile();
+                        StatusChanged?.Invoke($"Returned to Primary: {_activeTunPrimary.DisplayName}");
+                        PublishTelemetrySnapshot(0, 0, 0, 0, 0);
+                    }
+                }
+                else if (decision.Action == FailoverAction.SwitchToBackup &&
+                         decision.TargetBackupIndex >= 0 &&
+                         decision.TargetBackupIndex < _activeTunPrimary.BackupProfileIds.Count)
+                {
+                    var bak = Store.FindById(_activeTunPrimary.BackupProfileIds[decision.TargetBackupIndex]);
+                    if (bak != null && Store.TryLoadParsedConfig(bak, out var bCfg, out _) && bCfg != null)
+                    {
+                        LogService.Warn($"[Failover] {decision.Reason} -> Switching cleanly to Backup #{decision.TargetBackupIndex + 1} ({bak.DisplayName})...");
+                        _activeTunCurrentNode = bak;
+                        _activeTunCurrentCfg = bCfg;
+                        _lastSwitchReason = decision.Reason;
+                        _lastSwitchAtUtc = DateTime.UtcNow;
+                        await LaunchTunProcessLockedAsync(_activeTunPrimary, bak, bCfg, dropKillSwitchFirst: false);
+                        WriteServiceStateFile();
+                        StatusChanged?.Invoke($"Switched to Backup #{decision.TargetBackupIndex + 1}: {bak.DisplayName}");
+                        PublishTelemetrySnapshot(0, 0, 0, 0, 0);
+                    }
+                }
+            }
+            finally
+            {
+                _isTunTransitioning = false;
+                ExtendNetEventGraceWindow(12000);
+                _tunLifecycleGate.Release();
+            }
         }
 
         // ==================== MODE C: SMART FIREFOX BRIDGE (127.0.0.1:25344, NO TUN) ====================
@@ -687,18 +1144,32 @@ namespace RyanDPI.Vpn
                 dpiSettings.Save();
             }
 
+            // Mode C Mutual Exclusion: Smart Firefox Bridge (Host PC) automatically disables Inside VM Allow LAN Clients!
+            var (disabledOther, exclusionNotice) = ModeCMutualExclusion.Apply(Store.Settings, ModeCFeature.HostSmartFirefoxBridge);
+            if (disabledOther)
+            {
+                LogService.Info($"[Mode C Guard] {exclusionNotice}");
+                if (!_bridgeOnlyNoFirewall)
+                {
+                    RemoveLanShareFirewallRule();
+                    _firewallSync.MarkLanShareApplied(false, 0, "", "");
+                }
+            }
+
             await StopSmartFirefoxBridgeAsync();
 
             Store.Settings.SmartBridgeEnabled = true;
+            Store.Settings.AllowLanClients = false;
             Store.Save();
 
             _bridgeState.Reset();
             _bridgeMonitorCts = new CancellationTokenSource();
             var ct = _bridgeMonitorCts.Token;
 
-            if (!_bridgeOnlyNoFirewall)
+            if (!_bridgeOnlyNoFirewall && _firewallSync.NeedsSingBoxAllowUpdate(sbExe))
             {
                 EnsureSingBoxFirewallAllowed(sbExe);
+                _firewallSync.MarkSingBoxAllowApplied(sbExe);
             }
 
             // Immediate initial route selection
@@ -860,6 +1331,7 @@ namespace RyanDPI.Vpn
 
         public void EmergencyStopAllSync()
         {
+            RemoveInProcessPowerNetworkHooks();
             try { _telemetryCts?.Cancel(); } catch { }
             try { _tunMonitorCts?.Cancel(); } catch { }
             try { _bridgeMonitorCts?.Cancel(); } catch { }
@@ -877,6 +1349,7 @@ namespace RyanDPI.Vpn
             {
                 RemoveKillSwitchRules();
                 RemoveLanShareFirewallRule();
+                _firewallSync.InvalidateAll();
                 TryDeleteServiceStateFile();
             }
 
@@ -897,9 +1370,11 @@ namespace RyanDPI.Vpn
             try
             {
                 Directory.CreateDirectory(RuntimeDir);
-                var role = _tunFailover.IsOnBackup
-                    ? $"24/7 Backup #{_tunFailover.ActiveBackupIndex + 1}"
-                    : (_activeTunPrimary?.FailoverStrategy == FailoverStrategy.SeamlessUrlTest ? "24/7 Auto" : "24/7 Always-On");
+                var role = _isRecovering
+                    ? "Recovering"
+                    : (_tunFailover.IsOnBackup
+                        ? $"24/7 Backup #{_tunFailover.ActiveBackupIndex + 1}"
+                        : (_activeTunPrimary?.FailoverStrategy == FailoverStrategy.SeamlessUrlTest ? "24/7 Auto" : "24/7 Always-On"));
                 var dto = new VpnServiceStateDto
                 {
                     Running = IsLocalTunProcessAlive,
@@ -913,13 +1388,17 @@ namespace RyanDPI.Vpn
                         ? $"{_activeTunCurrentNode.FlagEmoji} {_activeTunCurrentNode.DisplayName}"
                         : "RyanVPN",
                     ActiveEndpoint = _activeTunCurrentCfg?.EndpointDisplay ?? string.Empty,
-                    LanShareAddress = Store.Settings.AllowLanClients
-                        ? $"{DetectPrimaryLanIpv4()}:{Store.Settings.LanProxyPort}"
-                        : string.Empty,
+                    LanShareAddress = Store.Settings.AllowLanClients && !string.IsNullOrWhiteSpace(_activeLanBindIp)
+                        ? $"{_activeLanBindIp}:{Store.Settings.LanProxyPort}"
+                        : (Store.Settings.AllowLanClients && TryDetectValidRfc1918LanIpv4(out var lanIp)
+                            ? $"{lanIp}:{Store.Settings.LanProxyPort}"
+                            : string.Empty),
                     Mode = Store.Settings.Mode,
                     ConnectedSinceUtc = _connectedSinceUtc,
-                    LastSwitchReason = _lastSwitchReason,
+                    LastSwitchReason = _isRecovering ? _recoveryStatus : _lastSwitchReason,
                     LastSwitchAtUtc = _lastSwitchAtUtc,
+                    Recovering = _isRecovering,
+                    RecoveryStatus = _recoveryStatus,
                     UpdatedAtUtc = DateTime.UtcNow
                 };
                 File.WriteAllText(ServiceStatePath, JsonSerializer.Serialize(dto), Utf8NoBom);
@@ -1031,19 +1510,30 @@ namespace RyanDPI.Vpn
             DateTime? switchAt = _lastSwitchAtUtc;
             VpnTunnelMode tunMode = Store.Settings.Mode;
 
+            bool isRecovering = _isRecovering;
+            string recoveryStatus = _recoveryStatus;
+
             if (IsLocalTunProcessAlive && _activeTunCurrentNode != null)
             {
-                activeRole = _tunFailover.IsOnBackup
-                    ? $"Backup #{_tunFailover.ActiveBackupIndex + 1}"
-                    : (_activeTunPrimary?.FailoverStrategy == FailoverStrategy.SeamlessUrlTest ? "Auto (urltest)" : "Primary");
+                activeRole = _isRecovering
+                    ? "Recovering"
+                    : (_tunFailover.IsOnBackup
+                        ? $"Backup #{_tunFailover.ActiveBackupIndex + 1}"
+                        : (_activeTunPrimary?.FailoverStrategy == FailoverStrategy.SeamlessUrlTest ? "Auto (urltest)" : "Primary"));
                 activeName = $"{_activeTunCurrentNode.FlagEmoji} {_activeTunCurrentNode.DisplayName}";
                 activeEndpoint = _activeTunCurrentCfg?.EndpointDisplay ?? "";
-                lanShareAddr = Store.Settings.AllowLanClients ? $"{DetectPrimaryLanIpv4()}:{Store.Settings.LanProxyPort}" : string.Empty;
+                lanShareAddr = Store.Settings.AllowLanClients
+                    ? (!string.IsNullOrWhiteSpace(_activeLanBindIp)
+                        ? $"{_activeLanBindIp}:{Store.Settings.LanProxyPort}"
+                        : (TryDetectValidRfc1918LanIpv4(out var liveLan) ? $"{liveLan}:{Store.Settings.LanProxyPort}" : string.Empty))
+                    : string.Empty;
             }
             else if (IsVpnServiceRunning)
             {
                 var svcState = ReadServiceStateFile();
-                activeRole = svcState?.ActiveNodeRole ?? "24/7 Always-On";
+                isRecovering = svcState?.Recovering ?? false;
+                recoveryStatus = svcState?.RecoveryStatus ?? string.Empty;
+                activeRole = isRecovering ? "Recovering" : (svcState?.ActiveNodeRole ?? "24/7 Always-On");
                 activeName = !string.IsNullOrWhiteSpace(svcState?.ActiveNodeName)
                     ? svcState!.ActiveNodeName
                     : (Store.FindById(Store.Settings.SelectedProfileId)?.DisplayName ?? "RyanVPN 24/7");
@@ -1089,7 +1579,9 @@ namespace RyanDPI.Vpn
                 ConnectedSinceUtc = sinceUtc,
                 LastSwitchReason = switchReason,
                 LastSwitchAtUtc = switchAt,
-                LanShareAddress = lanShareAddr
+                LanShareAddress = lanShareAddr,
+                IsRecovering = isRecovering,
+                RecoveryStatus = recoveryStatus
             });
         }
 
@@ -1227,18 +1719,48 @@ namespace RyanDPI.Vpn
 
         // ==================== HELPERS ====================
 
-        private static async Task<(bool Reachable, int LatencyMs)> ProbeActiveTunnelViaClashOrHttpAsync(
-            int clashPort, string secret, CancellationToken ct)
+        private readonly record struct TunnelHealthProbe(
+            bool ConnectivityOk,
+            int LatencyMs,
+            long TotalRxBytes,
+            bool DiscordOk,
+            bool RobloxOk);
+
+        private static async Task<TunnelHealthProbe> ProbeActiveTunnelHealthAsync(
+            int clashPort, string secret, bool checkAppTls, CancellationToken ct)
         {
+            long rxTotal = 0;
+            bool reachable = false;
+            int latencyMs = 0;
+
+            using var apiHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(4) };
+
+            // 1. Read real downloadTotal from Clash API (works even in headless 24/7 Service mode!)
+            try
+            {
+                using var cReq = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{clashPort}/connections");
+                if (!string.IsNullOrEmpty(secret))
+                    cReq.Headers.TryAddWithoutValidation("Authorization", $"Bearer {secret}");
+                using var cResp = await apiHttp.SendAsync(cReq, ct);
+                if (cResp.IsSuccessStatusCode)
+                {
+                    var body = await cResp.Content.ReadAsStringAsync(ct);
+                    using var doc = JsonDocument.Parse(body);
+                    if (doc.RootElement.TryGetProperty("downloadTotal", out var dlEl))
+                        rxTotal = dlEl.GetInt64();
+                }
+            }
+            catch { }
+
+            // 2. General connectivity & latency via Clash API delay test
             var sw = Stopwatch.StartNew();
             try
             {
-                using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(4) };
                 using var req = new HttpRequestMessage(HttpMethod.Get,
                     $"http://127.0.0.1:{clashPort}/proxies/wg-active/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=3500");
                 if (!string.IsNullOrEmpty(secret))
                     req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {secret}");
-                using var resp = await http.SendAsync(req, ct);
+                using var resp = await apiHttp.SendAsync(req, ct);
                 sw.Stop();
                 if (resp.IsSuccessStatusCode)
                 {
@@ -1246,24 +1768,63 @@ namespace RyanDPI.Vpn
                     using var doc = JsonDocument.Parse(body);
                     if (doc.RootElement.TryGetProperty("delay", out var dEl) && dEl.GetInt32() > 0)
                     {
-                        return (true, dEl.GetInt32());
+                        reachable = true;
+                        latencyMs = dEl.GetInt32();
                     }
                 }
             }
             catch { }
 
             // Fallback lightweight HTTPS 204 probe
+            if (!reachable)
+            {
+                try
+                {
+                    sw.Restart();
+                    using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(4) };
+                    using var resp = await http.GetAsync("https://www.gstatic.com/generate_204", ct);
+                    sw.Stop();
+                    reachable = (int)resp.StatusCode is >= 200 and < 400;
+                    latencyMs = (int)sw.ElapsedMilliseconds;
+                }
+                catch { }
+            }
+
+            // 3. Optional lightweight HTTPS TLS probes to Roblox & Discord (detects Roblox edge TLS reset / curl 35!)
+            bool discordOk = reachable;
+            bool robloxOk = reachable;
+            if (reachable && checkAppTls)
+            {
+                var rbxTask = ProbeHttpsTlsHandshakeAsync("https://www.roblox.com/", ct);
+                var dscTask = ProbeHttpsTlsHandshakeAsync("https://discord.com/", ct);
+                await Task.WhenAll(rbxTask, dscTask);
+                robloxOk = rbxTask.Result;
+                discordOk = dscTask.Result;
+            }
+
+            return new TunnelHealthProbe(reachable, latencyMs, rxTotal, discordOk, robloxOk);
+        }
+
+        private static async Task<bool> ProbeHttpsTlsHandshakeAsync(string url, CancellationToken ct)
+        {
             try
             {
-                sw.Restart();
-                using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(4) };
-                using var resp = await http.GetAsync("https://www.gstatic.com/generate_204", ct);
-                sw.Stop();
-                return ((int)resp.StatusCode is >= 200 and < 400, (int)sw.ElapsedMilliseconds);
+                using var handler = new SocketsHttpHandler
+                {
+                    AllowAutoRedirect = false,
+                    ConnectTimeout = TimeSpan.FromSeconds(4),
+                    PooledConnectionLifetime = TimeSpan.Zero
+                };
+                using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
+                using var req = new HttpRequestMessage(HttpMethod.Head, url);
+                req.Headers.TryAddWithoutValidation("User-Agent", "RyanPrivacy-HealthProbe/4.1");
+                using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+                // Any HTTP status code proves TLS handshake completed cleanly (unlike curl 35 / SSL reset)
+                return (int)resp.StatusCode is >= 100 and < 600;
             }
             catch
             {
-                return (false, 0);
+                return false;
             }
         }
 
@@ -1426,13 +1987,13 @@ namespace RyanDPI.Vpn
                 $"advfirewall firewall add rule name=\"{SingBoxAllowRuleName}\" dir=out action=allow program=\"{sbExe}\" profile=any enable=yes", 8000);
         }
 
-        private static void ApplyLanShareFirewallRule(int port, string? explicitHostIp)
+        private static void ApplyLanShareFirewallRule(int port, string remoteScope, string? localBindIp = null)
         {
-            var remoteScope = string.IsNullOrWhiteSpace(explicitHostIp)
-                ? "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
-                : explicitHostIp.Trim();
+            var localArg = !string.IsNullOrWhiteSpace(localBindIp) && SingBoxConfigBuilder.IsValidRfc1918LanBindIp(localBindIp)
+                ? $" localip={localBindIp.Trim()}"
+                : string.Empty;
             CommandRunner.Run("netsh.exe",
-                $"advfirewall firewall add rule name=\"{LanShareRuleName}\" dir=in action=allow protocol=TCP localport={port} remoteip={remoteScope} profile=any enable=yes",
+                $"advfirewall firewall add rule name=\"{LanShareRuleName}\" dir=in action=allow protocol=TCP localport={port}{localArg} remoteip={remoteScope} profile=any enable=yes",
                 8000);
         }
 
@@ -1443,20 +2004,32 @@ namespace RyanDPI.Vpn
 
         private string KillSwitchFlagPath => Path.Combine(RuntimeDir, "killswitch_active.flag");
 
+        private static void DeleteKillSwitchAllowRulesOnly()
+        {
+            foreach (var suffix in new[] { "Allow SingBox", "Allow LAN", "Allow LAN In", "Allow TUN", "Allow DHCP", "Allow DHCP In", "Allow WG" })
+            {
+                CommandRunner.Run("netsh.exe", $"advfirewall firewall delete rule name=\"{KillSwitchRulePrefix} {suffix}\"", 6000);
+            }
+        }
+
         private void ApplyKillSwitchRules(string sbExe, List<(string Host, int Port)> allowedEndpoints)
         {
             // Real Windows Firewall Kill Switch (used strictly in Full Tunnel / VM mode):
-            // Allows sing-box.exe, RFC1918/loopback LAN (keeps Host<->VM LAN proxy reachable!),
-            // TUN interface subnets (172.19.0.0/30, fdfe:dcba:9876::/126), and WireGuard endpoints,
-            // while setting Default Outbound = Block so if TUN ever drops, zero internet traffic leaks!
+            // Allows sing-box.exe, RFC1918/loopback LAN (both OUT + IN so Host<->VM LAN proxy & VMware NAT work!),
+            // TUN interface subnets, DHCP OUT (68->67 + broadcast) + DHCP IN (67->68), and WireGuard endpoints,
+            // while setting Default Outbound = Block so zero non-VPN internet traffic leaks!
             CommandRunner.Run("netsh.exe",
                 $"advfirewall firewall add rule name=\"{KillSwitchRulePrefix} Allow SingBox\" dir=out action=allow program=\"{sbExe}\" profile=any enable=yes", 8000);
             CommandRunner.Run("netsh.exe",
-                $"advfirewall firewall add rule name=\"{KillSwitchRulePrefix} Allow LAN\" dir=out action=allow remoteip=127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16 profile=any enable=yes", 8000);
+                $"advfirewall firewall add rule name=\"{KillSwitchRulePrefix} Allow LAN\" dir=out action=allow remoteip=127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,255.255.255.255 profile=any enable=yes", 8000);
+            CommandRunner.Run("netsh.exe",
+                $"advfirewall firewall add rule name=\"{KillSwitchRulePrefix} Allow LAN In\" dir=in action=allow remoteip=127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16 profile=any enable=yes", 8000);
             CommandRunner.Run("netsh.exe",
                 $"advfirewall firewall add rule name=\"{KillSwitchRulePrefix} Allow TUN\" dir=out action=allow localip=172.19.0.0/30,fdfe:dcba:9876::/126 profile=any enable=yes", 8000);
             CommandRunner.Run("netsh.exe",
                 $"advfirewall firewall add rule name=\"{KillSwitchRulePrefix} Allow DHCP\" dir=out action=allow protocol=UDP localport=68 remoteport=67 profile=any enable=yes", 8000);
+            CommandRunner.Run("netsh.exe",
+                $"advfirewall firewall add rule name=\"{KillSwitchRulePrefix} Allow DHCP In\" dir=in action=allow protocol=UDP localport=68 remoteport=67 profile=any enable=yes", 8000);
             foreach (var (host, port) in allowedEndpoints.Distinct())
             {
                 if (IPAddress.TryParse(host, out _))
@@ -1468,20 +2041,33 @@ namespace RyanDPI.Vpn
             Directory.CreateDirectory(RuntimeDir);
             File.WriteAllText(KillSwitchFlagPath, DateTime.UtcNow.ToString("O"));
             CommandRunner.Run("netsh.exe", "advfirewall set allprofiles firewallpolicy blockinbound,blockoutbound", 8000);
-            LogService.Info("RyanVPN Kill Switch activated (LAN + TUN + WireGuard allowed; non-VPN outbound blocked).");
+            LogService.Info("RyanVPN Kill Switch activated (LAN + DHCP IN/OUT + TUN + WireGuard allowed; non-VPN outbound blocked).");
         }
 
         private void RemoveKillSwitchRules()
         {
-            if (File.Exists(KillSwitchFlagPath))
+            // Always restore allowoutbound if flag exists, any Kill Switch rule exists, OR policy is stuck in BlockOutbound!
+            bool needsPolicyReset = File.Exists(KillSwitchFlagPath);
+            if (!needsPolicyReset)
+            {
+                var q = CommandRunner.Run("netsh.exe", $"advfirewall firewall show rule name=\"{KillSwitchRulePrefix} Allow SingBox\"", 4000);
+                needsPolicyReset = q.ExitCode == 0;
+            }
+            if (!needsPolicyReset)
+            {
+                var pol = CommandRunner.Run("netsh.exe", "advfirewall show allprofiles firewallpolicy", 4000);
+                needsPolicyReset = pol.CombinedOutput.Contains("BlockOutbound", StringComparison.OrdinalIgnoreCase);
+            }
+            if (needsPolicyReset)
             {
                 CommandRunner.Run("netsh.exe", "advfirewall set allprofiles firewallpolicy blockinbound,allowoutbound", 8000);
-                try { File.Delete(KillSwitchFlagPath); } catch { }
+                try { if (File.Exists(KillSwitchFlagPath)) File.Delete(KillSwitchFlagPath); } catch { }
             }
-            foreach (var suffix in new[] { "Allow SingBox", "Allow LAN", "Allow TUN", "Allow DHCP", "Allow WG" })
-            {
-                CommandRunner.Run("netsh.exe", $"advfirewall firewall delete rule name=\"{KillSwitchRulePrefix} {suffix}\"", 6000);
-            }
+            DeleteKillSwitchAllowRulesOnly();
+            // Clean up any stale orphan TUN default routes
+            CommandRunner.Run("route.exe", "delete 0.0.0.0 mask 0.0.0.0 172.19.0.1", 4000);
+            CommandRunner.Run("route.exe", "delete 0.0.0.0 mask 0.0.0.0 172.19.0.2", 4000);
+            _firewallSync.MarkKillSwitchApplied(false, string.Empty, Array.Empty<(string, int)>());
         }
 
         public void Dispose()
