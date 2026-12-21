@@ -279,17 +279,32 @@ namespace RyanDPI.Services
             var results = new List<DiscordDiagnosticCheck>();
             var detection = DetectInstalledAndRunningClients();
 
-            // Route HTTPS checks through local RyanDPI SOCKS5 engine when running (since RyanPrivacy.exe
-            // itself is excluded from ProxiFyre to prevent loops, direct UseProxy=false would bypass RyanDPI!).
+            // Phase 4 External DPI Conflict Guard: NEVER pretend RyanDPI passed diagnostics if zapret/GoodbyeDPI/winws is overriding packets!
+            var conflict = ExternalDpiConflictService.DetectConflicts();
+            if (conflict.HasConflicts)
+            {
+                results.Add(new DiscordDiagnosticCheck
+                {
+                    Name = "External DPI Conflict (Invalidates Test)",
+                    Passed = false,
+                    IsWarning = true,
+                    StatusLabel = "Conflict",
+                    LatencyMs = 0,
+                    Detail = conflict.BannerMessage + " Pause external DPI first so results reflect RyanDPI accurately."
+                });
+            }
+
+            // Route HTTPS checks through local RyanDPI SOCKS5 engine when running in ByeDPI/Brazil mode;
+            // in Russia Kernel WinWS mode, WinDivert handles kernel packets directly so UseProxy stays false!
             int enginePort = settings.ActiveLocalEnginePort;
-            bool engineAlive = await IsLocalTcpPortOpenAsync("127.0.0.1", enginePort, 800, ct);
+            bool useLocalSocks = !settings.UsesKernelWinWsEngine && await IsLocalTcpPortOpenAsync("127.0.0.1", enginePort, 800, ct);
 
             using var handler = new SocketsHttpHandler
             {
                 AllowAutoRedirect = true,
                 ConnectTimeout = TimeSpan.FromSeconds(5),
-                UseProxy = engineAlive,
-                Proxy = engineAlive ? new WebProxy($"socks5://127.0.0.1:{enginePort}") : null
+                UseProxy = useLocalSocks,
+                Proxy = useLocalSocks ? new WebProxy($"socks5://127.0.0.1:{enginePort}") : null
             };
             using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(7) };
             http.DefaultRequestHeaders.UserAgent.ParseAdd($"RyanPrivacy-DiscordDiag/{AutoUpdateService.GetCurrentVersionString()}");

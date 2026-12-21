@@ -17,6 +17,12 @@ namespace RyanDPI.Models
         CustomSocks5       // User-provided non-Brazil SOCKS5 proxy (US/AR/EU — 100% guaranteed non-BR IP)
     }
 
+    public enum RussiaDpiEngine
+    {
+        KernelWinWs, // Official zapret winws.exe + WinDivert64.sys kernel engine (recommended for Russia TSPU)
+        ByeDpi       // User-space ciadpi.exe + ProxiFyre engine
+    }
+
     public enum DnsProtectionMode
     {
         EncryptedDnsProxy, // dnscrypt-proxy (127.0.0.1 / ::1) - works on Win 10 & 11
@@ -65,23 +71,20 @@ namespace RyanDPI.Models
             "--auto=torst,redirect,ssl_err --oob 1+s --tlsrec 1+s " +
             "--auto=torst,redirect,ssl_err";
 
-        // Russia TSPU-first chain tuned for BOTH zero-breakage app launches (Discord/Steam/Telegram/browsers)
-        // AND YouTube video streams (*.googlevideo.com GGC):
+        // Russia TSPU-first ByeDPI chain (fast -T 1 escalation for Rostelecom/MTS/Beeline/Megafon/Dom.ru):
         // - Dedicated --hosts :googlevideo.com fast-track FIRST (zero impact on Discord or any other app!).
-        // - General Russia TSPU chain (--auto=none): starts with RFC-clean 0ms --tlsrec 1+s --split 1 --mod-http=h,d
-        //   (NEVER drops TTL=1 packets on fresh app launches / Squirrel Update.exe / Steam / non-blocked servers!),
-        //   then auto-escalates blocked IPs in <2s to --split 2 --disorder -1+s --tlsrec 1+s -> --oob 1+s -> fake-SNI
-        //   and caches the fastest winning stage per-IP for 24h (-u 86400 -L 3)!
+        // - General Russia TSPU chain (--auto=none): starts directly with disorder+tlsrec+split (bypasses modern
+        //   stateful RU TSPU without wasting 4-6s on plain --split 1 silent drops), escalating quickly in 1s to
+        //   --oob / --disoob / --fake --ttl 4/6 and caching per-IP for 24h!
         public const string RussiaTspuStrategy =
             "--hosts :googlevideo.com --tlsrec 1+s --tlsrec -5+se --split 2 --disorder 1+s --split 4:14:3+s " +
             "--auto=torst,redirect,ssl_err --hosts :googlevideo.com --split 2 --disoob 1+s --tlsrec -5+se --split 4:14:3+s " +
-            "--auto=torst,redirect,ssl_err --hosts :googlevideo.com --fake -1 --ttl 3 --fake-sni www.wikipedia.org --fake-tls-mod=rand --tlsrec -5+se --disorder 1+s --split 4:14:3+s " +
-            "--auto=torst,redirect,ssl_err --hosts :googlevideo.com --fake -1 --ttl 7 --fake-sni www.wikipedia.org --fake-tls-mod=rand --tlsrec -5+se --disorder 1+s --split 4:14:3+s " +
-            "--auto=none --tlsrec 1+s --split 1 --mod-http=h,d " +
-            "--auto=torst,redirect,ssl_err --split 2 --disorder -1+s --tlsrec 1+s --mod-http=h,d " +
-            "--auto=torst,redirect,ssl_err --oob 1+s --tlsrec 1+s " +
+            "--auto=torst,redirect,ssl_err --hosts :googlevideo.com --fake -1 --ttl 4 --fake-sni www.wikipedia.org --fake-tls-mod=rand --tlsrec -5+se --disorder 1+s --split 4:14:3+s " +
+            "--auto=none --split 2 --disorder -1+s --tlsrec 1+s --mod-http=h,d " +
+            "--auto=torst,redirect,ssl_err --oob 1+s --tlsrec 1+s --mod-http=h,d " +
+            "--auto=torst,redirect,ssl_err --disoob 1+s --tlsrec -5+se --split 2 " +
             "--auto=torst,redirect,ssl_err --fake -1 --ttl 5 --fake-sni www.wikipedia.org --fake-tls-mod=rand --disorder 3+s --tlsrec -5+se " +
-            "--auto=torst,redirect,ssl_err --split 1 --disorder 3+s --tlsrec -5+se --mod-http=h,d " +
+            "--auto=torst,redirect,ssl_err --fake -1 --ttl 7 --fake-sni www.google.com --fake-tls-mod=rand --split 1 --disorder 3+s --tlsrec 1+s " +
             "--auto=torst,redirect,ssl_err";
 
         public const string ClassicByeDpiStrategy =
@@ -109,7 +112,10 @@ namespace RyanDPI.Models
         public string CustomSocksPassword { get; set; } = string.Empty;
 
         public DnsProtectionMode DnsMode { get; set; } = DnsProtectionMode.EncryptedDnsProxy;
+        public bool PreserveExistingSecureDns { get; set; } = true;
         public BypassProfile Profile { get; set; } = BypassProfile.AutoUniversal;
+        public RussiaDpiEngine RussiaEngine { get; set; } = RussiaDpiEngine.KernelWinWs;
+        public string ActiveRussiaStrategyId { get; set; } = "ru-winws-multisplit-badseq";
         public string CustomStrategyArgs { get; set; } = AutoUniversalStrategy;
         public bool BypassLan { get; set; } = true;
         public bool TunnelUdp { get; set; } = false;
@@ -138,6 +144,9 @@ namespace RyanDPI.Models
         public bool UsesBuiltInUsqueService =>
             Region == RegionPreset.Brazil && BrazilTunnel == BrazilTunnelMode.BuiltInWarpMasque;
 
+        public bool UsesKernelWinWsEngine =>
+            Region == RegionPreset.Russia && RussiaEngine == RussiaDpiEngine.KernelWinWs;
+
         public int ActiveLocalEnginePort =>
             UsesBuiltInUsqueService ? UsqueSocksPort : DefaultSocksPort;
 
@@ -156,6 +165,9 @@ namespace RyanDPI.Models
 
                 case RegionPreset.Russia:
                     Profile = BypassProfile.RussiaTspu;
+                    RussiaEngine = RussiaDpiEngine.KernelWinWs;
+                    if (string.IsNullOrWhiteSpace(ActiveRussiaStrategyId))
+                        ActiveRussiaStrategyId = "ru-winws-multisplit-badseq";
                     DnsMode = DnsProtectionMode.EncryptedDnsProxy;
                     TunnelUdp = true;
                     break;
@@ -180,13 +192,14 @@ namespace RyanDPI.Models
             // -i 127.0.0.1 -p 1080 : Loopback-only local SOCKS5 proxy
             // -c 2048              : Supports 2,048 concurrent sockets at half the RAM footprint
             // -b 65536             : 64 KB socket buffer (saturates 2.5 Gbps while keeping RSS tiny)
-            // -u 86400 -T 2 -L 3   : 24h per-IP strategy cache, fast 2s fallback trigger, adaptive sorting
-            var baseFlags = $"-i 127.0.0.1 -p {DefaultSocksPort} -c 2048 -b 65536 -u 86400 -T 2 -L 3";
+            // -u 86400 -T 1/2 -L 3 : 24h per-IP strategy cache, 1s fast escalation on RU TSPU (2s elsewhere)
+            int fallbackTimeoutSec = (Profile == BypassProfile.RussiaTspu || Region == RegionPreset.Russia) ? 1 : 2;
+            var baseFlags = $"-i 127.0.0.1 -p {DefaultSocksPort} -c 2048 -b 65536 -u 86400 -T {fallbackTimeoutSec} -L 3";
 
             var rawStrategy = Profile switch
             {
                 BypassProfile.TurkeyBtk => TurkeyBtkStrategy,
-                BypassProfile.RussiaTspu => RussiaTspuStrategy,
+                BypassProfile.RussiaTspu => Services.RussiaTspuStrategyService.ResolveActiveByeDpiStrategyArgs(this),
                 BypassProfile.ClassicByeDpi => ClassicByeDpiStrategy,
                 BypassProfile.StrictIsp => StrictIspStrategy,
                 BypassProfile.Custom => string.IsNullOrWhiteSpace(CustomStrategyArgs)
@@ -222,7 +235,14 @@ namespace RyanDPI.Models
 
         public static string BuildPsiphonScBinPathValue(string hostExePath, string psiphonExePath, string usqueExePath, string psiphonDataDir)
         {
-            return $"\\\"{hostExePath}\\\" --service-psiphon \\\"{psiphonExePath}\\\" \\\"{usqueExePath}\\\" \\\"{psiphonDataDir}\\\" {UsqueSocksPort}";
+            return Services.CommandRunner.BuildScBinPath(
+                hostExePath, "--service-psiphon", psiphonExePath, usqueExePath, psiphonDataDir, UsqueSocksPort.ToString());
+        }
+
+        public static string BuildWinWsScBinPathValue(string hostExePath, string winwsExePath, string argsFilePath)
+        {
+            return Services.CommandRunner.BuildScBinPath(
+                hostExePath, "--service-winws", winwsExePath, argsFilePath);
         }
 
         public static RyanDpiSettings Load()
@@ -253,6 +273,10 @@ namespace RyanDPI.Models
                         loaded.CustomSocksUsername ??= string.Empty;
                         loaded.CustomSocksPassword ??= string.Empty;
                         loaded.DismissedUpdateVersion ??= string.Empty;
+                        if (string.IsNullOrWhiteSpace(loaded.ActiveRussiaStrategyId))
+                        {
+                            loaded.ActiveRussiaStrategyId = "ru-winws-multisplit-badseq";
+                        }
                         if (string.IsNullOrWhiteSpace(loaded.CustomStrategyArgs))
                         {
                             loaded.CustomStrategyArgs = AutoUniversalStrategy;

@@ -3,7 +3,7 @@
 
 #define MyAppName "RyanPrivacy"
 #ifndef MyAppVersion
-  #define MyAppVersion "4.1.2"
+  #define MyAppVersion "4.2.0"
 #endif
 #define MyAppPublisher "RyanPrivacy"
 #define MyAppURL "https://github.com/CallMeRyanYT/RyanDPI"
@@ -204,24 +204,13 @@ begin
     if Assigned(WizardForm) and Assigned(WizardForm.StatusLabel) then
       WizardForm.StatusLabel.Caption := CustomMessage('UninstallProgress');
 
-    // Stop and remove RyanDPI and any legacy services
+    // Stop and remove ONLY RyanPrivacy's own services — NEVER silently delete user's zapret / GoodbyeDPI / ByeDPI!
     StopAndDeleteService('RyanPrivacyVpn');
     StopAndDeleteService('ProxiFyreService');
     StopAndDeleteService('RyanDpiEngine');
     StopAndDeleteService('RyanDPI');
     StopAndDeleteService('dnscrypt-proxy');
-    StopAndDeleteService('ByeDPI');
-    StopAndDeleteService('GoodbyeDPI');
-    StopAndDeleteService('zapret');
-    StopAndDeleteService('winws1');
-    StopAndDeleteService('winws2');
-    StopAndDeleteService('WinDivert');
-    StopAndDeleteService('WinDivert14');
-    StopAndDeleteService('wiresock-client-service');
-    StopAndDeleteService('WireSockAppService');
-    StopAndDeleteService('WireSockConnectService');
     Exec('schtasks.exe', '/delete /tn "RyanDpiNetworkWatch" /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('schtasks.exe', '/delete /tn "WireSockRefresh" /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
     // Remove firewall rules
     Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Engine TCP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
@@ -263,19 +252,22 @@ begin
     // Ensure no lingering engine processes lock files before deleting {app}\engine
     Exec('taskkill.exe', '/F /IM ProxiFyre.exe /IM ciadpi.exe /IM usque.exe /IM psiphon-tunnel-core.exe /IM dnscrypt-proxy.exe /IM sing-box.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
-    // Restore automatic DHCP DNS and clear DoH settings on physical + active non-virtual adapters
-    ResetDnsCmd := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' +
-      '$seen = @{}; $targets = @(); ' +
-      'Get-NetAdapter -Physical -ErrorAction SilentlyContinue | ForEach-Object { if (-not $seen.ContainsKey($_.InterfaceIndex)) { $seen[$_.InterfaceIndex]=$true; $targets+=$_ } }; ' +
-      'Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq ''Up'' -and $_.InterfaceDescription -notlike ''*Virtual*'' -and $_.InterfaceDescription -notlike ''*Hyper-V*'' -and $_.InterfaceDescription -notlike ''*WSL*'' -and $_.Name -notlike ''*vEthernet*'' -and $_.InterfaceDescription -notlike ''*TAP*'' -and $_.InterfaceDescription -notlike ''*TUN*'' -and $_.InterfaceDescription -notlike ''*VPN*'' } | ForEach-Object { if (-not $seen.ContainsKey($_.InterfaceIndex)) { $seen[$_.InterfaceIndex]=$true; $targets+=$_ } }; ' +
-      'foreach ($a in $targets) { ' +
-      'Set-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -ResetServerAddresses -ErrorAction SilentlyContinue; ' +
-      'netsh interface ip set dns """$($a.Name)""" dhcp | Out-Null; ' +
-      'netsh interface ipv6 set dns """$($a.Name)""" dhcp | Out-Null; ' +
-      '$p = ''HKLM:\System\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters\'' + $a.InterfaceGuid + ''\DohInterfaceSettings''; ' +
-      'if (Test-Path $p) { Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue } }; ' +
-      'Clear-DnsClientCache -ErrorAction SilentlyContinue; ipconfig /flushdns | Out-Null"';
-    Exec('powershell.exe', ResetDnsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    // Non-destructively restore original Windows DNS + Secure DNS (DoH) from snapshot if present,
+    // or clear only 127.0.0.1/::1 adapters without clobbering user's Windows 11 Secure DNS!
+    if FileExists(ExpandConstant('{app}\{#MyAppExeName}')) then
+    begin
+      Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--restore-dns-snapshot', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    end
+    else
+    begin
+      ResetDnsCmd := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' +
+        'Get-NetAdapter -ErrorAction SilentlyContinue | ForEach-Object { ' +
+        '$v4 = (Get-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses; ' +
+        '$v6 = (Get-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv6 -ErrorAction SilentlyContinue).ServerAddresses; ' +
+        'if ($v4 -contains ''127.0.0.1'' -or $v6 -contains ''::1'') { Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ResetServerAddresses -ErrorAction SilentlyContinue } }; ' +
+        'Clear-DnsClientCache -ErrorAction SilentlyContinue; ipconfig /flushdns | Out-Null"';
+      Exec('powershell.exe', ResetDnsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    end;
 
     // Clean up engine and local app data
     EngineDir := ExpandConstant('{app}\engine');

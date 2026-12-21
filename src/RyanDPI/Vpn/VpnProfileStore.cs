@@ -86,6 +86,11 @@ namespace RyanDPI.Vpn
             return WireGuardConfigParser.TryParseFile(GetProfileConfigPath(profile), out parsed, out error);
         }
 
+        public bool TryLoadUnifiedProfile(VpnProfileRecord profile, out ParsedAnyVpnProfile? parsed, out string error)
+        {
+            return ObfuscatedProtocolParser.TryParseFile(GetProfileConfigPath(profile), out parsed, out error);
+        }
+
         public VpnProfileRecord? FindById(string? id)
         {
             if (string.IsNullOrWhiteSpace(id)) return null;
@@ -97,9 +102,11 @@ namespace RyanDPI.Vpn
             Directory.CreateDirectory(ProfilesDirectory);
             bool changed = false;
 
-            // Remove stale entries whose .conf file was deleted externally
+            // Remove stale entries whose profile file was deleted externally (.conf, .json, .uri, .txt)
+            var supportedExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".conf", ".json", ".uri", ".txt" };
             var existingFiles = new HashSet<string>(
-                Directory.GetFiles(ProfilesDirectory, "*.conf", SearchOption.TopDirectoryOnly)
+                Directory.GetFiles(ProfilesDirectory, "*.*", SearchOption.TopDirectoryOnly)
+                    .Where(f => supportedExts.Contains(Path.GetExtension(f)))
                     .Select(Path.GetFileName)
                     .Where(n => !string.IsNullOrWhiteSpace(n))!,
                 StringComparer.OrdinalIgnoreCase);
@@ -107,23 +114,34 @@ namespace RyanDPI.Vpn
             int removed = Settings.Profiles.RemoveAll(p => !existingFiles.Contains(p.FileName));
             if (removed > 0) changed = true;
 
-            // Auto-register newly dropped .conf files in %APPDATA%\RyanPrivacy\profiles\
+            // Auto-register newly dropped .conf / .json / .uri files in %APPDATA%\RyanPrivacy\profiles\
             foreach (var fileName in existingFiles.OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
             {
-                if (Settings.Profiles.Any(p => p.FileName.Equals(fileName, StringComparison.OrdinalIgnoreCase)))
-                    continue;
-
+                var existing = Settings.Profiles.FirstOrDefault(p => p.FileName.Equals(fileName, StringComparison.OrdinalIgnoreCase));
                 var fullPath = Path.Combine(ProfilesDirectory, fileName);
-                if (!WireGuardConfigParser.TryParseFile(fullPath, out var parsed, out _) || parsed == null)
+                if (!ObfuscatedProtocolParser.TryParseFile(fullPath, out var parsed, out _) || parsed == null)
                     continue;
 
-                var (cc, cn, serverLabel) = GeoIpCountryDetector.DetectOffline(parsed, fileName);
+                if (existing != null)
+                {
+                    if (existing.Protocol != parsed.Protocol)
+                    {
+                        existing.Protocol = parsed.Protocol;
+                        changed = true;
+                    }
+                    continue;
+                }
+
+                var (cc, cn, serverLabel) = parsed.WireGuard != null
+                    ? GeoIpCountryDetector.DetectOffline(parsed.WireGuard, fileName)
+                    : DetectCountryOfflineFromTag(parsed.ServerTag, fileName);
                 var id = MakeUniqueId(Path.GetFileNameWithoutExtension(fileName));
                 Settings.Profiles.Add(new VpnProfileRecord
                 {
                     Id = id,
                     DisplayName = $"{cn} ({serverLabel})",
                     FileName = fileName,
+                    Protocol = parsed.Protocol,
                     CountryCode = cc,
                     CountryName = cn,
                     ServerLabel = serverLabel,
@@ -165,9 +183,9 @@ namespace RyanDPI.Vpn
 
         public (bool Success, VpnProfileRecord? Profile, string Message) ImportRawConfig(string rawText, string suggestedFileName)
         {
-            if (!WireGuardConfigParser.TryParse(rawText, suggestedFileName, out var parsed, out var error) || parsed == null)
+            if (!ObfuscatedProtocolParser.TryParseAny(rawText, suggestedFileName, out var parsed, out var error) || parsed == null)
             {
-                return (false, null, $"Invalid WireGuard config: {error}");
+                return (false, null, $"Invalid VPN config (expected WireGuard/AmneziaWG .conf, vless://, hysteria2://, or sing-box JSON): {error}");
             }
 
             Directory.CreateDirectory(ProfilesDirectory);
@@ -175,28 +193,40 @@ namespace RyanDPI.Vpn
             var baseName = Path.GetFileNameWithoutExtension(suggestedFileName);
             if (string.IsNullOrWhiteSpace(baseName))
             {
-                baseName = string.IsNullOrWhiteSpace(parsed.DetectedServerTag)
-                    ? "wireguard_profile"
-                    : parsed.DetectedServerTag.Replace('#', '_');
+                baseName = string.IsNullOrWhiteSpace(parsed.ServerTag)
+                    ? parsed.Protocol.ToString().ToLowerInvariant() + "_profile"
+                    : parsed.ServerTag.Replace('#', '_');
             }
             var safeBase = SanitizeFileName(baseName);
-            var targetFileName = $"{safeBase}.conf";
+            if (string.IsNullOrWhiteSpace(safeBase)) safeBase = "vpn_profile";
+
+            string ext = parsed.Protocol switch
+            {
+                VpnProtocolType.WireGuard or VpnProtocolType.AmneziaWG => ".conf",
+                _ => rawText.TrimStart().StartsWith("{") ? ".json" : ".uri"
+            };
+
+            var targetFileName = $"{safeBase}{ext}";
             int suffix = 2;
             while (File.Exists(Path.Combine(ProfilesDirectory, targetFileName)) &&
                    Settings.Profiles.Any(p => p.FileName.Equals(targetFileName, StringComparison.OrdinalIgnoreCase)))
             {
-                targetFileName = $"{safeBase}_{suffix++}.conf";
+                targetFileName = $"{safeBase}_{suffix++}{ext}";
             }
 
             var targetPath = Path.Combine(ProfilesDirectory, targetFileName);
             File.WriteAllText(targetPath, rawText.Replace("\r\n", "\n"), Utf8NoBom);
 
-            var (cc, cn, serverLabel) = GeoIpCountryDetector.DetectOffline(parsed, targetFileName);
+            var (cc, cn, serverLabel) = parsed.WireGuard != null
+                ? GeoIpCountryDetector.DetectOffline(parsed.WireGuard, targetFileName)
+                : DetectCountryOfflineFromTag(parsed.ServerTag, targetFileName);
+
             var record = new VpnProfileRecord
             {
                 Id = MakeUniqueId(Path.GetFileNameWithoutExtension(targetFileName)),
                 DisplayName = $"{cn} ({serverLabel})",
                 FileName = targetFileName,
+                Protocol = parsed.Protocol,
                 CountryCode = cc,
                 CountryName = cn,
                 ServerLabel = serverLabel,
@@ -214,14 +244,26 @@ namespace RyanDPI.Vpn
             }
             Save();
 
-            return (true, record, $"Imported {record.DisplayName} ({parsed.EndpointDisplay}).");
+            return (true, record, $"Imported [{record.ProtocolBadge}] {record.DisplayName} ({parsed.EndpointDisplay}).");
+        }
+
+        private static (string CountryCode, string CountryName, string ServerLabel) DetectCountryOfflineFromTag(string tag, string fileName)
+        {
+            var probe = new ParsedWireGuardConfig
+            {
+                SourceFileName = fileName,
+                DetectedServerTag = tag ?? string.Empty
+            };
+            return GeoIpCountryDetector.DetectOffline(probe, fileName);
         }
 
         public (int ImportedCount, int FailedCount) ImportFolder(string folderPath)
         {
             int ok = 0, fail = 0;
             if (!Directory.Exists(folderPath)) return (0, 0);
-            foreach (var file in Directory.GetFiles(folderPath, "*.conf", SearchOption.TopDirectoryOnly))
+            var supportedExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".conf", ".json", ".uri", ".txt" };
+            foreach (var file in Directory.GetFiles(folderPath, "*.*", SearchOption.TopDirectoryOnly)
+                .Where(f => supportedExts.Contains(Path.GetExtension(f))))
             {
                 var (s, _, _) = ImportConfFile(file);
                 if (s) ok++; else fail++;
@@ -281,7 +323,7 @@ namespace RyanDPI.Vpn
             bool anyUpdated = false;
             foreach (var prof in Settings.Profiles.ToList())
             {
-                if (!TryLoadParsedConfig(prof, out var parsed, out _) || parsed == null) continue;
+                if (!TryLoadUnifiedProfile(prof, out var parsed, out _) || parsed == null) continue;
                 var geo = await GeoIpCountryDetector.LookupEndpointCachedAsync(parsed.EndpointHost, ct);
                 if (geo != null && !string.IsNullOrWhiteSpace(geo.CountryCode) && geo.CountryCode != "XX")
                 {

@@ -42,6 +42,24 @@ namespace RyanDPI
                 return WindowsServiceHost.RunUsqueService(usqueExe, usqueCfg, port);
             }
 
+            // Headless Kernel WinWS (WinDivert) Russia TSPU service mode (Session 0 LocalSystem)
+            if (args.Length >= 1 && args[0].Equals("--service-winws", StringComparison.OrdinalIgnoreCase))
+            {
+                var winwsExe = args.Length >= 2 ? args[1] : RyanDpiEngineService.EngineWinWsExe;
+                var argsFile = args.Length >= 3 ? args[2] : RyanDpiEngineService.EngineWinWsArgsFile;
+                return WindowsServiceHost.RunWinWsService(winwsExe, argsFile);
+            }
+
+            // Non-destructive DNS & Windows Secure DNS (DoH) snapshot restore (invoked by uninstaller or recovery)
+            if (args.Length >= 1 && args[0].Equals("--restore-dns-snapshot", StringComparison.OrdinalIgnoreCase))
+            {
+                LogService.Initialize();
+                var dns = new DnsService(RyanDpiEngineService.EngineRootDir);
+                var (ok, report) = dns.RestoreOriginalDnsSnapshotAsync(removeDnsCryptService: true).GetAwaiter().GetResult();
+                LogService.Info($"[CLI RestoreDnsSnapshot] ok={ok}: {report}");
+                return ok ? 0 : 1;
+            }
+
             // Headless 24/7 Always-On RyanVPN Windows Service (Session 0 LocalSystem — survives GUI close, lock, sleep & reboot)
             if (args.Length >= 1 && args[0].Equals("--service-vpn", StringComparison.OrdinalIgnoreCase))
             {

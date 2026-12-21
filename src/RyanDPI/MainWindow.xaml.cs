@@ -112,6 +112,8 @@ namespace RyanDPI
 
         private async void Window_Loaded(object sender, RoutedEventArgs e)
         {
+            // Crash recovery: if RyanDPI is stopped while an un-restored DNS/DoH snapshot exists, restore user DNS cleanly!
+            await _engine.RecoverStaleDnsSnapshotIfEngineStoppedAsync();
             await RefreshStatusAsync();
 
             if (App.AutoConnectVpnOnStartup)
@@ -631,11 +633,39 @@ namespace RyanDPI
                 var status = await _engine.GetStatusAsync();
                 _currentStatus = status;
                 RenderStatus(status);
+                await RefreshExternalDpiBannerAsync();
             }
             catch (Exception ex)
             {
                 LogService.Error($"Status check failed: {ex.Message}");
             }
+        }
+
+        private async Task RefreshExternalDpiBannerAsync()
+        {
+            try
+            {
+                var report = await Task.Run(() => ExternalDpiConflictService.DetectConflicts());
+                if (report.HasConflicts)
+                {
+                    TxtExternalDpiWarning.Text = report.BannerMessage;
+                    BtnPauseExternalDpi.Visibility = Visibility.Visible;
+                    BtnResumeExternalDpi.Visibility = report.HasPausedExternalState ? Visibility.Visible : Visibility.Collapsed;
+                    BannerExternalDpiConflict.Visibility = Visibility.Visible;
+                }
+                else if (report.HasPausedExternalState)
+                {
+                    TxtExternalDpiWarning.Text = "External DPI (zapret/GoodbyeDPI) is temporarily paused — click Resume External DPI anytime to re-enable it.";
+                    BtnPauseExternalDpi.Visibility = Visibility.Collapsed;
+                    BtnResumeExternalDpi.Visibility = Visibility.Visible;
+                    BannerExternalDpiConflict.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    BannerExternalDpiConflict.Visibility = Visibility.Collapsed;
+                }
+            }
+            catch { }
         }
 
         private void RenderStatus(RyanDpiStatus status)
@@ -714,19 +744,49 @@ namespace RyanDPI
                 PanelInstalledActions.Visibility = Visibility.Collapsed;
             }
 
+            // Show 1-Click Russia (TSPU) Auto-Strategy Scanner whenever Russia region is active
+            if (PanelRuAutoScanner != null)
+            {
+                PanelRuAutoScanner.Visibility = _settings.Region == RegionPreset.Russia
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
+            }
+
             // 3 Health Pills
             SetPill(DotEngine, TxtEngineState, status.EngineState,
-                LocalizationService.T("State_Running"),
+                status.IsKernelWinWsMode ? "WinWS Kernel" : LocalizationService.T("State_Running"),
                 LocalizationService.T("State_Stopped"),
                 LocalizationService.T("State_NotSet"));
-            SetPill(DotRouter, TxtRouterState, status.RouterState,
-                _settings.Region == RegionPreset.Brazil
-                    ? LocalizationService.T("State_DiscordOnly")
-                    : LocalizationService.T("State_AllApps"),
-                LocalizationService.T("State_Paused"),
-                LocalizationService.T("State_NotSet"));
 
-            if (status.DnsProxyState == ComponentState.Running)
+            if (status.IsKernelWinWsMode)
+            {
+                SetPill(DotRouter, TxtRouterState, status.EngineState,
+                    "Direct Kernel",
+                    LocalizationService.T("State_Paused"),
+                    LocalizationService.T("State_NotSet"));
+            }
+            else
+            {
+                SetPill(DotRouter, TxtRouterState, status.RouterState,
+                    _settings.Region == RegionPreset.Brazil
+                        ? LocalizationService.T("State_DiscordOnly")
+                        : LocalizationService.T("State_AllApps"),
+                    LocalizationService.T("State_Paused"),
+                    LocalizationService.T("State_NotSet"));
+            }
+
+            bool keepingUserDoh = status.KeepingUserSecureDns;
+            if (BadgeKeepingSecureDns != null)
+            {
+                BadgeKeepingSecureDns.Visibility = keepingUserDoh ? Visibility.Visible : Visibility.Collapsed;
+            }
+
+            if (keepingUserDoh)
+            {
+                DotDns.Fill = successBrush;
+                TxtDnsState.Text = "User DoH Kept";
+            }
+            else if (status.DnsProxyState == ComponentState.Running)
             {
                 DotDns.Fill = successBrush;
                 TxtDnsState.Text = LocalizationService.T("State_Encrypted");
@@ -785,6 +845,10 @@ namespace RyanDPI
             BtnRefreshStatus.IsEnabled = !busy;
             BtnSaveApplySettings.IsEnabled = !busy;
             BtnResetDns.IsEnabled = !busy;
+            if (BtnRestoreOriginalDns != null) BtnRestoreOriginalDns.IsEnabled = !busy;
+            if (BtnAutoFindRuStrategy != null) BtnAutoFindRuStrategy.IsEnabled = !busy;
+            if (BtnPauseExternalDpi != null) BtnPauseExternalDpi.IsEnabled = !busy;
+            if (BtnResumeExternalDpi != null) BtnResumeExternalDpi.IsEnabled = !busy;
             BtnCleanLegacy.IsEnabled = !busy;
             BtnToolsUninstall.IsEnabled = !busy;
             BtnCheckUpdates.IsEnabled = !busy;
@@ -993,6 +1057,118 @@ namespace RyanDPI
             }
         }
 
+        private async void BtnPauseExternalDpi_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isBusy) return;
+            SetBusy(true, showProgressCard: false);
+            try
+            {
+                var (ok, msg) = await ExternalDpiConflictService.PauseExternalDpiTemporarilyAsync();
+                ShowNotice(msg, ok);
+            }
+            finally
+            {
+                SetBusy(false);
+                await RefreshStatusAsync();
+            }
+        }
+
+        private async void BtnResumeExternalDpi_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isBusy) return;
+            SetBusy(true, showProgressCard: false);
+            try
+            {
+                var (ok, msg) = await ExternalDpiConflictService.ResumePausedExternalDpiAsync();
+                ShowNotice(msg, ok);
+            }
+            finally
+            {
+                SetBusy(false);
+                await RefreshStatusAsync();
+            }
+        }
+
+        private async void BtnAutoFindRuStrategy_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isBusy) return;
+
+            NavHome.IsChecked = true;
+            SetBusy(true, showProgressCard: false);
+            if (BtnAutoFindRuStrategy != null) BtnAutoFindRuStrategy.Content = "Scanning RU Strategies...";
+            TxtSelfTestPlaceholder.Visibility = Visibility.Collapsed;
+            _selfTestItems.Clear();
+
+            var progress = new Progress<string>(msg =>
+            {
+                if (TxtRuScanStatus != null) TxtRuScanStatus.Text = msg;
+            });
+
+            try
+            {
+                LogService.Info("=== Starting 1-Click Auto-Find Working Strategy (RU / TSPU) Scanner ===");
+                var report = await RussiaTspuStrategyService.RunAutoStrategyScannerAsync(_settings, progress, _windowCts.Token);
+
+                if (report.BlockedByExternalDpi)
+                {
+                    ShowNotice(report.ExternalDpiWarning + " Pause external DPI first so scanner results are accurate.", isSuccess: false);
+                    await RefreshExternalDpiBannerAsync();
+                    return;
+                }
+
+                var mapped = report.Results.Select(r => new SelfTestCheckResult
+                {
+                    Name = $"{r.Strategy.Name} ({r.Strategy.IspHint})",
+                    Passed = r.FullyPassed,
+                    StateOverride = r.FullyPassed
+                        ? SelfTestState.Passed
+                        : (r.PassedCount >= 2 ? SelfTestState.Warning : SelfTestState.Failed),
+                    StatusLabel = r.FullyPassed ? null : $"{r.PassedCount}/4",
+                    LatencyMs = r.AverageLatencyMs,
+                    Summary = r.SummaryLine
+                }).ToList();
+
+                _lastSelfTestRaw = mapped;
+                RenderSelfTestResults(mapped);
+
+                if (report.BestWinner != null)
+                {
+                    LoadSettingsIntoUI();
+                    ApplyLanguage();
+                    if (TxtRuScanStatus != null)
+                        TxtRuScanStatus.Text = $"Winner: {report.BestWinner.Strategy.Name} ({report.BestWinner.SummaryLine})";
+
+                    var status = await _engine.GetStatusAsync();
+                    if (status.IsInstalled)
+                    {
+                        var applyRes = await _engine.ApplySettingsAndRestartAsync(_settings);
+                        ShowNotice($"Selected & applied fastest RU strategy: {report.BestWinner.Strategy.Name} ({report.BestWinner.AverageLatencyMs} ms avg). {applyRes.Message}", applyRes.Success);
+                    }
+                    else
+                    {
+                        ShowNotice($"Selected fastest RU strategy: {report.BestWinner.Strategy.Name} ({report.BestWinner.AverageLatencyMs} ms avg). Click 'Install & Enable RyanDPI' to activate it!", isSuccess: true);
+                    }
+                }
+                else
+                {
+                    if (TxtRuScanStatus != null)
+                        TxtRuScanStatus.Text = "No strategy passed >=3/4 targets. Try RyanVPN with AmneziaWG or VLESS+Reality.";
+                    ShowNotice("No RU DPI strategy passed >=3/4 endpoints on this ISP. Consider using RyanVPN with an AmneziaWG or VLESS+Reality profile.", isSuccess: false);
+                }
+            }
+            catch (Exception ex)
+            {
+                LogService.Error($"RU strategy scanner error: {ex.Message}");
+                ShowNotice($"RU strategy scanner error: {ex.Message}", isSuccess: false);
+            }
+            finally
+            {
+                if (BtnAutoFindRuStrategy != null) BtnAutoFindRuStrategy.Content = "Auto-Find Working Strategy (RU / TSPU)";
+                SetBusy(false);
+                await RefreshStatusAsync();
+            }
+        }
+
         private async void BtnRunDiscordDiag_Click(object sender, RoutedEventArgs e)
         {
             if (_isBusy) return;
@@ -1121,7 +1297,22 @@ namespace RyanDPI
                 ChkBrazilIncludeBrowsers.IsChecked = _settings.BrazilIncludeBrowsers;
 
                 SelectComboByTag(CmbProfile, _settings.Profile.ToString());
+                SelectComboByTag(CmbRussiaEngine, _settings.RussiaEngine.ToString());
+                if (CmbRussiaStrategy != null)
+                {
+                    CmbRussiaStrategy.Items.Clear();
+                    foreach (var p in RussiaTspuStrategyService.GetRussiaStrategyMatrix())
+                    {
+                        CmbRussiaStrategy.Items.Add(new ComboBoxItem
+                        {
+                            Content = $"{p.Name} — {p.IspHint}",
+                            Tag = p.Id
+                        });
+                    }
+                    SelectComboByTag(CmbRussiaStrategy, _settings.ActiveRussiaStrategyId);
+                }
                 SelectComboByTag(CmbDnsMode, _settings.DnsMode.ToString());
+                if (ChkPreserveSecureDns != null) ChkPreserveSecureDns.IsChecked = _settings.PreserveExistingSecureDns;
                 TxtCustomArgs.Text = _settings.CustomStrategyArgs;
                 ChkBypassLan.IsChecked = _settings.BypassLan;
                 ChkTunnelUdp.IsChecked = _settings.TunnelUdp;
@@ -1199,9 +1390,14 @@ namespace RyanDPI
             if (CardBrazilSplitTunnel == null || CardDpiProfile == null || TxtRegionDescription == null) return;
             var regionTag = (CmbRegion.SelectedItem as ComboBoxItem)?.Tag?.ToString();
             bool isBrazil = regionTag == nameof(RegionPreset.Brazil);
+            bool isRussia = regionTag == nameof(RegionPreset.Russia);
 
             CardBrazilSplitTunnel.Visibility = isBrazil ? Visibility.Visible : Visibility.Collapsed;
             CardDpiProfile.Visibility = isBrazil ? Visibility.Collapsed : Visibility.Visible;
+            if (PanelRussiaEngine != null)
+            {
+                PanelRussiaEngine.Visibility = isRussia ? Visibility.Visible : Visibility.Collapsed;
+            }
 
             var brTunnelTag = (CmbBrazilTunnel.SelectedItem as ComboBoxItem)?.Tag?.ToString();
             PanelCustomSocks.Visibility = (isBrazil && brTunnelTag == nameof(BrazilTunnelMode.CustomSocks5))
@@ -1364,9 +1560,22 @@ namespace RyanDPI
             _settings.Profile = Enum.TryParse<BypassProfile>(profileTag, out var parsedProfile)
                 ? parsedProfile
                 : BypassProfile.AutoUniversal;
+            if (CmbRussiaEngine?.SelectedItem is ComboBoxItem ruEngItem &&
+                Enum.TryParse<RussiaDpiEngine>(ruEngItem.Tag?.ToString(), out var parsedRuEng))
+            {
+                _settings.RussiaEngine = parsedRuEng;
+            }
+            if (CmbRussiaStrategy?.SelectedItem is ComboBoxItem ruStratItem && ruStratItem.Tag is string ruStratId)
+            {
+                _settings.ActiveRussiaStrategyId = ruStratId;
+            }
             _settings.DnsMode = Enum.TryParse<DnsProtectionMode>(dnsTag, out var parsedDns)
                 ? parsedDns
                 : DnsProtectionMode.EncryptedDnsProxy;
+            if (ChkPreserveSecureDns != null)
+            {
+                _settings.PreserveExistingSecureDns = ChkPreserveSecureDns.IsChecked == true;
+            }
             _settings.CustomStrategyArgs = TxtCustomArgs.Text.Trim();
             _settings.BypassLan = ChkBypassLan.IsChecked == true;
             _settings.TunnelUdp = ChkTunnelUdp.IsChecked == true;
@@ -1396,6 +1605,23 @@ namespace RyanDPI
         #endregion
 
         #region Tools & Logs Page
+
+        private async void BtnRestoreOriginalDns_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isBusy) return;
+            SetBusy(true, showProgressCard: false);
+            try
+            {
+                var (ok, verifiedReport) = await _engine.Dns.RestoreOriginalDnsSnapshotAsync(removeDnsCryptService: false);
+                ShowNotice(verifiedReport, ok);
+                NavHome.IsChecked = true;
+            }
+            finally
+            {
+                SetBusy(false);
+                await RefreshStatusAsync();
+            }
+        }
 
         private async void BtnResetDns_Click(object sender, RoutedEventArgs e)
         {
@@ -1440,7 +1666,7 @@ namespace RyanDPI
             SetBusy(true, showProgressCard: false);
             try
             {
-                var res = await _engine.CleanupLegacyServicesAsync(includeCurrentRyanDpi: false);
+                var res = await _engine.CleanupLegacyServicesAsync(includeCurrentRyanDpi: false, includeExternalThirdParty: true);
                 ShowNotice(res.Message, res.Success);
                 NavHome.IsChecked = true;
             }
@@ -1455,12 +1681,13 @@ namespace RyanDPI
         {
             try
             {
-                Process.Start(new ProcessStartInfo
+                var psi = new ProcessStartInfo
                 {
                     FileName = "explorer.exe",
-                    Arguments = $"\"{LogService.LogsDirectory}\"",
-                    UseShellExecute = true
-                });
+                    UseShellExecute = false
+                };
+                psi.ArgumentList.Add(LogService.LogsDirectory);
+                Process.Start(psi);
             }
             catch (Exception ex)
             {

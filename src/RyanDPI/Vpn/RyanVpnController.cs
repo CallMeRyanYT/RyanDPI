@@ -23,6 +23,8 @@ namespace RyanDPI.Vpn
     public sealed class RyanVpnController : IDisposable
     {
         public const string VpnServiceName = "RyanPrivacyVpn";
+        public const string TspuWireGuardBlockedWarning =
+            "ISP/TSPU is blocking standard WireGuard handshakes — switch to AmneziaWG or VLESS+Reality (or use RyanDPI RU mode).";
         private const int TunClashApiPort = 19090;
         private const int BridgeClashApiPort = 19091;
         private const string KillSwitchRulePrefix = "RyanPrivacy VPN KillSwitch";
@@ -52,10 +54,14 @@ namespace RyanDPI.Vpn
 
         private VpnProfileRecord? _activeTunPrimary;
         private VpnProfileRecord? _activeTunCurrentNode;
-        private ParsedWireGuardConfig? _activeTunCurrentCfg;
+        private ParsedAnyVpnProfile? _activeTunCurrentUnified;
         private VpnProfileRecord? _activeBridgePrimary;
         private VpnProfileRecord? _activeBridgeCurrentNode;
-        private ParsedWireGuardConfig? _activeBridgeCurrentCfg;
+        private ParsedAnyVpnProfile? _activeBridgeCurrentUnified;
+
+        private readonly List<AmneziaWgUdpObfuscatorProxy> _activeTunAwgProxies = new();
+        private AmneziaWgUdpObfuscatorProxy? _activeBridgeAwgProxy;
+        private string _lastDiagnosticWarning = string.Empty;
 
         private DateTime? _connectedSinceUtc;
         private DateTime? _lastSwitchAtUtc;
@@ -312,10 +318,10 @@ namespace RyanDPI.Vpn
             var primary = Store.FindById(profileId);
             if (primary == null)
             {
-                return (false, "Select or import a WireGuard .conf profile first.");
+                return (false, "Select or import a VPN profile (.conf, vless://, hysteria2://, or JSON) first.");
             }
 
-            if (!Store.TryLoadParsedConfig(primary, out var primaryCfg, out var parseErr) || primaryCfg == null)
+            if (!Store.TryLoadUnifiedProfile(primary, out var primaryUnified, out var parseErr) || primaryUnified == null)
             {
                 return (false, $"Could not parse {primary.FileName}: {parseErr}");
             }
@@ -385,7 +391,7 @@ namespace RyanDPI.Vpn
                     TryDeleteServiceStateFile();
 
                     var cleanDataDir = Store.DataDirectory.TrimEnd('\\');
-                    var binPath = $"\\\"{hostExe}\\\" --service-vpn \\\"{cleanDataDir}\\\"";
+                    var binPath = CommandRunner.BuildScBinPath(hostExe, "--service-vpn", cleanDataDir);
 
                     var state = ServiceControlHelper.QueryServiceState(VpnServiceName);
                     if (state == ComponentState.NotInstalled)
@@ -456,10 +462,10 @@ namespace RyanDPI.Vpn
             var primary = Store.FindById(profileId);
             if (primary == null)
             {
-                return (false, "Select or import a WireGuard .conf profile first.");
+                return (false, "Select or import a VPN profile (.conf, vless://, hysteria2://, or JSON) first.");
             }
 
-            if (!Store.TryLoadParsedConfig(primary, out var primaryCfg, out var parseErr) || primaryCfg == null)
+            if (!Store.TryLoadUnifiedProfile(primary, out var primaryUnified, out var parseErr) || primaryUnified == null)
             {
                 return (false, $"Could not parse {primary.FileName}: {parseErr}");
             }
@@ -491,7 +497,8 @@ namespace RyanDPI.Vpn
 
                 _activeTunPrimary = primary;
                 _activeTunCurrentNode = primary;
-                _activeTunCurrentCfg = primaryCfg;
+                _activeTunCurrentUnified = primaryUnified;
+                _lastDiagnosticWarning = string.Empty;
                 _tunBackoff.Reset();
                 // Cold HTTPS URL-test probes over cross-continent WireGuard routinely take 200-450ms
                 // (DNS + TCP + TLS + HTTP), so enforce a 1200ms floor to avoid false latency failovers!
@@ -504,12 +511,12 @@ namespace RyanDPI.Vpn
                 _lastSwitchReason = "Connected to Primary";
                 _lastSwitchAtUtc = DateTime.UtcNow;
 
-                var ok = await LaunchTunProcessLockedAsync(primary, primary, primaryCfg, dropKillSwitchFirst: true);
+                var ok = await LaunchTunProcessLockedAsync(primary, primary, primaryUnified, dropKillSwitchFirst: true);
                 if (!ok.Success)
                 {
                     _activeTunPrimary = null;
                     _activeTunCurrentNode = null;
-                    _activeTunCurrentCfg = null;
+                    _activeTunCurrentUnified = null;
                     return ok;
                 }
 
@@ -563,9 +570,10 @@ namespace RyanDPI.Vpn
             _recoveryStatus = "Recovering network...";
             try
             {
-                if (_activeTunPrimary == null || _activeTunCurrentNode == null || _activeTunCurrentCfg == null)
+                if (_activeTunPrimary == null || _activeTunCurrentNode == null || _activeTunCurrentUnified == null)
                 {
                     StopProcessSafe(ref _tunProcess);
+                    DisposeTunAwgProxies();
                     RemoveKillSwitchRules();
                     return false;
                 }
@@ -578,10 +586,11 @@ namespace RyanDPI.Vpn
                 // so we only lift Kill Switch if LAN IP is missing/APIPA and needs fallback recovery!)
                 ExtendNetEventGraceWindow(15000);
                 StopProcessSafe(ref _tunProcess);
+                DisposeTunAwgProxies();
 
                 _lastSwitchReason = reason;
                 _lastSwitchAtUtc = DateTime.UtcNow;
-                var res = await LaunchTunProcessLockedAsync(_activeTunPrimary, _activeTunCurrentNode, _activeTunCurrentCfg, dropKillSwitchFirst: false);
+                var res = await LaunchTunProcessLockedAsync(_activeTunPrimary, _activeTunCurrentNode, _activeTunCurrentUnified, dropKillSwitchFirst: false);
                 if (res.Success)
                 {
                     _isRecovering = false;
@@ -594,11 +603,11 @@ namespace RyanDPI.Vpn
                     if (!probe.ConnectivityOk && _activeTunPrimary.BackupProfileIds.Count > 0)
                     {
                         var altNode = PickNonBlockedAlternateNode(_activeTunPrimary, DateTime.UtcNow);
-                        if (altNode != null && Store.TryLoadParsedConfig(altNode, out var altCfg, out _) && altCfg != null)
+                        if (altNode != null && Store.TryLoadUnifiedProfile(altNode, out var altUnified, out _) && altUnified != null)
                         {
                             LogService.Warn($"[RyanVPN-24x7] Tunnel still 0-RX after recovery -> failing over to {altNode.DisplayName}...");
                             _activeTunCurrentNode = altNode;
-                            _activeTunCurrentCfg = altCfg;
+                            _activeTunCurrentUnified = altUnified;
                             _lastSwitchReason = $"{reason} -> Failover to {altNode.DisplayName}";
                             _lastSwitchAtUtc = DateTime.UtcNow;
                             if (altNode.Id == _activeTunPrimary.Id) _tunFailover.ResetToPrimary(_lastSwitchReason);
@@ -607,7 +616,7 @@ namespace RyanDPI.Vpn
                                 int bakIdx = _activeTunPrimary.BackupProfileIds.FindIndex(id => id.Equals(altNode.Id, StringComparison.OrdinalIgnoreCase));
                                 _tunFailover.MarkManualBackupSwitch(Math.Max(0, bakIdx), DateTime.UtcNow, _lastSwitchReason);
                             }
-                            await LaunchTunProcessLockedAsync(_activeTunPrimary, altNode, altCfg, dropKillSwitchFirst: false);
+                            await LaunchTunProcessLockedAsync(_activeTunPrimary, altNode, altUnified, dropKillSwitchFirst: false);
                             WriteServiceStateFile();
                         }
                     }
@@ -650,10 +659,25 @@ namespace RyanDPI.Vpn
             return primary.BackupProfileIds.Count > 0 ? Store.FindById(primary.BackupProfileIds[0]) : null;
         }
 
+        private void DisposeTunAwgProxies()
+        {
+            foreach (var p in _activeTunAwgProxies)
+            {
+                try { p.Dispose(); } catch { }
+            }
+            _activeTunAwgProxies.Clear();
+        }
+
+        private void DisposeBridgeAwgProxy()
+        {
+            try { _activeBridgeAwgProxy?.Dispose(); } catch { }
+            _activeBridgeAwgProxy = null;
+        }
+
         private async Task<(bool Success, string Message)> LaunchTunProcessLockedAsync(
             VpnProfileRecord primary,
             VpnProfileRecord activeNode,
-            ParsedWireGuardConfig activeCfg,
+            ParsedAnyVpnProfile activeUnified,
             bool dropKillSwitchFirst)
         {
             var sbExe = ResolveSingBoxExePath();
@@ -661,6 +685,7 @@ namespace RyanDPI.Vpn
 
             ExtendNetEventGraceWindow(15000);
             StopProcessSafe(ref _tunProcess);
+            DisposeTunAwgProxies();
 
             if (dropKillSwitchFirst)
             {
@@ -671,7 +696,6 @@ namespace RyanDPI.Vpn
             var validLanIp = await WaitForValidLanIpv4Async(15000, allowRenew: true);
             if (string.IsNullOrWhiteSpace(validLanIp))
             {
-                // If Kill Switch was still active and somehow interfered with lease, drop it once and retry
                 if (!dropKillSwitchFirst)
                 {
                     RemoveKillSwitchRules();
@@ -685,36 +709,86 @@ namespace RyanDPI.Vpn
             }
             _activeLanBindIp = validLanIp;
 
-            // Build urltest group ONLY if SeamlessUrlTest is enabled and backups exist
-            List<(string Tag, ParsedWireGuardConfig Config)>? urlNodes = null;
-            if (primary.FailoverStrategy == FailoverStrategy.SeamlessUrlTest && primary.BackupProfileIds.Count > 0)
-            {
-                urlNodes = new List<(string, ParsedWireGuardConfig)> { ("wg-primary", activeCfg) };
-                int idx = 1;
-                foreach (var bakId in primary.BackupProfileIds)
-                {
-                    var bak = Store.FindById(bakId);
-                    if (bak != null && Store.TryLoadParsedConfig(bak, out var bakCfg, out _) && bakCfg != null)
-                    {
-                        urlNodes.Add(($"wg-backup-{idx++}", bakCfg));
-                    }
-                }
-            }
-
             string json;
             try
             {
-                json = SingBoxConfigBuilder.BuildTunConfigJson(
-                    Store.Settings,
-                    primary,
-                    activeCfg,
-                    urlNodes,
-                    TunClashApiPort,
-                    _tunApiSecret,
-                    lanBindIpv4: Store.Settings.AllowLanClients ? validLanIp : null);
+                if (activeUnified.SingBoxOutbound != null &&
+                    (activeUnified.Protocol == VpnProtocolType.VlessReality || activeUnified.Protocol == VpnProtocolType.Hysteria2))
+                {
+                    json = SingBoxConfigBuilder.BuildTunConfigForObfuscatedOutboundJson(
+                        Store.Settings,
+                        activeUnified.SingBoxOutbound,
+                        activeUnified.EndpointHost,
+                        TunClashApiPort,
+                        _tunApiSecret,
+                        lanBindIpv4: Store.Settings.AllowLanClients ? validLanIp : null);
+                }
+                else
+                {
+                    var activeCfg = activeUnified.WireGuard
+                        ?? throw new InvalidOperationException("Missing WireGuard configuration payload.");
+
+                    Dictionary<string, (string Host, int Port)>? epOverrides = null;
+                    List<(string Tag, ParsedWireGuardConfig Config)>? urlNodes = null;
+                    if (primary.FailoverStrategy == FailoverStrategy.SeamlessUrlTest && primary.BackupProfileIds.Count > 0)
+                    {
+                        urlNodes = new List<(string, ParsedWireGuardConfig)> { ("wg-primary", activeCfg) };
+                        var awgP = AmneziaWgParams.FromWireGuardConfig(activeCfg);
+                        if (awgP.IsEnabled)
+                        {
+                            var proxy = new AmneziaWgUdpObfuscatorProxy(activeCfg.EndpointHost, activeCfg.EndpointPort, awgP);
+                            _activeTunAwgProxies.Add(proxy);
+                            epOverrides ??= new();
+                            epOverrides["wg-primary"] = ("127.0.0.1", proxy.LocalPort);
+                        }
+
+                        int idx = 1;
+                        foreach (var bakId in primary.BackupProfileIds)
+                        {
+                            var bak = Store.FindById(bakId);
+                            if (bak != null && Store.TryLoadParsedConfig(bak, out var bakCfg, out _) && bakCfg != null)
+                            {
+                                var tag = $"wg-backup-{idx++}";
+                                urlNodes.Add((tag, bakCfg));
+                                var bakAwg = AmneziaWgParams.FromWireGuardConfig(bakCfg);
+                                if (bakAwg.IsEnabled)
+                                {
+                                    var proxy = new AmneziaWgUdpObfuscatorProxy(bakCfg.EndpointHost, bakCfg.EndpointPort, bakAwg);
+                                    _activeTunAwgProxies.Add(proxy);
+                                    epOverrides ??= new();
+                                    epOverrides[tag] = ("127.0.0.1", proxy.LocalPort);
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        var awgP = AmneziaWgParams.FromWireGuardConfig(activeCfg);
+                        if (awgP.IsEnabled)
+                        {
+                            var proxy = new AmneziaWgUdpObfuscatorProxy(activeCfg.EndpointHost, activeCfg.EndpointPort, awgP);
+                            _activeTunAwgProxies.Add(proxy);
+                            epOverrides = new Dictionary<string, (string Host, int Port)>
+                            {
+                                ["wg-active"] = ("127.0.0.1", proxy.LocalPort)
+                            };
+                        }
+                    }
+
+                    json = SingBoxConfigBuilder.BuildTunConfigJson(
+                        Store.Settings,
+                        primary,
+                        activeCfg,
+                        urlNodes,
+                        TunClashApiPort,
+                        _tunApiSecret,
+                        lanBindIpv4: Store.Settings.AllowLanClients ? validLanIp : null,
+                        wireguardEndpointOverrides: epOverrides);
+                }
             }
             catch (Exception ex)
             {
+                DisposeTunAwgProxies();
                 return (false, ex.Message);
             }
 
@@ -722,23 +796,25 @@ namespace RyanDPI.Vpn
             var cfgPath = Path.Combine(RuntimeDir, "singbox-tun.json");
             File.WriteAllText(cfgPath, json, Utf8NoBom);
 
-            // Validate config via `sing-box check` before starting
-            var check = CommandRunner.Run(sbExe, $"check -c \"{cfgPath}\"", 8000, RuntimeDir);
+            // Validate config via `sing-box check` using ArgumentList (100% safe for spaces/Cyrillic in paths like C:\Users\KDFX Modes\...)
+            var check = CommandRunner.RunArgs(sbExe, new[] { "check", "-c", cfgPath }, 8000, RuntimeDir);
             if (check.ExitCode != 0)
             {
+                DisposeTunAwgProxies();
                 var err = string.IsNullOrWhiteSpace(check.CombinedOutput) ? $"exit {check.ExitCode}" : check.CombinedOutput.Trim();
                 LogService.Error($"sing-box TUN config check failed: {err}");
                 return (false, $"Invalid sing-box TUN configuration: {err}");
             }
 
             // Diff-based Windows Firewall synchronization: ZERO netsh calls if rules are already identical!
-            SyncFirewallRulesForTunLocked(sbExe, primary, activeCfg, validLanIp);
+            SyncFirewallRulesForTunLocked(sbExe, primary, activeUnified, validLanIp);
 
             StopProcessSafe(ref _tunProcess);
 
             var proc = StartSingBoxProcess(sbExe, cfgPath, "RyanVPN-TUN");
             if (proc == null)
             {
+                DisposeTunAwgProxies();
                 RemoveKillSwitchRules();
                 return (false, "Failed to launch sing-box.exe process.");
             }
@@ -754,18 +830,19 @@ namespace RyanDPI.Vpn
             if (!apiUp || !IsProcessAlive(proc))
             {
                 StopProcessSafe(ref _tunProcess);
+                DisposeTunAwgProxies();
                 RemoveKillSwitchRules();
                 return (false, "sing-box TUN engine exited during startup (ensure RyanPrivacy is running as Administrator for TUN mode).");
             }
 
             ExtendNetEventGraceWindow(12000);
-            return (true, $"Connected to {activeNode.DisplayName}");
+            return (true, $"Connected to [{activeNode.ProtocolBadge}] {activeNode.DisplayName}");
         }
 
         private void SyncFirewallRulesForTunLocked(
             string sbExe,
             VpnProfileRecord primary,
-            ParsedWireGuardConfig activeCfg,
+            ParsedAnyVpnProfile activeUnified,
             string validLanIp)
         {
             if (!_bridgeOnlyNoFirewall && _firewallSync.NeedsSingBoxAllowUpdate(sbExe))
@@ -796,12 +873,12 @@ namespace RyanDPI.Vpn
             var allowedEps = new List<(string Host, int Port)>();
             if (wantKs)
             {
-                allowedEps.Add((activeCfg.EndpointHost, activeCfg.EndpointPort));
+                allowedEps.Add((activeUnified.EndpointHost, activeUnified.EndpointPort));
                 foreach (var bakId in primary.BackupProfileIds)
                 {
                     var bak = Store.FindById(bakId);
-                    if (bak != null && Store.TryLoadParsedConfig(bak, out var bakCfg, out _) && bakCfg != null)
-                        allowedEps.Add((bakCfg.EndpointHost, bakCfg.EndpointPort));
+                    if (bak != null && Store.TryLoadUnifiedProfile(bak, out var bakUnified, out _) && bakUnified != null)
+                        allowedEps.Add((bakUnified.EndpointHost, bakUnified.EndpointPort));
                 }
             }
 
@@ -829,6 +906,7 @@ namespace RyanDPI.Vpn
 
                 ExtendNetEventGraceWindow(10000);
                 StopProcessSafe(ref _tunProcess);
+                DisposeTunAwgProxies();
                 if (!preserveFirewallForRestart)
                 {
                     RemoveKillSwitchRules();
@@ -839,7 +917,8 @@ namespace RyanDPI.Vpn
 
                 _activeTunPrimary = null;
                 _activeTunCurrentNode = null;
-                _activeTunCurrentCfg = null;
+                _activeTunCurrentUnified = null;
+                _lastDiagnosticWarning = string.Empty;
                 _activeLanBindIp = string.Empty;
                 if (!IsSmartBridgeRunning) _connectedSinceUtc = null;
             });
@@ -870,6 +949,7 @@ namespace RyanDPI.Vpn
 
                     ExtendNetEventGraceWindow(10000);
                     StopProcessSafe(ref _tunProcess);
+                    DisposeTunAwgProxies();
                     RemoveKillSwitchRules();
                     RemoveLanShareFirewallRule();
                     _firewallSync.InvalidateAll();
@@ -877,7 +957,8 @@ namespace RyanDPI.Vpn
 
                     _activeTunPrimary = null;
                     _activeTunCurrentNode = null;
-                    _activeTunCurrentCfg = null;
+                    _activeTunCurrentUnified = null;
+                    _lastDiagnosticWarning = string.Empty;
                     _activeLanBindIp = string.Empty;
                     if (!IsSmartBridgeRunning) _connectedSinceUtc = null;
                 });
@@ -903,16 +984,17 @@ namespace RyanDPI.Vpn
             {
                 if (returnToPrimary)
                 {
-                    if (!Store.TryLoadParsedConfig(_activeTunPrimary, out var pCfg, out var err) || pCfg == null)
+                    if (!Store.TryLoadUnifiedProfile(_activeTunPrimary, out var pUnified, out var err) || pUnified == null)
                         return (false, $"Cannot load primary config: {err}");
 
                     _activeTunCurrentNode = _activeTunPrimary;
-                    _activeTunCurrentCfg = pCfg;
+                    _activeTunCurrentUnified = pUnified;
+                    _lastDiagnosticWarning = string.Empty;
                     _tunFailover.ResetToPrimary("Manual return to Primary");
                     _lastSwitchReason = "Manual return to Primary";
                     _lastSwitchAtUtc = DateTime.UtcNow;
 
-                    var res = await LaunchTunProcessLockedAsync(_activeTunPrimary, _activeTunPrimary, pCfg, dropKillSwitchFirst: false);
+                    var res = await LaunchTunProcessLockedAsync(_activeTunPrimary, _activeTunPrimary, pUnified, dropKillSwitchFirst: false);
                     if (res.Success) LogService.Info($"RyanVPN manually returned to Primary ({_activeTunPrimary.DisplayName}).");
                     WriteServiceStateFile();
                     PublishTelemetrySnapshot(0, 0, 0, 0, 0);
@@ -929,16 +1011,17 @@ namespace RyanDPI.Vpn
                 var bak = Store.FindById(_activeTunPrimary.BackupProfileIds[nextIdx]);
                 if (bak == null)
                     return (false, $"Backup #{nextIdx + 1} profile was not found.");
-                if (!Store.TryLoadParsedConfig(bak, out var bCfg, out var bErr) || bCfg == null)
+                if (!Store.TryLoadUnifiedProfile(bak, out var bUnified, out var bErr) || bUnified == null)
                     return (false, $"Cannot load Backup #{nextIdx + 1}: {bErr}");
 
                 _activeTunCurrentNode = bak;
-                _activeTunCurrentCfg = bCfg;
+                _activeTunCurrentUnified = bUnified;
+                _lastDiagnosticWarning = string.Empty;
                 _tunFailover.MarkManualBackupSwitch(nextIdx, DateTime.UtcNow, $"Manual switch to Backup #{nextIdx + 1} ({bak.DisplayName})");
                 _lastSwitchReason = _tunFailover.LastSwitchReason;
                 _lastSwitchAtUtc = DateTime.UtcNow;
 
-                var swRes = await LaunchTunProcessLockedAsync(_activeTunPrimary, bak, bCfg, dropKillSwitchFirst: false);
+                var swRes = await LaunchTunProcessLockedAsync(_activeTunPrimary, bak, bUnified, dropKillSwitchFirst: false);
                 if (swRes.Success) LogService.Info($"RyanVPN switched to Backup #{nextIdx + 1}: {bak.DisplayName}");
                 WriteServiceStateFile();
                 PublishTelemetrySnapshot(0, 0, 0, 0, 0);
@@ -997,10 +1080,27 @@ namespace RyanDPI.Vpn
                         bool runAppTlsProbe = Store.Settings.Mode == VpnTunnelMode.FullTunnel && (probeTickCount == 1 || probeTickCount % 3 == 0);
                         var probe = await ProbeActiveTunnelHealthAsync(TunClashApiPort, _tunApiSecret, checkAppTls: runAppTlsProbe, ct);
 
-                        // 4. Anti-zombie check: if connected with 0 B RX and probe fails (or 2 consecutive failed probes), recover with backoff!
+                        // 4. Anti-zombie + Russian TSPU WireGuard Handshake Block Detector:
+                        // If ICMP ping to the server succeeds (e.g. 156 ms) while standard WireGuard has 0 B RX / fails handshake,
+                        // surface an explicit TSPU diagnostic warning instead of leaving the user guessing!
                         if (!probe.ConnectivityOk)
                         {
                             zombieStreak++;
+                            if (_activeTunCurrentNode?.Protocol == VpnProtocolType.WireGuard &&
+                                _activeTunCurrentUnified != null &&
+                                probe.TotalRxBytes == 0)
+                            {
+                                var (icmpOk, icmpMs) = await ProbeEndpointPingAsync(_activeTunCurrentUnified.EndpointHost, ct);
+                                if (icmpOk)
+                                {
+                                    _lastDiagnosticWarning = $"ICMP ping reached {_activeTunCurrentUnified.EndpointHost} ({icmpMs} ms) but WireGuard handshake timed out (0 B RX). {TspuWireGuardBlockedWarning}";
+                                    LogService.Warn($"[TSPU Detector] {_lastDiagnosticWarning}");
+                                    WriteServiceStateFile();
+                                    StatusChanged?.Invoke(_lastDiagnosticWarning);
+                                    PublishTelemetrySnapshot(0, 0, 0, 0, 0);
+                                }
+                            }
+
                             if ((probe.TotalRxBytes == 0 && zombieStreak >= 1) || zombieStreak >= 2)
                             {
                                 zombieStreak = 0;
@@ -1015,6 +1115,11 @@ namespace RyanDPI.Vpn
                         else
                         {
                             zombieStreak = 0;
+                            if (!string.IsNullOrEmpty(_lastDiagnosticWarning))
+                            {
+                                _lastDiagnosticWarning = string.Empty;
+                                WriteServiceStateFile();
+                            }
                             if (Environment.TickCount64 - _lastHealthySinceTick >= 30000)
                             {
                                 _tunBackoff.Reset();
@@ -1058,9 +1163,9 @@ namespace RyanDPI.Vpn
                         // Auto-failback check after cooldown (default 12 min so 10-min Proton WG session expires cleanly!)
                         if (_tunFailover.IsFailbackProbeDue(DateTime.UtcNow) &&
                             !_tunFailover.IsNodeRobloxBlocked(_activeTunPrimary.Id, DateTime.UtcNow) &&
-                            Store.TryLoadParsedConfig(_activeTunPrimary, out var pCfg, out _) && pCfg != null)
+                            Store.TryLoadUnifiedProfile(_activeTunPrimary, out var pUnified, out _) && pUnified != null)
                         {
-                            var (pReachable, pPing) = await ProbeEndpointPingAsync(pCfg.EndpointHost, ct);
+                            var (pReachable, pPing) = await ProbeEndpointPingAsync(pUnified.EndpointHost, ct);
                             var fbDecision = _tunFailover.EvaluatePrimaryFailbackProbe(pReachable, pPing, probe.LatencyMs, DateTime.UtcNow);
                             if (fbDecision.Action == FailoverAction.FailbackToPrimary)
                             {
@@ -1086,14 +1191,14 @@ namespace RyanDPI.Vpn
             {
                 if (decision.Action == FailoverAction.FailbackToPrimary)
                 {
-                    if (Store.TryLoadParsedConfig(_activeTunPrimary, out var pCfg, out _) && pCfg != null)
+                    if (Store.TryLoadUnifiedProfile(_activeTunPrimary, out var pUnified, out _) && pUnified != null)
                     {
                         LogService.Info($"[Failover] {decision.Reason}");
                         _activeTunCurrentNode = _activeTunPrimary;
-                        _activeTunCurrentCfg = pCfg;
+                        _activeTunCurrentUnified = pUnified;
                         _lastSwitchReason = decision.Reason;
                         _lastSwitchAtUtc = DateTime.UtcNow;
-                        await LaunchTunProcessLockedAsync(_activeTunPrimary, _activeTunPrimary, pCfg, dropKillSwitchFirst: false);
+                        await LaunchTunProcessLockedAsync(_activeTunPrimary, _activeTunPrimary, pUnified, dropKillSwitchFirst: false);
                         WriteServiceStateFile();
                         StatusChanged?.Invoke($"Returned to Primary: {_activeTunPrimary.DisplayName}");
                         PublishTelemetrySnapshot(0, 0, 0, 0, 0);
@@ -1104,14 +1209,14 @@ namespace RyanDPI.Vpn
                          decision.TargetBackupIndex < _activeTunPrimary.BackupProfileIds.Count)
                 {
                     var bak = Store.FindById(_activeTunPrimary.BackupProfileIds[decision.TargetBackupIndex]);
-                    if (bak != null && Store.TryLoadParsedConfig(bak, out var bCfg, out _) && bCfg != null)
+                    if (bak != null && Store.TryLoadUnifiedProfile(bak, out var bUnified, out _) && bUnified != null)
                     {
                         LogService.Warn($"[Failover] {decision.Reason} -> Switching cleanly to Backup #{decision.TargetBackupIndex + 1} ({bak.DisplayName})...");
                         _activeTunCurrentNode = bak;
-                        _activeTunCurrentCfg = bCfg;
+                        _activeTunCurrentUnified = bUnified;
                         _lastSwitchReason = decision.Reason;
                         _lastSwitchAtUtc = DateTime.UtcNow;
-                        await LaunchTunProcessLockedAsync(_activeTunPrimary, bak, bCfg, dropKillSwitchFirst: false);
+                        await LaunchTunProcessLockedAsync(_activeTunPrimary, bak, bUnified, dropKillSwitchFirst: false);
                         WriteServiceStateFile();
                         StatusChanged?.Invoke($"Switched to Backup #{decision.TargetBackupIndex + 1}: {bak.DisplayName}");
                         PublishTelemetrySnapshot(0, 0, 0, 0, 0);
@@ -1217,25 +1322,25 @@ namespace RyanDPI.Vpn
             }
             _lastVmProxyOnline = vmOnline;
 
-            // Resolve local fallback profile (with backup failover support)
+            // Resolve local fallback profile (WireGuard, AmneziaWG, VLESS+Reality, or Hysteria2)
             var fallbackPrimary = Store.FindById(Store.Settings.SmartBridgeFallbackProfileId)
                                   ?? Store.FindById(Store.Settings.SelectedProfileId);
-            ParsedWireGuardConfig? fallbackCfg = null;
+            ParsedAnyVpnProfile? fallbackUnified = null;
             VpnProfileRecord? fallbackActiveNode = fallbackPrimary;
             bool fallbackReady = false;
-            if (fallbackPrimary != null && Store.TryLoadParsedConfig(fallbackPrimary, out var parsedPrimary, out _) && parsedPrimary != null)
+            if (fallbackPrimary != null && Store.TryLoadUnifiedProfile(fallbackPrimary, out var parsedPrimary, out _) && parsedPrimary != null)
             {
-                fallbackCfg = parsedPrimary;
+                fallbackUnified = parsedPrimary;
                 fallbackReady = true;
                 if (_bridgeFailover.IsOnBackup &&
                     _bridgeFailover.ActiveBackupIndex >= 0 &&
                     _bridgeFailover.ActiveBackupIndex < fallbackPrimary.BackupProfileIds.Count)
                 {
                     var bak = Store.FindById(fallbackPrimary.BackupProfileIds[_bridgeFailover.ActiveBackupIndex]);
-                    if (bak != null && Store.TryLoadParsedConfig(bak, out var bakCfg, out _) && bakCfg != null)
+                    if (bak != null && Store.TryLoadUnifiedProfile(bak, out var bakUnified, out _) && bakUnified != null)
                     {
                         fallbackActiveNode = bak;
-                        fallbackCfg = bakCfg;
+                        fallbackUnified = bakUnified;
                     }
                 }
             }
@@ -1256,13 +1361,14 @@ namespace RyanDPI.Vpn
             var sbExe = ResolveSingBoxExePath();
             _bridgeApiSecret = GenerateRandomSecret();
             string configJson;
+            DisposeBridgeAwgProxy();
 
             switch (nextRoute)
             {
                 case SmartBridgeRouteState.VmProxy:
                     _activeBridgePrimary = null;
                     _activeBridgeCurrentNode = null;
-                    _activeBridgeCurrentCfg = null;
+                    _activeBridgeCurrentUnified = null;
                     configJson = SingBoxConfigBuilder.BuildSmartBridgeVmProxyJson(
                         localPort, vmHost, vmPort, BridgeClashApiPort, _bridgeApiSecret);
                     _lastSwitchReason = prevRoute == SmartBridgeRouteState.LocalWireGuard
@@ -1270,24 +1376,41 @@ namespace RyanDPI.Vpn
                         : $"Forwarding 127.0.0.1:{localPort} -> VM Proxy {vmHost}:{vmPort} (local WG idle)";
                     break;
 
-                case SmartBridgeRouteState.LocalWireGuard when fallbackCfg != null:
+                case SmartBridgeRouteState.LocalWireGuard when fallbackUnified != null:
                     _activeBridgePrimary = fallbackPrimary;
                     _activeBridgeCurrentNode = fallbackActiveNode;
-                    _activeBridgeCurrentCfg = fallbackCfg;
-                    configJson = SingBoxConfigBuilder.BuildSmartBridgeLocalWgJson(
-                        localPort, fallbackCfg, Store.Settings.Mtu, BridgeClashApiPort, _bridgeApiSecret);
+                    _activeBridgeCurrentUnified = fallbackUnified;
+                    if (fallbackUnified.SingBoxOutbound != null &&
+                        (fallbackUnified.Protocol == VpnProtocolType.VlessReality || fallbackUnified.Protocol == VpnProtocolType.Hysteria2))
+                    {
+                        configJson = SingBoxConfigBuilder.BuildSmartBridgeObfuscatedJson(
+                            localPort, fallbackUnified.SingBoxOutbound, BridgeClashApiPort, _bridgeApiSecret);
+                    }
+                    else
+                    {
+                        var wgCfg = fallbackUnified.WireGuard!;
+                        (string Host, int Port)? epOverride = null;
+                        var awgP = AmneziaWgParams.FromWireGuardConfig(wgCfg);
+                        if (awgP.IsEnabled)
+                        {
+                            _activeBridgeAwgProxy = new AmneziaWgUdpObfuscatorProxy(wgCfg.EndpointHost, wgCfg.EndpointPort, awgP);
+                            epOverride = ("127.0.0.1", _activeBridgeAwgProxy.LocalPort);
+                        }
+                        configJson = SingBoxConfigBuilder.BuildSmartBridgeLocalWgJson(
+                            localPort, wgCfg, Store.Settings.Mtu, BridgeClashApiPort, _bridgeApiSecret, epOverride);
+                    }
                     _lastSwitchReason = vmConfigured
-                        ? $"VM Proxy offline -> Local Userspace WG ({fallbackActiveNode?.DisplayName})"
-                        : $"Local Userspace WG ({fallbackActiveNode?.DisplayName})";
+                        ? $"VM Proxy offline -> Local Userspace [{fallbackActiveNode?.ProtocolBadge}] ({fallbackActiveNode?.DisplayName})"
+                        : $"Local Userspace [{fallbackActiveNode?.ProtocolBadge}] ({fallbackActiveNode?.DisplayName})";
                     break;
 
                 default:
                     _activeBridgePrimary = null;
                     _activeBridgeCurrentNode = null;
-                    _activeBridgeCurrentCfg = null;
+                    _activeBridgeCurrentUnified = null;
                     configJson = SingBoxConfigBuilder.BuildSmartBridgeFailClosedJson(
                         localPort, BridgeClashApiPort, _bridgeApiSecret);
-                    _lastSwitchReason = "FAIL-CLOSED: VM Proxy & Local WG unavailable — blocking Firefox to prevent ISP IP leak!";
+                    _lastSwitchReason = "FAIL-CLOSED: VM Proxy & Local fallback unavailable — blocking Firefox to prevent ISP IP leak!";
                     break;
             }
 
@@ -1316,10 +1439,11 @@ namespace RyanDPI.Vpn
                 _bridgeMonitorCts = null;
 
                 StopProcessSafe(ref _bridgeProcess);
+                DisposeBridgeAwgProxy();
                 _bridgeState.Reset();
                 _activeBridgePrimary = null;
                 _activeBridgeCurrentNode = null;
-                _activeBridgeCurrentCfg = null;
+                _activeBridgeCurrentUnified = null;
                 if (!IsTunRunning) _connectedSinceUtc = null;
             });
 
@@ -1342,8 +1466,10 @@ namespace RyanDPI.Vpn
             if (!keep24x7ServiceAlive)
             {
                 StopProcessSafe(ref _tunProcess);
+                DisposeTunAwgProxies();
             }
             StopProcessSafe(ref _bridgeProcess);
+            DisposeBridgeAwgProxy();
 
             if (!_bridgeOnlyNoFirewall && !keep24x7ServiceAlive)
             {
@@ -1387,7 +1513,7 @@ namespace RyanDPI.Vpn
                     ActiveNodeName = _activeTunCurrentNode != null
                         ? $"{_activeTunCurrentNode.FlagEmoji} {_activeTunCurrentNode.DisplayName}"
                         : "RyanVPN",
-                    ActiveEndpoint = _activeTunCurrentCfg?.EndpointDisplay ?? string.Empty,
+                    ActiveEndpoint = _activeTunCurrentUnified?.EndpointDisplay ?? string.Empty,
                     LanShareAddress = Store.Settings.AllowLanClients && !string.IsNullOrWhiteSpace(_activeLanBindIp)
                         ? $"{_activeLanBindIp}:{Store.Settings.LanProxyPort}"
                         : (Store.Settings.AllowLanClients && TryDetectValidRfc1918LanIpv4(out var lanIp)
@@ -1399,6 +1525,7 @@ namespace RyanDPI.Vpn
                     LastSwitchAtUtc = _lastSwitchAtUtc,
                     Recovering = _isRecovering,
                     RecoveryStatus = _recoveryStatus,
+                    DiagnosticWarning = _lastDiagnosticWarning,
                     UpdatedAtUtc = DateTime.UtcNow
                 };
                 File.WriteAllText(ServiceStatePath, JsonSerializer.Serialize(dto), Utf8NoBom);
@@ -1512,6 +1639,7 @@ namespace RyanDPI.Vpn
 
             bool isRecovering = _isRecovering;
             string recoveryStatus = _recoveryStatus;
+            string diagWarning = _lastDiagnosticWarning;
 
             if (IsLocalTunProcessAlive && _activeTunCurrentNode != null)
             {
@@ -1520,8 +1648,8 @@ namespace RyanDPI.Vpn
                     : (_tunFailover.IsOnBackup
                         ? $"Backup #{_tunFailover.ActiveBackupIndex + 1}"
                         : (_activeTunPrimary?.FailoverStrategy == FailoverStrategy.SeamlessUrlTest ? "Auto (urltest)" : "Primary"));
-                activeName = $"{_activeTunCurrentNode.FlagEmoji} {_activeTunCurrentNode.DisplayName}";
-                activeEndpoint = _activeTunCurrentCfg?.EndpointDisplay ?? "";
+                activeName = $"{_activeTunCurrentNode.FlagEmoji} [{_activeTunCurrentNode.ProtocolBadge}] {_activeTunCurrentNode.DisplayName}";
+                activeEndpoint = _activeTunCurrentUnified?.EndpointDisplay ?? "";
                 lanShareAddr = Store.Settings.AllowLanClients
                     ? (!string.IsNullOrWhiteSpace(_activeLanBindIp)
                         ? $"{_activeLanBindIp}:{Store.Settings.LanProxyPort}"
@@ -1533,6 +1661,7 @@ namespace RyanDPI.Vpn
                 var svcState = ReadServiceStateFile();
                 isRecovering = svcState?.Recovering ?? false;
                 recoveryStatus = svcState?.RecoveryStatus ?? string.Empty;
+                diagWarning = svcState?.DiagnosticWarning ?? _lastDiagnosticWarning;
                 activeRole = isRecovering ? "Recovering" : (svcState?.ActiveNodeRole ?? "24/7 Always-On");
                 activeName = !string.IsNullOrWhiteSpace(svcState?.ActiveNodeName)
                     ? svcState!.ActiveNodeName
@@ -1551,14 +1680,14 @@ namespace RyanDPI.Vpn
                 {
                     SmartBridgeRouteState.VmProxy => $"VM LAN Proxy ({Store.Settings.SmartBridgeVmProxyEndpoint})",
                     SmartBridgeRouteState.LocalWireGuard => _activeBridgeCurrentNode != null
-                        ? $"{_activeBridgeCurrentNode.FlagEmoji} {_activeBridgeCurrentNode.DisplayName}"
-                        : "Local WireGuard",
+                        ? $"{_activeBridgeCurrentNode.FlagEmoji} [{_activeBridgeCurrentNode.ProtocolBadge}] {_activeBridgeCurrentNode.DisplayName}"
+                        : "Local Fallback",
                     SmartBridgeRouteState.FailClosedReject => "FAIL-CLOSED (Blocked)",
                     _ => "Starting..."
                 };
                 activeEndpoint = _bridgeState.CurrentRoute == SmartBridgeRouteState.VmProxy
                     ? Store.Settings.SmartBridgeVmProxyEndpoint
-                    : (_activeBridgeCurrentCfg?.EndpointDisplay ?? "");
+                    : (_activeBridgeCurrentUnified?.EndpointDisplay ?? "");
             }
 
             TelemetryUpdated?.Invoke(new VpnTelemetrySnapshot
@@ -1581,7 +1710,8 @@ namespace RyanDPI.Vpn
                 LastSwitchAtUtc = switchAt,
                 LanShareAddress = lanShareAddr,
                 IsRecovering = isRecovering,
-                RecoveryStatus = recoveryStatus
+                RecoveryStatus = recoveryStatus,
+                DiagnosticWarning = diagWarning
             });
         }
 
@@ -1591,23 +1721,38 @@ namespace RyanDPI.Vpn
         {
             var tasks = Store.Settings.Profiles.Select(async prof =>
             {
-                if (!Store.TryLoadParsedConfig(prof, out var cfg, out _) || cfg == null)
+                if (!Store.TryLoadUnifiedProfile(prof, out var unified, out _) || unified == null)
                 {
                     return new ServerHealthResult
                     {
                         ProfileId = prof.Id,
                         Reachable = false,
                         Grade = ServerLoadGrade.HighLoadOrOffline,
-                        Summary = "Invalid .conf"
+                        Summary = "Invalid config file"
                     };
                 }
 
+                // For VLESS+Reality (TCP), run real TCP handshake timing to EndpointHost:EndpointPort!
+                // For WireGuard / AmneziaWG / Hysteria2 (UDP), measure ICMP ping AND report honestly that
+                // ICMP ping does NOT prove UDP WireGuard handshake passes ISP/TSPU DPI!
                 var samples = new List<int>();
                 int attempts = 3;
+                bool testedTcpPort = unified.Protocol == VpnProtocolType.VlessReality;
+
                 for (int i = 0; i < attempts; i++)
                 {
-                    var (ok, ms) = await ProbeEndpointPingAsync(cfg.EndpointHost, ct);
-                    if (ok) samples.Add(ms);
+                    if (testedTcpPort)
+                    {
+                        var swTcp = Stopwatch.StartNew();
+                        bool okTcp = await ProbeTcpConnectAsync(unified.EndpointHost, unified.EndpointPort, 2200, ct);
+                        swTcp.Stop();
+                        if (okTcp) samples.Add(Math.Max(1, (int)swTcp.ElapsedMilliseconds));
+                    }
+                    else
+                    {
+                        var (ok, ms) = await ProbeEndpointPingAsync(unified.EndpointHost, ct);
+                        if (ok) samples.Add(ms);
+                    }
                     if (i < attempts - 1) await Task.Delay(80, ct);
                 }
 
@@ -1616,17 +1761,74 @@ namespace RyanDPI.Vpn
                     return new ServerHealthResult
                     {
                         ProfileId = prof.Id,
-                        Endpoint = cfg.EndpointDisplay,
+                        Endpoint = unified.EndpointDisplay,
                         Reachable = false,
                         PacketLossPct = 100,
                         Grade = ServerLoadGrade.HighLoadOrOffline,
-                        Summary = "Unreachable / ICMP blocked"
+                        Summary = testedTcpPort
+                            ? $"TCP {unified.EndpointPort} unreachable"
+                            : "Unreachable / ICMP blocked"
                     };
                 }
 
                 int avgMs = (int)Math.Round(samples.Average());
                 int jitter = samples.Count > 1 ? (samples.Max() - samples.Min()) : 0;
                 int loss = (int)Math.Round((attempts - samples.Count) * 100.0 / attempts);
+
+                // Check if this exact profile is currently active in-tunnel so we can report real handshake verification!
+                bool isCurrentlyActive = IsTunRunning && _activeTunCurrentNode != null &&
+                    _activeTunCurrentNode.Id.Equals(prof.Id, StringComparison.OrdinalIgnoreCase);
+                bool activeHandshakeVerified = false;
+                bool suspectedTspuWgBlock = false;
+                if (isCurrentlyActive && IsLocalTunProcessAlive)
+                {
+                    var liveProbe = await ProbeActiveTunnelHealthAsync(TunClashApiPort, _tunApiSecret, checkAppTls: false, ct);
+                    activeHandshakeVerified = liveProbe.ConnectivityOk;
+                    if (!liveProbe.ConnectivityOk && unified.Protocol == VpnProtocolType.WireGuard)
+                    {
+                        suspectedTspuWgBlock = true;
+                    }
+                }
+
+                if (suspectedTspuWgBlock)
+                {
+                    return new ServerHealthResult
+                    {
+                        ProfileId = prof.Id,
+                        Endpoint = unified.EndpointDisplay,
+                        Reachable = false,
+                        PingMs = avgMs,
+                        JitterMs = jitter,
+                        PacketLossPct = loss,
+                        HandshakeTested = true,
+                        HandshakeSucceeded = false,
+                        SuspectedTspuWireGuardBlock = true,
+                        DiagnosticWarning = TspuWireGuardBlockedWarning,
+                        Grade = ServerLoadGrade.HighLoadOrOffline,
+                        Summary = $"ICMP {avgMs} ms OK, but WireGuard handshake BLOCKED — {TspuWireGuardBlockedWarning}"
+                    };
+                }
+
+                if (unified.Protocol == VpnProtocolType.WireGuard && !activeHandshakeVerified)
+                {
+                    // HONEST TESTER (Phase 2): NEVER claim standard WireGuard is "Fast / Low Load" from ICMP ping alone!
+                    var honestGrade = (loss > 0 || avgMs > 220 || jitter > 60)
+                        ? ServerLoadGrade.HighLoadOrOffline
+                        : ServerLoadGrade.ModerateLoad;
+                    return new ServerHealthResult
+                    {
+                        ProfileId = prof.Id,
+                        Endpoint = unified.EndpointDisplay,
+                        Reachable = true,
+                        PingMs = avgMs,
+                        JitterMs = jitter,
+                        PacketLossPct = loss,
+                        HandshakeTested = false,
+                        HandshakeSucceeded = false,
+                        Grade = honestGrade,
+                        Summary = $"ICMP Ping: {avgMs} ms (jitter {jitter} ms) • WG handshake untested (RU/TSPU may drop UDP WG)"
+                    };
+                }
 
                 var grade = (loss > 0 || avgMs > 200 || jitter > 60)
                     ? ServerLoadGrade.HighLoadOrOffline
@@ -1641,16 +1843,26 @@ namespace RyanDPI.Vpn
                     _ => "High Latency / Degraded"
                 };
 
+                string protoTag = unified.Protocol switch
+                {
+                    VpnProtocolType.VlessReality => $"TCP {unified.EndpointPort} OK • VLESS+Reality",
+                    VpnProtocolType.Hysteria2 => $"Ping OK • Hysteria2",
+                    VpnProtocolType.AmneziaWG => $"Ping OK • AmneziaWG (TSPU safe)",
+                    _ => "WG Handshake Verified"
+                };
+
                 return new ServerHealthResult
                 {
                     ProfileId = prof.Id,
-                    Endpoint = cfg.EndpointDisplay,
+                    Endpoint = unified.EndpointDisplay,
                     Reachable = true,
                     PingMs = avgMs,
                     JitterMs = jitter,
                     PacketLossPct = loss,
+                    HandshakeTested = testedTcpPort || activeHandshakeVerified,
+                    HandshakeSucceeded = testedTcpPort || activeHandshakeVerified,
                     Grade = grade,
-                    Summary = $"{avgMs} ms (jitter {jitter} ms) • {loadText}"
+                    Summary = $"{avgMs} ms (jitter {jitter} ms) • {protoTag} • {loadText}"
                 };
             });
 
@@ -1752,28 +1964,32 @@ namespace RyanDPI.Vpn
             }
             catch { }
 
-            // 2. General connectivity & latency via Clash API delay test
+            // 2. General connectivity & latency via Clash API delay test (supports wg-active and proxy-active!)
             var sw = Stopwatch.StartNew();
-            try
+            foreach (var proxyTag in new[] { "wg-active", "proxy-active", "proxy-auto" })
             {
-                using var req = new HttpRequestMessage(HttpMethod.Get,
-                    $"http://127.0.0.1:{clashPort}/proxies/wg-active/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=3500");
-                if (!string.IsNullOrEmpty(secret))
-                    req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {secret}");
-                using var resp = await apiHttp.SendAsync(req, ct);
-                sw.Stop();
-                if (resp.IsSuccessStatusCode)
+                try
                 {
-                    var body = await resp.Content.ReadAsStringAsync(ct);
-                    using var doc = JsonDocument.Parse(body);
-                    if (doc.RootElement.TryGetProperty("delay", out var dEl) && dEl.GetInt32() > 0)
+                    using var req = new HttpRequestMessage(HttpMethod.Get,
+                        $"http://127.0.0.1:{clashPort}/proxies/{proxyTag}/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=3500");
+                    if (!string.IsNullOrEmpty(secret))
+                        req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {secret}");
+                    using var resp = await apiHttp.SendAsync(req, ct);
+                    sw.Stop();
+                    if (resp.IsSuccessStatusCode)
                     {
-                        reachable = true;
-                        latencyMs = dEl.GetInt32();
+                        var body = await resp.Content.ReadAsStringAsync(ct);
+                        using var doc = JsonDocument.Parse(body);
+                        if (doc.RootElement.TryGetProperty("delay", out var dEl) && dEl.GetInt32() > 0)
+                        {
+                            reachable = true;
+                            latencyMs = dEl.GetInt32();
+                            break;
+                        }
                     }
                 }
+                catch { }
             }
-            catch { }
 
             // Fallback lightweight HTTPS 204 probe
             if (!reachable)
@@ -1883,16 +2099,19 @@ namespace RyanDPI.Vpn
         {
             try
             {
+                // ArgumentList safely preserves spaces, Unicode & Cyrillic characters (e.g. C:\Users\KDFX Modes\...)
                 var psi = new ProcessStartInfo
                 {
                     FileName = exePath,
-                    Arguments = $"run -c \"{configPath}\"",
                     WorkingDirectory = Path.GetDirectoryName(configPath) ?? AppDomain.CurrentDomain.BaseDirectory,
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true
                 };
+                psi.ArgumentList.Add("run");
+                psi.ArgumentList.Add("-c");
+                psi.ArgumentList.Add(configPath);
                 var proc = Process.Start(psi);
                 if (proc == null) return null;
 
@@ -2020,6 +2239,13 @@ namespace RyanDPI.Vpn
             // while setting Default Outbound = Block so zero non-VPN internet traffic leaks!
             CommandRunner.Run("netsh.exe",
                 $"advfirewall firewall add rule name=\"{KillSwitchRulePrefix} Allow SingBox\" dir=out action=allow program=\"{sbExe}\" profile=any enable=yes", 8000);
+            var selfExe = Environment.ProcessPath;
+            if (!string.IsNullOrWhiteSpace(selfExe) && File.Exists(selfExe) && _activeTunAwgProxies.Count > 0)
+            {
+                // Allow our in-process AmneziaWG local UDP obfuscator relay to reach the remote server
+                CommandRunner.Run("netsh.exe",
+                    $"advfirewall firewall add rule name=\"{KillSwitchRulePrefix} Allow SingBox\" dir=out action=allow program=\"{selfExe}\" profile=any enable=yes", 8000);
+            }
             CommandRunner.Run("netsh.exe",
                 $"advfirewall firewall add rule name=\"{KillSwitchRulePrefix} Allow LAN\" dir=out action=allow remoteip=127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,255.255.255.255 profile=any enable=yes", 8000);
             CommandRunner.Run("netsh.exe",
@@ -2036,6 +2262,8 @@ namespace RyanDPI.Vpn
                 {
                     CommandRunner.Run("netsh.exe",
                         $"advfirewall firewall add rule name=\"{KillSwitchRulePrefix} Allow WG\" dir=out action=allow protocol=UDP remoteip={host} remoteport={port} profile=any enable=yes", 8000);
+                    CommandRunner.Run("netsh.exe",
+                        $"advfirewall firewall add rule name=\"{KillSwitchRulePrefix} Allow WG\" dir=out action=allow protocol=TCP remoteip={host} remoteport={port} profile=any enable=yes", 8000);
                 }
             }
             Directory.CreateDirectory(RuntimeDir);

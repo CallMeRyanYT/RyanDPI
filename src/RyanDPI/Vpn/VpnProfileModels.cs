@@ -3,6 +3,15 @@ using System.Text.Json.Serialization;
 namespace RyanDPI.Vpn
 {
     [JsonConverter(typeof(JsonStringEnumConverter))]
+    public enum VpnProtocolType
+    {
+        WireGuard,
+        AmneziaWG,
+        VlessReality,
+        Hysteria2
+    }
+
+    [JsonConverter(typeof(JsonStringEnumConverter))]
     public enum VpnTunnelMode
     {
         FullTunnel,
@@ -34,6 +43,18 @@ namespace RyanDPI.Vpn
 
         [JsonPropertyName("fileName")]
         public string FileName { get; set; } = string.Empty;
+
+        [JsonPropertyName("protocol")]
+        public VpnProtocolType Protocol { get; set; } = VpnProtocolType.WireGuard;
+
+        [JsonIgnore]
+        public string ProtocolBadge => Protocol switch
+        {
+            VpnProtocolType.AmneziaWG => "AWG",
+            VpnProtocolType.VlessReality => "VLESS+Reality",
+            VpnProtocolType.Hysteria2 => "Hysteria2",
+            _ => "WG"
+        };
 
         [JsonPropertyName("countryCode")]
         public string CountryCode { get; set; } = "XX";
@@ -153,6 +174,7 @@ namespace RyanDPI.Vpn
         [JsonPropertyName("lastSwitchAtUtc")] public DateTime? LastSwitchAtUtc { get; set; }
         [JsonPropertyName("recovering")] public bool Recovering { get; set; }
         [JsonPropertyName("recoveryStatus")] public string RecoveryStatus { get; set; } = string.Empty;
+        [JsonPropertyName("diagnosticWarning")] public string DiagnosticWarning { get; set; } = string.Empty;
         [JsonPropertyName("updatedAtUtc")] public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
     }
 
@@ -165,6 +187,10 @@ namespace RyanDPI.Vpn
         public int JitterMs { get; init; }
         public int PacketLossPct { get; init; }
         public ServerLoadGrade Grade { get; init; } = ServerLoadGrade.Unknown;
+        public bool HandshakeTested { get; init; }
+        public bool HandshakeSucceeded { get; init; }
+        public bool SuspectedTspuWireGuardBlock { get; init; }
+        public string DiagnosticWarning { get; init; } = string.Empty;
         public string Summary { get; init; } = "Not tested";
     }
 
@@ -198,5 +224,6 @@ namespace RyanDPI.Vpn
         public string LanShareAddress { get; init; } = string.Empty;
         public bool IsRecovering { get; init; }
         public string RecoveryStatus { get; init; } = string.Empty;
+        public string DiagnosticWarning { get; init; } = string.Empty;
     }
 }

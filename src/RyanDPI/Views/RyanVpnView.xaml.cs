@@ -140,7 +140,7 @@ namespace RyanDPI.Views
                 bool isSelected = p.Id.Equals(s.SelectedProfileId, StringComparison.OrdinalIgnoreCase);
                 string endpointText = "";
                 string dualStackBadge = "";
-                if (_vpn.Store.TryLoadParsedConfig(p, out var parsed, out _) && parsed != null)
+                if (_vpn.Store.TryLoadUnifiedProfile(p, out var parsed, out _) && parsed != null)
                 {
                     endpointText = parsed.EndpointDisplay;
                     if (parsed.HasDualStack) dualStackBadge = " • IPv4+IPv6";
@@ -163,7 +163,7 @@ namespace RyanDPI.Views
                 _profileItems.Add(new ProfileListDisplayItem
                 {
                     Id = p.Id,
-                    TitleLine = $"{p.FlagEmoji} {p.DisplayName}{(isSelected ? "  [SELECTED]" : "")}",
+                    TitleLine = $"{p.FlagEmoji} [{p.ProtocolBadge}] {p.DisplayName}{(isSelected ? "  [SELECTED]" : "")}",
                     SubtitleLine = $"{p.CountryName} ({p.CountryCode}) • {p.FileName} • {endpointText}{dualStackBadge}{backupTag}",
                     HealthLine = healthLine,
                     HealthVisibility = string.IsNullOrEmpty(healthLine) ? Visibility.Collapsed : Visibility.Visible,
@@ -305,6 +305,16 @@ namespace RyanDPI.Views
                 TxtSmartBridgeStatus.Text = snap.SmartBridgeRunning
                     ? $"Bridge ON (127.0.0.1:{_vpn?.Store.Settings.SmartBridgePort ?? 25344}) • {snap.BridgeRouteLabel} • {vmTag}"
                     : "Bridge Status: Stopped (Fail-closed when active)";
+
+                if (!string.IsNullOrWhiteSpace(snap.DiagnosticWarning))
+                {
+                    TxtVpnDiagnosticWarning.Text = snap.DiagnosticWarning;
+                    BannerVpnDiagnosticWarning.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    BannerVpnDiagnosticWarning.Visibility = Visibility.Collapsed;
+                }
 
                 UpdateThroughputGraph(snap.DownloadBytesPerSec, snap.UploadBytesPerSec);
                 UpdateConnectionButtons();
@@ -450,8 +460,8 @@ namespace RyanDPI.Views
             if (_vpn == null) return;
             var dlg = new OpenFileDialog
             {
-                Title = "Import WireGuard Configuration (.conf)",
-                Filter = "WireGuard Config (*.conf)|*.conf|All Files (*.*)|*.*",
+                Title = "Import VPN Config (.conf / AmneziaWG / VLESS / Hysteria2 / JSON)",
+                Filter = "VPN Configs (*.conf;*.json;*.uri;*.txt)|*.conf;*.json;*.uri;*.txt|All Files (*.*)|*.*",
                 Multiselect = true
             };
             if (dlg.ShowDialog() != true) return;
@@ -494,9 +504,9 @@ namespace RyanDPI.Views
             var raw = Clipboard.ContainsText() ? Clipboard.GetText() : string.Empty;
             var win = new Window
             {
-                Title = "Paste WireGuard .conf",
-                Width = 480,
-                Height = 360,
+                Title = "Paste WireGuard / AmneziaWG / vless:// / hysteria2:// / JSON",
+                Width = 520,
+                Height = 380,
                 WindowStartupLocation = WindowStartupLocation.CenterOwner,
                 Owner = Window.GetWindow(this),
                 Background = (Brush)(TryFindResource("BgCanvasBrush") ?? Brushes.Black)
@@ -506,7 +516,13 @@ namespace RyanDPI.Views
             grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            var nameBox = new TextBox { Text = "pasted_profile.conf", Height = 32, Margin = new Thickness(0, 0, 0, 8), Style = (Style)TryFindResource("ModernTextBoxStyle") };
+            var defaultName = raw.TrimStart().StartsWith("vless://", StringComparison.OrdinalIgnoreCase)
+                ? "vless_reality.uri"
+                : (raw.TrimStart().StartsWith("hysteria2://", StringComparison.OrdinalIgnoreCase) ||
+                   raw.TrimStart().StartsWith("hy2://", StringComparison.OrdinalIgnoreCase))
+                    ? "hysteria2.uri"
+                    : raw.TrimStart().StartsWith("{") ? "singbox_outbound.json" : "pasted_profile.conf";
+            var nameBox = new TextBox { Text = defaultName, Height = 32, Margin = new Thickness(0, 0, 0, 8), Style = (Style)TryFindResource("ModernTextBoxStyle") };
             var bodyBox = new TextBox
             {
                 Text = raw,
@@ -564,7 +580,10 @@ namespace RyanDPI.Views
                     var (c, _) = _vpn.Store.ImportFolder(p);
                     ok += c;
                 }
-                else if (p.EndsWith(".conf", StringComparison.OrdinalIgnoreCase))
+                else if (p.EndsWith(".conf", StringComparison.OrdinalIgnoreCase) ||
+                         p.EndsWith(".json", StringComparison.OrdinalIgnoreCase) ||
+                         p.EndsWith(".uri", StringComparison.OrdinalIgnoreCase) ||
+                         p.EndsWith(".txt", StringComparison.OrdinalIgnoreCase))
                 {
                     var (s, _, _) = _vpn.Store.ImportConfFile(p);
                     if (s) ok++;
@@ -821,7 +840,13 @@ namespace RyanDPI.Views
                 var results = await _vpn.TestAllProfilesHealthAsync();
                 foreach (var r in results) _healthByProfileId[r.ProfileId] = r;
                 RebuildProfileList();
-                LogService.Info($"Tested {results.Count} WireGuard profile(s) for latency, jitter & load.");
+                var tspuBlocked = results.FirstOrDefault(r => r.SuspectedTspuWireGuardBlock);
+                if (tspuBlocked != null)
+                {
+                    TxtVpnDiagnosticWarning.Text = tspuBlocked.DiagnosticWarning;
+                    BannerVpnDiagnosticWarning.Visibility = Visibility.Visible;
+                }
+                LogService.Info($"Tested {results.Count} VPN profile(s) (honest ICMP vs handshake status).");
             }
             finally
             {

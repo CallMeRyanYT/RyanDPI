@@ -4,20 +4,102 @@ using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using RyanDPI.Models;
 
 namespace RyanDPI.Services
 {
+    public sealed class AdapterDohEntry
+    {
+        [JsonPropertyName("subKey")]
+        public string SubKey { get; set; } = string.Empty; // e.g. "Doh\\1.1.1.1" or "Doh6\\2606:4700:4700::1111"
+
+        [JsonPropertyName("dohFlags")]
+        public long DohFlags { get; set; }
+
+        [JsonPropertyName("dohTemplate")]
+        public string DohTemplate { get; set; } = string.Empty;
+    }
+
+    public sealed class AdapterDnsSnapshot
+    {
+        [JsonPropertyName("interfaceGuid")]
+        public string InterfaceGuid { get; set; } = string.Empty;
+
+        [JsonPropertyName("interfaceIndex")]
+        public int InterfaceIndex { get; set; }
+
+        [JsonPropertyName("interfaceName")]
+        public string InterfaceName { get; set; } = string.Empty;
+
+        [JsonPropertyName("isUp")]
+        public bool IsUp { get; set; }
+
+        [JsonPropertyName("ipv4Dhcp")]
+        public bool Ipv4Dhcp { get; set; } = true;
+
+        [JsonPropertyName("ipv4Servers")]
+        public List<string> Ipv4Servers { get; set; } = new();
+
+        [JsonPropertyName("ipv6Dhcp")]
+        public bool Ipv6Dhcp { get; set; } = true;
+
+        [JsonPropertyName("ipv6Servers")]
+        public List<string> Ipv6Servers { get; set; } = new();
+
+        [JsonPropertyName("dohEntries")]
+        public List<AdapterDohEntry> DohEntries { get; set; } = new();
+    }
+
+    public sealed class DnsSystemSnapshot
+    {
+        [JsonPropertyName("capturedAtUtc")]
+        public DateTime CapturedAtUtc { get; set; } = DateTime.UtcNow;
+
+        [JsonPropertyName("hadWindowsSecureDns")]
+        public bool HadWindowsSecureDns { get; set; }
+
+        [JsonPropertyName("netshEncryptionRaw")]
+        public string NetshEncryptionRaw { get; set; } = string.Empty;
+
+        [JsonPropertyName("adapters")]
+        public List<AdapterDnsSnapshot> Adapters { get; set; } = new();
+    }
+
+    public sealed class DnsApplyResult
+    {
+        public bool Success { get; init; }
+        public string Summary { get; init; } = string.Empty;
+        public bool PreservedUserSecureDns { get; init; }
+        public bool AppliedManagedDns { get; init; }
+    }
+
     public sealed class DnsService
     {
         public const string DnsCryptServiceName = "dnscrypt-proxy";
+        public const string PreservedSecureDnsBadgeText = "Keeping your Windows Secure DNS";
+
+        private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+        private static readonly JsonSerializerOptions SnapshotJsonOpts = new()
+        {
+            WriteIndented = true,
+            PropertyNameCaseInsensitive = true
+        };
 
         private readonly string _engineDnsCryptDir;
+        private readonly string _snapshotPath;
 
-        public DnsService(string engineRootDir)
+        public bool LastPreservedUserSecureDns { get; private set; }
+
+        public string SnapshotFilePath => _snapshotPath;
+
+        public DnsService(string engineRootDir, string? snapshotFilePathOverride = null)
         {
             _engineDnsCryptDir = Path.Combine(engineRootDir, "dnscrypt");
+            _snapshotPath = snapshotFilePathOverride
+                ?? Path.Combine(RyanDpiSettings.RyanPrivacyDataDirectory, "dns-snapshot.json");
         }
 
         public ComponentState GetDnsCryptState()
@@ -25,77 +107,112 @@ namespace RyanDPI.Services
             return ServiceControlHelper.QueryServiceState(DnsCryptServiceName);
         }
 
-        public async Task<(bool Success, string Summary)> ApplyDnsModeAsync(DnsProtectionMode mode, string bundledSourceDir)
+        public bool HasPendingDnsSnapshot() => File.Exists(_snapshotPath);
+
+        /// <summary>
+        /// Pure, unit-testable helper: inspects adapter DoH registry entries and optional `netsh dns show encryption`
+        /// output to detect if the user already has Windows 11 Secure DNS (DoH) configured on an active adapter.
+        /// Ignores loopback 127.0.0.1 / ::1 (RyanPrivacy's own dnscrypt-proxy).
+        /// </summary>
+        public static (bool HasExistingSecureDns, string Summary) DetectExistingWindowsSecureDns(
+            IEnumerable<AdapterDnsSnapshot> adapters,
+            string? netshEncryptionOutput = null)
         {
-            switch (mode)
+            var matchedServers = new List<string>();
+            var adapterList = adapters.ToList();
+
+            foreach (var a in adapterList.Where(x => x.IsUp || adapterList.Count == 1))
             {
-                case DnsProtectionMode.KeepSystemDns:
-                    LogService.Info("DNS mode is set to 'Keep My Existing DNS'. Skipping DNS configuration.");
-                    return (true, LocalizationService.T("DnsSummary_Kept"));
+                bool isLocalDnsCrypt = a.Ipv4Servers.Any(s => s.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase));
+                if (isLocalDnsCrypt) continue;
 
-                case DnsProtectionMode.WindowsNativeDoH:
-                    LogService.Info("Applying Windows Native DoH (Google 8.8.8.8 + Quad9 9.9.9.9)...");
-                    StopDnsCryptIfRunning();
-                    var dohOk = await Task.Run(ApplyWindowsNativeDoH);
-                    return dohOk
-                        ? (true, LocalizationService.T("DnsSummary_NativeDoH"))
-                        : (false, LocalizationService.T("DnsSummary_NativeDoHFail"));
-
-                case DnsProtectionMode.EncryptedDnsProxy:
-                default:
-                    LogService.Info("Configuring Encrypted DNS via DNSCrypt-Proxy (127.0.0.1 / ::1)...");
-                    var proxyReady = await InstallAndVerifyDnsCryptAsync(bundledSourceDir);
-                    if (proxyReady)
+                foreach (var doh in a.DohEntries)
+                {
+                    if (doh.DohFlags > 0 || !string.IsNullOrWhiteSpace(doh.DohTemplate))
                     {
-                        var adapterOk = await Task.Run(SetAdaptersToLocalDnsCrypt);
-                        if (adapterOk)
+                        var serverLabel = string.IsNullOrWhiteSpace(doh.DohTemplate)
+                            ? doh.SubKey
+                            : $"{doh.SubKey} ({doh.DohTemplate})";
+                        matchedServers.Add(serverLabel);
+                    }
+                }
+            }
+
+            if (matchedServers.Count > 0)
+            {
+                return (true, $"Windows Secure DNS (DoH) active: {string.Join(", ", matchedServers.Take(2))}");
+            }
+
+            // Secondary check via `netsh dns show encryption` (for DoH auto-upgrade / system-level entries matching active adapter DNS)
+            if (!string.IsNullOrWhiteSpace(netshEncryptionOutput))
+            {
+                var activeDnsIps = adapterList
+                    .Where(a => a.IsUp)
+                    .SelectMany(a => a.Ipv4Servers.Concat(a.Ipv6Servers))
+                    .Where(ip => !ip.Equals("127.0.0.1") && !ip.Equals("::1"))
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+                if (activeDnsIps.Count > 0)
+                {
+                    string? currentIp = null;
+                    foreach (var rawLine in netshEncryptionOutput.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        var line = rawLine.Trim();
+                        if (line.StartsWith("Encryption settings for ", StringComparison.OrdinalIgnoreCase))
                         {
-                            LogService.Info("Encrypted DNS (DNSCrypt-Proxy) is active and verified.");
-                            return (true, LocalizationService.T("DnsSummary_EncryptedOk"));
+                            currentIp = line["Encryption settings for ".Length..].Trim().TrimEnd(':');
+                        }
+                        else if (currentIp != null && activeDnsIps.Contains(currentIp) &&
+                                 line.Contains("DNS-over-HTTPS", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return (true, $"Windows Secure DNS (DoH) active on {currentIp}");
                         }
                     }
-
-                    // Safe fallback so the user is never left without DNS
-                    LogService.Warn("DNSCrypt-Proxy could not start or respond on port 53. Falling back to Windows Native DoH...");
-                    StopDnsCryptIfRunning();
-                    var fallbackOk = await Task.Run(ApplyWindowsNativeDoH);
-                    return fallbackOk
-                        ? (true, LocalizationService.T("DnsSummary_FallbackDoH"))
-                        : (false, LocalizationService.T("DnsSummary_AllFail"));
+                }
             }
+
+            return (false, "No Windows Secure DNS (DoH) detected");
         }
 
-        public async Task<bool> ResetDnsToAutomaticAsync(bool removeDnsCryptService = true)
+        /// <summary>
+        /// Pure, unit-testable decision policy for "Preserve Existing Windows Secure DNS (DoH)" mode (DEFAULT ON).
+        /// Keeps the user's configured Windows 11 DoH untouched whenever Preserve Mode is ON, active DoH is present,
+        /// and plain ISP DNS poisoning is NOT detected.
+        /// </summary>
+        public static bool ShouldPreserveExistingSecureDns(
+            bool preserveExistingSecureDnsSetting,
+            bool hasExistingWindowsSecureDns,
+            bool plainIspDnsPoisoned)
         {
-            return await Task.Run(() =>
-            {
-                try
-                {
-                    LogService.Info("Resetting DNS and DoH settings to Automatic (DHCP)...");
+            return preserveExistingSecureDnsSetting && hasExistingWindowsSecureDns && !plainIspDnsPoisoned;
+        }
 
-                    if (removeDnsCryptService)
-                    {
-                        ServiceControlHelper.StopAndDeleteService(DnsCryptServiceName);
-                    }
-                    else
-                    {
-                        StopDnsCryptIfRunning();
-                    }
+        public static string SerializeSnapshot(DnsSystemSnapshot snapshot) =>
+            JsonSerializer.Serialize(snapshot, SnapshotJsonOpts);
 
-                    // Reset union of ALL physical adapters and active non-virtual adapters (incl. USB tether / hotspot)
-                    const string psScript = @"
+        public static DnsSystemSnapshot? DeserializeSnapshot(string json)
+        {
+            if (string.IsNullOrWhiteSpace(json)) return null;
+            return JsonSerializer.Deserialize<DnsSystemSnapshot>(json, SnapshotJsonOpts);
+        }
+
+        /// <summary>
+        /// Captures the exact live IPv4/IPv6 DNS servers (DHCP vs Static) and Windows 11 DohInterfaceSettings
+        /// registry entries for all physical & active non-virtual adapters.
+        /// </summary>
+        public DnsSystemSnapshot CaptureLiveDnsSnapshot()
+        {
+            const string psScript = @"
+$ErrorActionPreference = 'SilentlyContinue'
 $seen = @{}
 $targets = @()
 
-$phys = Get-NetAdapter -Physical -ErrorAction SilentlyContinue
+$phys = Get-NetAdapter -Physical | Where-Object { $_.InterfaceDescription -notlike '*Bluetooth*' -and $_.Name -notlike '*Bluetooth*' }
 foreach ($a in $phys) {
-    if (-not $seen.ContainsKey($a.InterfaceIndex)) {
-        $seen[$a.InterfaceIndex] = $true
-        $targets += $a
-    }
+    if (-not $seen.ContainsKey($a.InterfaceIndex)) { $seen[$a.InterfaceIndex] = $true; $targets += $a }
 }
 
-$active = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+$active = Get-NetAdapter | Where-Object {
     $_.Status -eq 'Up' -and
     $_.InterfaceDescription -notlike '*Virtual*' -and
     $_.InterfaceDescription -notlike '*Hyper-V*' -and
@@ -108,36 +225,459 @@ $active = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
     $_.InterfaceDescription -notlike '*Bluetooth*'
 }
 foreach ($a in $active) {
-    if (-not $seen.ContainsKey($a.InterfaceIndex)) {
-        $seen[$a.InterfaceIndex] = $true
-        $targets += $a
+    if (-not $seen.ContainsKey($a.InterfaceIndex)) { $seen[$a.InterfaceIndex] = $true; $targets += $a }
+}
+
+$outList = @()
+foreach ($a in $targets) {
+    $guid = $a.InterfaceGuid
+    $v4Reg = Get-ItemProperty -Path ('HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\' + $guid) -ErrorAction SilentlyContinue
+    $v6Reg = Get-ItemProperty -Path ('HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\' + $guid) -ErrorAction SilentlyContinue
+
+    $v4Static = if ($v4Reg -and $v4Reg.NameServer) { [string]$v4Reg.NameServer } else { '' }
+    $v6Static = if ($v6Reg -and $v6Reg.NameServer) { [string]$v6Reg.NameServer } else { '' }
+
+    $v4Servers = @((Get-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -AddressFamily IPv4).ServerAddresses | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $v6Servers = @((Get-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -AddressFamily IPv6).ServerAddresses | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+
+    $dohEntries = @()
+    $dohRoot = 'HKLM:\System\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters\' + $guid + '\DohInterfaceSettings'
+    if (Test-Path $dohRoot) {
+        foreach ($family in @('Doh', 'Doh6')) {
+            $famPath = Join-Path $dohRoot $family
+            if (Test-Path $famPath) {
+                Get-ChildItem -Path $famPath | ForEach-Object {
+                    $props = Get-ItemProperty -Path $_.PSPath -ErrorAction SilentlyContinue
+                    $flags = if ($null -ne $props.DohFlags) { [int64]$props.DohFlags } else { 0 }
+                    $tmpl = if ($null -ne $props.DohTemplate) { [string]$props.DohTemplate } else { '' }
+                    $dohEntries += [PSCustomObject]@{
+                        subKey = ($family + '\' + $_.PSChildName)
+                        dohFlags = $flags
+                        dohTemplate = $tmpl
+                    }
+                }
+            }
+        }
     }
+
+    $outList += [PSCustomObject]@{
+        interfaceGuid = [string]$guid
+        interfaceIndex = [int]$a.InterfaceIndex
+        interfaceName = [string]$a.Name
+        isUp = ($a.Status -eq 'Up')
+        ipv4Dhcp = [string]::IsNullOrWhiteSpace($v4Static)
+        ipv4Servers = $v4Servers
+        ipv6Dhcp = [string]::IsNullOrWhiteSpace($v6Static)
+        ipv6Servers = $v6Servers
+        dohEntries = $dohEntries
+    }
+}
+ConvertTo-Json -InputObject @($outList) -Depth 6 -Compress
+";
+            var res = CommandRunner.RunPowerShell(psScript, 25000);
+            var adapters = new List<AdapterDnsSnapshot>();
+            if (res.ExitCode == 0 && !string.IsNullOrWhiteSpace(res.StdOut))
+            {
+                try
+                {
+                    var trimmed = res.StdOut.Trim();
+                    if (trimmed.StartsWith("{"))
+                    {
+                        var single = JsonSerializer.Deserialize<AdapterDnsSnapshot>(trimmed, SnapshotJsonOpts);
+                        if (single != null) adapters.Add(single);
+                    }
+                    else if (trimmed.StartsWith("["))
+                    {
+                        var many = JsonSerializer.Deserialize<List<AdapterDnsSnapshot>>(trimmed, SnapshotJsonOpts);
+                        if (many != null) adapters.AddRange(many);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    LogService.Warn($"[DNS Snapshot] JSON parse warning: {ex.Message}");
+                }
+            }
+
+            var netshEnc = CommandRunner.RunArgs("netsh.exe", new[] { "dns", "show", "encryption" }, 8000);
+            var (hasDoh, _) = DetectExistingWindowsSecureDns(adapters, netshEnc.StdOut);
+
+            return new DnsSystemSnapshot
+            {
+                CapturedAtUtc = DateTime.UtcNow,
+                HadWindowsSecureDns = hasDoh,
+                NetshEncryptionRaw = netshEnc.StdOut ?? string.Empty,
+                Adapters = adapters
+            };
+        }
+
+        /// <summary>
+        /// Saves a pre-modification DNS + Windows 11 DoH snapshot if no active un-restored snapshot already exists.
+        /// Never overwrites the user's true original snapshot with 127.0.0.1!
+        /// </summary>
+        public bool EnsureSnapshotSavedBeforeModify(DnsSystemSnapshot? preCaptured = null)
+        {
+            try
+            {
+                if (File.Exists(_snapshotPath))
+                {
+                    LogService.Info("[DNS Snapshot] Preserving existing pre-RyanPrivacy DNS/DoH snapshot.");
+                    return true;
+                }
+
+                var snap = preCaptured ?? CaptureLiveDnsSnapshot();
+                if (snap.Adapters.Count == 0) return false;
+
+                // Never accidentally save 127.0.0.1 as the user's "original" DNS
+                bool allAlreadyLocalDnsCrypt = snap.Adapters
+                    .Where(a => a.IsUp)
+                    .All(a => a.Ipv4Servers.Any(ip => ip == "127.0.0.1"));
+                if (allAlreadyLocalDnsCrypt && snap.Adapters.Any(a => a.IsUp))
+                {
+                    LogService.Info("[DNS Snapshot] Active adapters already point to 127.0.0.1; skipping overwrite of original snapshot.");
+                    return false;
+                }
+
+                var dir = Path.GetDirectoryName(_snapshotPath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                File.WriteAllText(_snapshotPath, SerializeSnapshot(snap), Utf8NoBom);
+                LogService.Info($"[DNS Snapshot] Saved backup of {snap.Adapters.Count} adapter(s) (Windows Secure DNS={snap.HadWindowsSecureDns}) to {_snapshotPath}.");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                LogService.Warn($"[DNS Snapshot] Failed to persist backup: {ex.Message}");
+                return false;
+            }
+        }
+
+        public static async Task<bool> IsPlainSystemDnsPoisonedAsync()
+        {
+            try
+            {
+                using var cts = new CancellationTokenSource(3000);
+                var addrs = await System.Net.Dns.GetHostAddressesAsync("discord.com", cts.Token);
+                if (addrs == null || addrs.Length == 0) return true;
+                // Detect classic ISP sinkhole / bogon DNS poisoning (0.0.0.0, 127.x.x.x, RFC1918 private IPs for discord.com)
+                foreach (var a in addrs)
+                {
+                    if (IPAddress.IsLoopback(a) || a.Equals(IPAddress.Any) || a.Equals(IPAddress.IPv6Any))
+                        return true;
+                    if (a.AddressFamily == AddressFamily.InterNetwork)
+                    {
+                        var b = a.GetAddressBytes();
+                        if (b[0] == 10 || (b[0] == 192 && b[1] == 168) || (b[0] == 172 && b[1] >= 16 && b[1] <= 31))
+                            return true;
+                    }
+                }
+                return false;
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        public async Task<(bool Success, string Summary)> ApplyDnsModeAsync(
+            DnsProtectionMode mode,
+            string bundledSourceDir,
+            bool preserveExistingSecureDns = true)
+        {
+            var res = await ApplyDnsModeDetailedAsync(mode, bundledSourceDir, preserveExistingSecureDns);
+            return (res.Success, res.Summary);
+        }
+
+        public async Task<DnsApplyResult> ApplyDnsModeDetailedAsync(
+            DnsProtectionMode mode,
+            string bundledSourceDir,
+            bool preserveExistingSecureDns = true)
+        {
+            LastPreservedUserSecureDns = false;
+
+            if (mode == DnsProtectionMode.KeepSystemDns)
+            {
+                LogService.Info("DNS mode is set to 'Keep My Existing DNS'. Skipping DNS configuration.");
+                return new DnsApplyResult
+                {
+                    Success = true,
+                    Summary = LocalizationService.T("DnsSummary_Kept"),
+                    PreservedUserSecureDns = false,
+                    AppliedManagedDns = false
+                };
+            }
+
+            // Capture current live DNS + Windows 11 DoH state BEFORE making any changes!
+            var liveSnapshot = await Task.Run(CaptureLiveDnsSnapshot);
+            var (hasExistingDoh, dohSummary) = DetectExistingWindowsSecureDns(liveSnapshot.Adapters, liveSnapshot.NetshEncryptionRaw);
+
+            if (preserveExistingSecureDns && hasExistingDoh)
+            {
+                bool poisoned = await IsPlainSystemDnsPoisonedAsync();
+                if (ShouldPreserveExistingSecureDns(preserveExistingSecureDns, hasExistingDoh, poisoned))
+                {
+                    LastPreservedUserSecureDns = true;
+                    StopDnsCryptIfRunning();
+                    LogService.Info($"[DNS Preserve] {dohSummary} — keeping user's existing Windows Secure DNS untouched (zero DoH clobbering!).");
+                    return new DnsApplyResult
+                    {
+                        Success = true,
+                        Summary = PreservedSecureDnsBadgeText,
+                        PreservedUserSecureDns = true,
+                        AppliedManagedDns = false
+                    };
+                }
+                LogService.Warn($"[DNS Preserve] Existing Windows Secure DNS was detected, but DNS resolution for discord.com failed/poisoned — applying managed encrypted DNS after saving snapshot.");
+            }
+
+            // Snapshot exact original DNS & Windows 11 DoH BEFORE touching any adapter!
+            await Task.Run(() => EnsureSnapshotSavedBeforeModify(liveSnapshot));
+
+            switch (mode)
+            {
+                case DnsProtectionMode.WindowsNativeDoH:
+                    LogService.Info("Applying Windows Native DoH (Google 8.8.8.8 + Quad9 9.9.9.9)...");
+                    StopDnsCryptIfRunning();
+                    var dohOk = await Task.Run(ApplyWindowsNativeDoH);
+                    return new DnsApplyResult
+                    {
+                        Success = dohOk,
+                        Summary = dohOk ? LocalizationService.T("DnsSummary_NativeDoH") : LocalizationService.T("DnsSummary_NativeDoHFail"),
+                        AppliedManagedDns = dohOk
+                    };
+
+                case DnsProtectionMode.EncryptedDnsProxy:
+                default:
+                    LogService.Info("Configuring Encrypted DNS via DNSCrypt-Proxy (127.0.0.1 / ::1)...");
+                    var proxyReady = await InstallAndVerifyDnsCryptAsync(bundledSourceDir);
+                    if (proxyReady)
+                    {
+                        var adapterOk = await Task.Run(SetAdaptersToLocalDnsCrypt);
+                        if (adapterOk)
+                        {
+                            LogService.Info("Encrypted DNS (DNSCrypt-Proxy) is active and verified.");
+                            return new DnsApplyResult
+                            {
+                                Success = true,
+                                Summary = LocalizationService.T("DnsSummary_EncryptedOk"),
+                                AppliedManagedDns = true
+                            };
+                        }
+                    }
+
+                    // Safe fallback so the user is never left without DNS
+                    LogService.Warn("DNSCrypt-Proxy could not start or respond on port 53. Falling back to Windows Native DoH...");
+                    StopDnsCryptIfRunning();
+                    var fallbackOk = await Task.Run(ApplyWindowsNativeDoH);
+                    return new DnsApplyResult
+                    {
+                        Success = fallbackOk,
+                        Summary = fallbackOk ? LocalizationService.T("DnsSummary_FallbackDoH") : LocalizationService.T("DnsSummary_AllFail"),
+                        AppliedManagedDns = fallbackOk
+                    };
+            }
+        }
+
+        /// <summary>
+        /// Restores the EXACT pre-RyanPrivacy IPv4/IPv6 DNS servers (DHCP or Static) AND Windows 11 Secure DNS (DoH)
+        /// registry settings from dns-snapshot.json, verifies the restored state, and returns a detailed report.
+        /// If no snapshot exists, safely reverts only 127.0.0.1/::1 adapters to DHCP without wiping unrelated user DoH!
+        /// </summary>
+        public async Task<(bool Success, string VerifiedReport)> RestoreOriginalDnsSnapshotAsync(bool removeDnsCryptService = false)
+        {
+            return await Task.Run(() =>
+            {
+                try
+                {
+                    if (removeDnsCryptService)
+                    {
+                        ServiceControlHelper.StopAndDeleteService(DnsCryptServiceName);
+                    }
+                    else
+                    {
+                        StopDnsCryptIfRunning();
+                    }
+
+                    if (File.Exists(_snapshotPath))
+                    {
+                        var json = File.ReadAllText(_snapshotPath, Utf8NoBom);
+                        var snapshot = DeserializeSnapshot(json);
+                        if (snapshot != null && snapshot.Adapters.Count > 0)
+                        {
+                            LogService.Info($"[DNS Restore] Restoring pre-RyanPrivacy DNS & Windows Secure DNS (DoH) snapshot ({snapshot.Adapters.Count} adapter(s))...");
+                            var restoreScript = BuildRestoreSnapshotPowerShell(snapshot);
+                            var res = CommandRunner.RunPowerShell(restoreScript, 45000);
+                            if (res.ExitCode == 0)
+                            {
+                                try { File.Delete(_snapshotPath); } catch { }
+                            }
+
+                            var verified = VerifyLiveDnsSummary();
+                            var report = $"Restored original Windows DNS & Secure DNS (DoH) from snapshot ({snapshot.CapturedAtUtc.ToLocalTime():yyyy-MM-dd HH:mm:ss}).\n{verified}";
+                            LogService.Info($"[DNS Restore] {report.Replace('\n', ' ')}");
+                            return (res.ExitCode == 0, report);
+                        }
+                    }
+
+                    // No snapshot present: non-destructively revert ONLY adapters pointing to 127.0.0.1 / ::1
+                    // so we NEVER wipe a user's existing Windows 11 Secure DNS (DoH)!
+                    LogService.Info("[DNS Restore] No active snapshot file — restoring any adapters pointing to 127.0.0.1/::1 back to DHCP (preserving existing Windows Secure DNS)...");
+                    const string safeFallbackPs = @"
+$ErrorActionPreference = 'SilentlyContinue'
+$adapters = Get-NetAdapter | Where-Object { $_.InterfaceDescription -notlike '*Bluetooth*' }
+foreach ($a in $adapters) {
+    $v4 = (Get-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -AddressFamily IPv4).ServerAddresses
+    $v6 = (Get-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -AddressFamily IPv6).ServerAddresses
+    if ($v4 -contains '127.0.0.1' -or $v6 -contains '::1') {
+        Set-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -ResetServerAddresses
+    }
+}
+Clear-DnsClientCache
+ipconfig /flushdns | Out-Null
+";
+                    var fbRes = CommandRunner.RunPowerShell(safeFallbackPs, 30000);
+                    var liveSummary = VerifyLiveDnsSummary();
+                    var fbReport = $"Cleared local DNS proxy references (existing Windows Secure DNS preserved).\n{liveSummary}";
+                    LogService.Info($"[DNS Restore] {fbReport.Replace('\n', ' ')}");
+                    return (fbRes.ExitCode == 0, fbReport);
+                }
+                catch (Exception ex)
+                {
+                    LogService.Error($"[DNS Restore] Failed: {ex.Message}");
+                    return (false, $"DNS restore error: {ex.Message}");
+                }
+            });
+        }
+
+        /// <summary>
+        /// Builds the exact PowerShell restore script for a saved DnsSystemSnapshot (pure & unit-testable).
+        /// Uses InterfaceIndex & InterfaceGuid exclusively so spaces/Cyrillic in adapter names never break!
+        /// </summary>
+        public static string BuildRestoreSnapshotPowerShell(DnsSystemSnapshot snapshot)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("$ErrorActionPreference = 'SilentlyContinue'");
+
+            foreach (var a in snapshot.Adapters)
+            {
+                if (string.IsNullOrWhiteSpace(a.InterfaceGuid)) continue;
+                var guidEsc = a.InterfaceGuid.Replace("'", "''");
+
+                sb.AppendLine($"$a = Get-NetAdapter | Where-Object {{ $_.InterfaceGuid -eq '{guidEsc}' }} | Select-Object -First 1");
+                sb.AppendLine("if ($a) {");
+
+                if (a.Ipv4Dhcp && a.Ipv6Dhcp)
+                {
+                    sb.AppendLine("    Set-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -ResetServerAddresses");
+                }
+                else
+                {
+                    sb.AppendLine("    Set-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -ResetServerAddresses");
+                    var staticServers = new List<string>();
+                    if (!a.Ipv4Dhcp) staticServers.AddRange(a.Ipv4Servers.Where(s => !string.IsNullOrWhiteSpace(s) && s != "127.0.0.1"));
+                    if (!a.Ipv6Dhcp) staticServers.AddRange(a.Ipv6Servers.Where(s => !string.IsNullOrWhiteSpace(s) && s != "::1"));
+                    if (staticServers.Count > 0)
+                    {
+                        var listLiteral = string.Join(", ", staticServers.Select(s => $"'{s.Replace("'", "''")}'"));
+                        sb.AppendLine($"    Set-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -ServerAddresses @({listLiteral})");
+                    }
+                }
+
+                // Restore exact Windows 11 DohInterfaceSettings registry subkeys
+                sb.AppendLine($"    $dohPath = 'HKLM:\\System\\CurrentControlSet\\Services\\Dnscache\\InterfaceSpecificParameters\\' + $a.InterfaceGuid + '\\DohInterfaceSettings'");
+                sb.AppendLine("    if (Test-Path $dohPath) { Remove-Item -Path $dohPath -Recurse -Force }");
+                foreach (var doh in a.DohEntries)
+                {
+                    if (string.IsNullOrWhiteSpace(doh.SubKey)) continue;
+                    var subEsc = doh.SubKey.Replace("'", "''");
+                    var tmplEsc = (doh.DohTemplate ?? string.Empty).Replace("'", "''");
+                    sb.AppendLine($"    $p = Join-Path $dohPath '{subEsc}'");
+                    sb.AppendLine("    New-Item -Path $p -Force | Out-Null");
+                    sb.AppendLine($"    New-ItemProperty -Path $p -Name 'DohFlags' -Value ([int64]{doh.DohFlags}) -PropertyType Qword -Force | Out-Null");
+                    if (!string.IsNullOrWhiteSpace(doh.DohTemplate))
+                    {
+                        sb.AppendLine($"    New-ItemProperty -Path $p -Name 'DohTemplate' -Value '{tmplEsc}' -PropertyType String -Force | Out-Null");
+                    }
+                }
+
+                sb.AppendLine("}");
+            }
+
+            sb.AppendLine("Clear-DnsClientCache");
+            sb.AppendLine("ipconfig /flushdns | Out-Null");
+            return sb.ToString();
+        }
+
+        private string VerifyLiveDnsSummary()
+        {
+            var snap = CaptureLiveDnsSnapshot();
+            var up = snap.Adapters.Where(a => a.IsUp).ToList();
+            if (up.Count == 0) up = snap.Adapters.Take(2).ToList();
+            var lines = new List<string>();
+            foreach (var a in up)
+            {
+                var v4 = a.Ipv4Servers.Count > 0 ? string.Join(", ", a.Ipv4Servers) : "DHCP";
+                var doh = a.DohEntries.Count > 0
+                    ? $"DoH ON ({string.Join(", ", a.DohEntries.Select(d => string.IsNullOrWhiteSpace(d.DohTemplate) ? d.SubKey : d.DohTemplate))})"
+                    : "DoH: System/Default";
+                lines.Add($"• {a.InterfaceName}: IPv4=[{v4}] ({(a.Ipv4Dhcp ? "DHCP" : "Static")}) | {doh}");
+            }
+            return lines.Count > 0 ? string.Join("\n", lines) : "No active network adapters reported.";
+        }
+
+        public async Task<bool> ResetDnsToAutomaticAsync(bool removeDnsCryptService = true)
+        {
+            // Non-destructive: if a pre-RyanPrivacy DNS/DoH snapshot exists, restore it instead of wiping user DoH!
+            if (HasPendingDnsSnapshot())
+            {
+                var (ok, _) = await RestoreOriginalDnsSnapshotAsync(removeDnsCryptService);
+                return ok;
+            }
+
+            return await Task.Run(() =>
+            {
+                try
+                {
+                    LogService.Info("Resetting DNS settings to Automatic (DHCP)...");
+
+                    if (removeDnsCryptService)
+                    {
+                        ServiceControlHelper.StopAndDeleteService(DnsCryptServiceName);
+                    }
+                    else
+                    {
+                        StopDnsCryptIfRunning();
+                    }
+
+                    const string psScript = @"
+$ErrorActionPreference = 'SilentlyContinue'
+$seen = @{}
+$targets = @()
+
+$phys = Get-NetAdapter -Physical
+foreach ($a in $phys) {
+    if (-not $seen.ContainsKey($a.InterfaceIndex)) { $seen[$a.InterfaceIndex] = $true; $targets += $a }
+}
+
+$active = Get-NetAdapter | Where-Object {
+    $_.Status -eq 'Up' -and
+    $_.InterfaceDescription -notlike '*Virtual*' -and
+    $_.InterfaceDescription -notlike '*Hyper-V*' -and
+    $_.InterfaceDescription -notlike '*WSL*' -and
+    $_.Name -notlike '*vEthernet*' -and
+    $_.InterfaceDescription -notlike '*TAP*' -and
+    $_.InterfaceDescription -notlike '*TUN*' -and
+    $_.InterfaceDescription -notlike '*VPN*' -and
+    $_.InterfaceDescription -notlike '*Tailscale*' -and
+    $_.InterfaceDescription -notlike '*Bluetooth*'
+}
+foreach ($a in $active) {
+    if (-not $seen.ContainsKey($a.InterfaceIndex)) { $seen[$a.InterfaceIndex] = $true; $targets += $a }
 }
 
 foreach ($adapter in $targets) {
-    try {
-        Set-DnsClientServerAddress -InterfaceIndex $adapter.InterfaceIndex -ResetServerAddresses -ErrorAction SilentlyContinue
-        netsh interface ip set dns ""$($adapter.Name)"" dhcp | Out-Null
-        netsh interface ipv6 set dns ""$($adapter.Name)"" dhcp | Out-Null
-    } catch {}
-
-    try {
-        $dohPath = 'HKLM:\System\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters\' + $adapter.InterfaceGuid + '\DohInterfaceSettings'
-        if (Test-Path $dohPath) {
-            Remove-Item -Path $dohPath -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    } catch {}
+    Set-DnsClientServerAddress -InterfaceIndex $adapter.InterfaceIndex -ResetServerAddresses
 }
 
-try {
-    $globalDohPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient'
-    if (Test-Path $globalDohPath) {
-        Remove-ItemProperty -Path $globalDohPath -Name 'DohEnabled' -ErrorAction SilentlyContinue
-        Remove-ItemProperty -Path $globalDohPath -Name 'DohServerAddress' -ErrorAction SilentlyContinue
-    }
-} catch {}
-
-Clear-DnsClientCache -ErrorAction SilentlyContinue
+Clear-DnsClientCache
 ipconfig /flushdns | Out-Null
 ";
 
@@ -159,7 +699,7 @@ ipconfig /flushdns | Out-Null
             if (state == ComponentState.Stopped)
             {
                 LogService.Info("Starting dnscrypt-proxy service...");
-                CommandRunner.Run("sc.exe", $"start {DnsCryptServiceName}", 15000);
+                CommandRunner.RunArgs("sc.exe", new[] { "start", DnsCryptServiceName }, 15000);
             }
         }
 
@@ -185,7 +725,7 @@ ipconfig /flushdns | Out-Null
 
                 if (!needsServiceRegistration)
                 {
-                    var qc = CommandRunner.Run("sc.exe", $"qc {DnsCryptServiceName}", 10000);
+                    var qc = CommandRunner.RunArgs("sc.exe", new[] { "qc", DnsCryptServiceName }, 10000);
                     if (!qc.StdOut.Contains(_engineDnsCryptDir, StringComparison.OrdinalIgnoreCase))
                     {
                         LogService.Info("Existing dnscrypt-proxy service points to another folder. Migrating cleanly to RyanDPI engine...");
@@ -199,7 +739,6 @@ ipconfig /flushdns | Out-Null
                 bool configUpdated = File.Exists(bundledToml) && File.Exists(targetToml) &&
                     !File.ReadAllBytes(bundledToml).SequenceEqual(File.ReadAllBytes(targetToml));
 
-                // Stage/refresh files whenever service is missing, required file is missing, or config was upgraded
                 if (needsServiceRegistration || !File.Exists(targetExe) || !File.Exists(targetToml) || configUpdated)
                 {
                     if (configUpdated)
@@ -232,10 +771,9 @@ ipconfig /flushdns | Out-Null
                     }
                 }
 
-                // Only register the Windows service if it is not already registered
                 if (needsServiceRegistration || GetDnsCryptState() == ComponentState.NotInstalled)
                 {
-                    var installRes = CommandRunner.Run(targetExe, "-service install", 20000, _engineDnsCryptDir);
+                    var installRes = CommandRunner.RunArgs(targetExe, new[] { "-service", "install" }, 20000, _engineDnsCryptDir);
                     LogService.Info($"dnscrypt-proxy service install exit code: {installRes.ExitCode}");
 
                     if (GetDnsCryptState() == ComponentState.NotInstalled)
@@ -251,11 +789,10 @@ ipconfig /flushdns | Out-Null
 
                 if (GetDnsCryptState() != ComponentState.Running)
                 {
-                    var startRes = CommandRunner.Run("sc.exe", $"start {DnsCryptServiceName}", 20000);
+                    var startRes = CommandRunner.RunArgs("sc.exe", new[] { "start", DnsCryptServiceName }, 20000);
                     LogService.Info($"dnscrypt-proxy start exit code: {startRes.ExitCode}");
                 }
 
-                // Verify live DNS resolution on 127.0.0.1:53 before touching adapter DNS!
                 for (int attempt = 1; attempt <= 8; attempt++)
                 {
                     if (await ProbeLocalDnsAsync("discord.com", 2500))
@@ -280,25 +817,21 @@ ipconfig /flushdns | Out-Null
 
         private static bool SetAdaptersToLocalDnsCrypt()
         {
-            // Configure BOTH connected AND disconnected physical Ethernet/Wi-Fi adapters
-            // (plus any active non-virtual adapters like USB tethering) so switching between
-            // Home Ethernet and Work Wi-Fi always has encrypted DNS pre-configured!
+            // Uses Set-DnsClientServerAddress by InterfaceIndex (100% safe for adapter names with spaces/Cyrillic!)
             const string psScript = @"
+$ErrorActionPreference = 'SilentlyContinue'
 $seen = @{}
 $targets = @()
 
-$phys = Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {
+$phys = Get-NetAdapter -Physical | Where-Object {
     $_.InterfaceDescription -notlike '*Bluetooth*' -and
     $_.Name -notlike '*Bluetooth*'
 }
 foreach ($a in $phys) {
-    if (-not $seen.ContainsKey($a.InterfaceIndex)) {
-        $seen[$a.InterfaceIndex] = $true
-        $targets += $a
-    }
+    if (-not $seen.ContainsKey($a.InterfaceIndex)) { $seen[$a.InterfaceIndex] = $true; $targets += $a }
 }
 
-$active = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+$active = Get-NetAdapter | Where-Object {
     $_.Status -eq 'Up' -and
     $_.InterfaceDescription -notlike '*Virtual*' -and
     $_.InterfaceDescription -notlike '*Hyper-V*' -and
@@ -311,27 +844,13 @@ $active = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
     $_.InterfaceDescription -notlike '*Bluetooth*'
 }
 foreach ($a in $active) {
-    if (-not $seen.ContainsKey($a.InterfaceIndex)) {
-        $seen[$a.InterfaceIndex] = $true
-        $targets += $a
-    }
+    if (-not $seen.ContainsKey($a.InterfaceIndex)) { $seen[$a.InterfaceIndex] = $true; $targets += $a }
 }
 
 foreach ($adapter in $targets) {
-    try {
-        Set-DnsClientServerAddress -InterfaceIndex $adapter.InterfaceIndex -ServerAddresses '127.0.0.1', '::1' -ErrorAction SilentlyContinue
-        netsh interface ip set dns ""$($adapter.Name)"" static 127.0.0.1 | Out-Null
-        netsh interface ipv6 set dns ""$($adapter.Name)"" static ::1 | Out-Null
-    } catch {}
-
-    try {
-        $dohPath = 'HKLM:\System\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters\' + $adapter.InterfaceGuid + '\DohInterfaceSettings'
-        if (Test-Path $dohPath) {
-            Remove-Item -Path $dohPath -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    } catch {}
+    Set-DnsClientServerAddress -InterfaceIndex $adapter.InterfaceIndex -ServerAddresses @('127.0.0.1', '::1')
 }
-Clear-DnsClientCache -ErrorAction SilentlyContinue
+Clear-DnsClientCache
 ipconfig /flushdns | Out-Null
 ";
             var res = CommandRunner.RunPowerShell(psScript, 45000);
@@ -342,21 +861,19 @@ ipconfig /flushdns | Out-Null
         private static bool ApplyWindowsNativeDoH()
         {
             const string psScript = @"
+$ErrorActionPreference = 'SilentlyContinue'
 $seen = @{}
 $targets = @()
 
-$phys = Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {
+$phys = Get-NetAdapter -Physical | Where-Object {
     $_.InterfaceDescription -notlike '*Bluetooth*' -and
     $_.Name -notlike '*Bluetooth*'
 }
 foreach ($a in $phys) {
-    if (-not $seen.ContainsKey($a.InterfaceIndex)) {
-        $seen[$a.InterfaceIndex] = $true
-        $targets += $a
-    }
+    if (-not $seen.ContainsKey($a.InterfaceIndex)) { $seen[$a.InterfaceIndex] = $true; $targets += $a }
 }
 
-$active = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+$active = Get-NetAdapter | Where-Object {
     $_.Status -eq 'Up' -and
     $_.InterfaceDescription -notlike '*Virtual*' -and
     $_.InterfaceDescription -notlike '*Hyper-V*' -and
@@ -369,23 +886,12 @@ $active = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
     $_.InterfaceDescription -notlike '*Bluetooth*'
 }
 foreach ($a in $active) {
-    if (-not $seen.ContainsKey($a.InterfaceIndex)) {
-        $seen[$a.InterfaceIndex] = $true
-        $targets += $a
-    }
+    if (-not $seen.ContainsKey($a.InterfaceIndex)) { $seen[$a.InterfaceIndex] = $true; $targets += $a }
 }
 
 foreach ($adapter in $targets) {
-    $adapterName = $adapter.Name
     $adapterGuid = $adapter.InterfaceGuid
-
-    try {
-        Set-DnsClientServerAddress -InterfaceIndex $adapter.InterfaceIndex -ServerAddresses '8.8.8.8', '9.9.9.9', '2001:4860:4860::8888', '2620:fe::9' -ErrorAction SilentlyContinue
-        netsh interface ip set dns ""$adapterName"" static 8.8.8.8 | Out-Null
-        netsh interface ip add dns ""$adapterName"" 9.9.9.9 index=2 | Out-Null
-        netsh interface ipv6 set dns ""$adapterName"" static 2001:4860:4860::8888 | Out-Null
-        netsh interface ipv6 add dns ""$adapterName"" 2620:fe::9 index=2 | Out-Null
-    } catch {}
+    Set-DnsClientServerAddress -InterfaceIndex $adapter.InterfaceIndex -ServerAddresses @('8.8.8.8', '9.9.9.9', '2001:4860:4860::8888', '2620:fe::9')
 
     $dohPath = 'HKLM:\System\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters\' + $adapterGuid + '\DohInterfaceSettings'
     try {
@@ -409,7 +915,7 @@ foreach ($adapter in $targets) {
     } catch {}
 }
 
-Clear-DnsClientCache -ErrorAction SilentlyContinue
+Clear-DnsClientCache
 ipconfig /flushdns | Out-Null
 ";
             var res = CommandRunner.RunPowerShell(psScript, 45000);
@@ -436,7 +942,6 @@ ipconfig /flushdns | Out-Null
                 var response = await udp.ReceiveAsync(cts.Token);
                 var data = response.Buffer;
 
-                // Valid DNS response: >= 12 bytes, matching txid, QR=1, RCODE=0, ANCOUNT >= 1
                 if (data.Length < 12) return false;
                 if (data[0] != query[0] || data[1] != query[1]) return false;
                 bool isResponse = (data[2] & 0x80) != 0;
@@ -453,13 +958,10 @@ ipconfig /flushdns | Out-Null
         public static byte[] BuildDnsAQuery(string hostname)
         {
             using var ms = new MemoryStream();
-            // Transaction ID (0x52, 0x44 = "RD")
             ms.WriteByte(0x52);
             ms.WriteByte(0x44);
-            // Flags: standard query with recursion desired (0x0100)
             ms.WriteByte(0x01);
             ms.WriteByte(0x00);
-            // QDCOUNT = 1, ANCOUNT = 0, NSCOUNT = 0, ARCOUNT = 0
             ms.Write(new byte[] { 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 });
 
             foreach (var label in hostname.Split('.', StringSplitOptions.RemoveEmptyEntries))
@@ -468,8 +970,7 @@ ipconfig /flushdns | Out-Null
                 ms.WriteByte((byte)bytes.Length);
                 ms.Write(bytes);
             }
-            ms.WriteByte(0x00); // Root terminator
-            // QTYPE = A (1), QCLASS = IN (1)
+            ms.WriteByte(0x00);
             ms.Write(new byte[] { 0x00, 0x01, 0x00, 0x01 });
             return ms.ToArray();
         }
@@ -515,14 +1016,9 @@ ipconfig /flushdns | Out-Null
         [DllImport("advapi32.dll", SetLastError = true)]
         private static extern bool CloseServiceHandle(IntPtr hSCObject);
 
-        // Locale-independent fallback regex matching any localized STATE/ESTADO/DURUM/СОСТОЯНИЕ label
         private static readonly Regex LocalizedStateCodeRegex =
             new(@"(?m)^\s*[^\r\n:]+:\s*(\d+)\s+[A-Z_]+", RegexOptions.Compiled);
 
-        /// <summary>
-        /// Queries Windows Service Control Manager natively via advapi32.dll (100% locale-independent:
-        /// works identically on Portuguese, Turkish, Russian, Arabic, Chinese, English, and all Windows languages).
-        /// </summary>
         public static ComponentState QueryServiceState(string serviceName)
         {
             IntPtr scm = IntPtr.Zero;
@@ -549,18 +1045,14 @@ ipconfig /flushdns | Out-Null
                     }
                 }
             }
-            catch
-            {
-                // Fall back to sc.exe below
-            }
+            catch { }
             finally
             {
                 if (svc != IntPtr.Zero) CloseServiceHandle(svc);
                 if (scm != IntPtr.Zero) CloseServiceHandle(scm);
             }
 
-            // Locale-safe sc.exe fallback (never returns NotInstalled when ExitCode == 0)
-            var res = CommandRunner.Run("sc.exe", $"query \"{serviceName}\"", 8000);
+            var res = CommandRunner.RunArgs("sc.exe", new[] { "query", serviceName }, 8000);
             if (res.ExitCode == ERROR_SERVICE_DOES_NOT_EXIST || res.CombinedOutput.Contains("1060"))
             {
                 return ComponentState.NotInstalled;
@@ -569,7 +1061,6 @@ ipconfig /flushdns | Out-Null
             {
                 return ComponentState.NotInstalled;
             }
-
             if (res.StdOut.Contains("RUNNING", StringComparison.OrdinalIgnoreCase))
             {
                 return ComponentState.Running;
@@ -608,10 +1099,7 @@ ipconfig /flushdns | Out-Null
                     }
                 }
             }
-            catch
-            {
-                // Fall back to sc.exe stop
-            }
+            catch { }
             finally
             {
                 if (svc != IntPtr.Zero) CloseServiceHandle(svc);
@@ -620,7 +1108,7 @@ ipconfig /flushdns | Out-Null
 
             if (!sentStop)
             {
-                CommandRunner.Run("sc.exe", $"stop \"{serviceName}\"", 15000);
+                CommandRunner.RunArgs("sc.exe", new[] { "stop", serviceName }, 15000);
             }
 
             var sw = Stopwatch.StartNew();
@@ -653,10 +1141,7 @@ ipconfig /flushdns | Out-Null
                     }
                 }
             }
-            catch
-            {
-                // Fall back to sc.exe delete
-            }
+            catch { }
             finally
             {
                 if (svc != IntPtr.Zero) CloseServiceHandle(svc);
@@ -665,10 +1150,9 @@ ipconfig /flushdns | Out-Null
 
             if (!deletedNative)
             {
-                CommandRunner.Run("sc.exe", $"delete \"{serviceName}\"", 15000);
+                CommandRunner.RunArgs("sc.exe", new[] { "delete", serviceName }, 15000);
             }
 
-            // Wait for SCM to finalize deletion so an immediate sc create never hits ERROR 1072 / 1073
             var sw = Stopwatch.StartNew();
             while (sw.ElapsedMilliseconds < waitDeleteMs)
             {

@@ -26,6 +26,23 @@
                            TextWrapping="Wrap"/>
             </Border>
 
+            <!-- TSPU / HANDSHAKE DIAGNOSTIC WARNING BANNER (Collapsed unless ISP/TSPU block detected) -->
+            <Border x:Name="BannerVpnDiagnosticWarning"
+                    Visibility="Collapsed"
+                    Background="{DynamicResource WarningBgBrush}"
+                    BorderBrush="{DynamicResource WarningBrush}"
+                    BorderThickness="1.3"
+                    CornerRadius="12"
+                    Padding="14,10"
+                    Margin="0,0,0,12">
+                <TextBlock x:Name="TxtVpnDiagnosticWarning"
+                           Text=""
+                           FontWeight="SemiBold"
+                           FontSize="11.5"
+                           Foreground="{DynamicResource WarningBrush}"
+                           TextWrapping="Wrap"/>
+            </Border>
+
             <!-- FIRST-RUN ONBOARDING CARD (Shown when zero profiles exist) -->
             <Border x:Name="CardOnboarding"
                     Style="{StaticResource CardBorderStyle}"
@@ -33,12 +50,12 @@
                     Visibility="Collapsed"
                     Margin="0,0,0,14">
                 <StackPanel>
-                    <TextBlock Text="Welcome to RyanVPN — Bring Your Own WireGuard (.conf)"
+                    <TextBlock Text="Welcome to RyanVPN — WireGuard, AmneziaWG, VLESS+Reality &amp; Hysteria2"
                                FontFamily="{StaticResource FontBold}"
                                FontSize="15.5"
                                Foreground="{DynamicResource TextPrimaryBrush}"
                                TextWrapping="Wrap"/>
-                    <TextBlock Text="RyanPrivacy ships with ZERO hardcoded accounts or private keys. Import any WireGuard .conf file (Proton VPN Free/Paid, Mullvad, or your own VPS) — or drag and drop .conf files right onto this window."
+                    <TextBlock Text="RyanPrivacy ships with ZERO hardcoded accounts or private keys. Import WireGuard/AmneziaWG .conf files, paste vless:// (Reality) or hysteria2:// links, or drop config files right onto this window."
                                FontSize="12"
                                Foreground="{DynamicResource TextSecondaryBrush}"
                                TextWrapping="Wrap"
@@ -231,9 +248,9 @@
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
                         <TextBlock Grid.Column="0"
-                                   Text="WireGuard Profiles (Drag &amp; Drop .conf)"
+                                   Text="VPN Profiles (.conf / AmneziaWG / VLESS / Hysteria2)"
                                    FontFamily="{StaticResource FontBold}"
-                                   FontSize="14"
+                                   FontSize="13.5"
                                    Foreground="{DynamicResource TextPrimaryBrush}"
                                    VerticalAlignment="Center"/>
                         <StackPanel Grid.Column="1" Orientation="Horizontal">

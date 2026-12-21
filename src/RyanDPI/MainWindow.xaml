@@ -201,6 +201,46 @@
                           Padding="18,0,18,18">
                 <StackPanel>
 
+                    <!-- External DPI Conflict Warning Banner (Phase 4 — zapret / winws / GoodbyeDPI) -->
+                    <Border x:Name="BannerExternalDpiConflict"
+                            Visibility="Collapsed"
+                            Background="{DynamicResource WarningBgBrush}"
+                            BorderBrush="{DynamicResource WarningBrush}"
+                            BorderThickness="1.2"
+                            CornerRadius="12"
+                            Padding="14,10"
+                            Margin="0,0,0,14">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="TxtExternalDpiWarning"
+                                       Grid.Column="0"
+                                       Text=""
+                                       FontSize="12"
+                                       FontWeight="SemiBold"
+                                       Foreground="{DynamicResource WarningBrush}"
+                                       TextWrapping="Wrap"
+                                       VerticalAlignment="Center"
+                                       Margin="0,0,10,0"/>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Button x:Name="BtnPauseExternalDpi"
+                                        Content="Pause External DPI (Temporary)"
+                                        Style="{StaticResource SecondaryButtonStyle}"
+                                        Height="30" Padding="10,0" FontSize="11"
+                                        Click="BtnPauseExternalDpi_Click"/>
+                                <Button x:Name="BtnResumeExternalDpi"
+                                        Content="Resume External DPI"
+                                        Style="{StaticResource SecondaryButtonStyle}"
+                                        Height="30" Padding="10,0" FontSize="11"
+                                        Visibility="Collapsed"
+                                        Margin="6,0,0,0"
+                                        Click="BtnResumeExternalDpi_Click"/>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+
                     <!-- Hero Status Card -->
                     <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,14">
                         <StackPanel>
@@ -330,11 +370,27 @@
                                             <Ellipse x:Name="DotDns" Width="8" Height="8" Fill="{DynamicResource TextMutedBrush}"
                                                      VerticalAlignment="Center" Margin="0,0,6,0"/>
                                             <TextBlock x:Name="TxtDnsState" Text="Checking" FontSize="12" FontWeight="SemiBold"
-                                                       Foreground="{DynamicResource TextPrimaryBrush}"/>
+                                                       Foreground="{DynamicResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis"/>
                                         </StackPanel>
                                     </StackPanel>
                                 </Border>
                             </UniformGrid>
+
+                            <!-- Inline Preserved Windows Secure DNS Badge -->
+                            <Border x:Name="BadgeKeepingSecureDns"
+                                    Visibility="Collapsed"
+                                    Background="{DynamicResource SuccessBgBrush}"
+                                    BorderBrush="{DynamicResource SuccessBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="8"
+                                    Padding="10,5"
+                                    Margin="0,10,0,0">
+                                <TextBlock Text="Keeping your Windows Secure DNS (DoH) — existing adapter DNS/DoH untouched"
+                                           FontSize="11"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource SuccessBrush}"
+                                           TextWrapping="Wrap"/>
+                            </Border>
                         </StackPanel>
                     </Border>
 
@@ -484,6 +540,34 @@
                                             Click="BtnRunSelfTest_Click"/>
                                 </StackPanel>
                             </Grid>
+
+                            <!-- 1-Click Russia (TSPU) Auto-Strategy Scanner Bar -->
+                            <Border x:Name="PanelRuAutoScanner"
+                                    Visibility="Collapsed"
+                                    Background="{DynamicResource BgCardAltBrush}"
+                                    BorderBrush="{DynamicResource BorderSubtleBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="9"
+                                    Padding="10,8"
+                                    Margin="0,0,0,8">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
+                                        <TextBlock Text="Russia (TSPU) Strategy Matrix Scanner" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}"/>
+                                        <TextBlock x:Name="TxtRuScanStatus" Text="Tests WinWS + ByeDPI strategies against Discord API, Phoenix Updater, CDN &amp; YouTube and picks the fastest." FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                    <Button x:Name="BtnAutoFindRuStrategy"
+                                            Grid.Column="1"
+                                            Content="Auto-Find Working Strategy (RU / TSPU)"
+                                            Style="{StaticResource PrimaryButtonStyle}"
+                                            Height="32" Padding="11,0" FontSize="11"
+                                            VerticalAlignment="Center"
+                                            Click="BtnAutoFindRuStrategy_Click"/>
+                                </Grid>
+                            </Border>
 
                             <ItemsControl x:Name="ListSelfTestResults">
                                 <ItemsControl.ItemTemplate>
@@ -714,6 +798,20 @@
                                            TextWrapping="Wrap"
                                            Margin="0,8,0,0"/>
 
+                                <StackPanel x:Name="PanelRussiaEngine" Visibility="Collapsed" Margin="0,10,0,0">
+                                    <TextBlock Text="Russia (TSPU) Bypass Engine:" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                                    <ComboBox x:Name="CmbRussiaEngine" Style="{StaticResource ModernComboBoxStyle}" Margin="0,0,0,8">
+                                        <ComboBoxItem Content="Kernel WinWS / WinDivert (Recommended for RU TSPU)" Tag="KernelWinWs"/>
+                                        <ComboBoxItem Content="ByeDPI User-Space (ciadpi + ProxiFyre)" Tag="ByeDpi"/>
+                                    </ComboBox>
+                                    <TextBlock Text="Active Russia (TSPU) Strategy:" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                                    <ComboBox x:Name="CmbRussiaStrategy" Style="{StaticResource ModernComboBoxStyle}" Margin="0,0,0,6"/>
+                                    <Button Content="Auto-Find Working Strategy (RU / TSPU)"
+                                            Style="{StaticResource SecondaryButtonStyle}"
+                                            Height="32" FontSize="11.5"
+                                            Click="BtnAutoFindRuStrategy_Click"/>
+                                </StackPanel>
+
                                 <StackPanel x:Name="PanelCustomArgs" Visibility="Collapsed" Margin="0,10,0,0">
                                     <TextBlock x:Name="TxtCustomArgsLabel"
                                                Text="Custom ciadpi.exe strategy arguments:"
@@ -755,7 +853,22 @@
                                            FontSize="11.5"
                                            Foreground="{DynamicResource TextSecondaryBrush}"
                                            TextWrapping="Wrap"
-                                           Margin="0,8,0,0"/>
+                                           Margin="0,8,0,10"/>
+
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Margin="0,0,12,0">
+                                        <TextBlock Text="Preserve Existing Windows Secure DNS (DoH)" FontSize="13" FontWeight="SemiBold"
+                                                   Foreground="{DynamicResource TextPrimaryBrush}"/>
+                                        <TextBlock Text="ON by default. Keeps your existing Windows 11 Secure DNS (DoH) untouched and automatically restores a full DNS/DoH snapshot on Pause or Uninstall."
+                                                   FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                    <CheckBox Grid.Column="1" x:Name="ChkPreserveSecureDns" Style="{StaticResource ToggleSwitchStyle}"
+                                              VerticalAlignment="Center"/>
+                                </Grid>
                             </StackPanel>
                         </Border>
 
@@ -938,6 +1051,13 @@
                                    FontSize="14"
                                    Foreground="{DynamicResource TextPrimaryBrush}"
                                    Margin="0,0,0,10"/>
+
+                        <Button x:Name="BtnRestoreOriginalDns"
+                                Content="Restore Original Windows DNS &amp; Secure DNS (DoH)"
+                                Style="{StaticResource PrimaryButtonStyle}"
+                                Height="38" FontSize="12"
+                                Margin="0,0,0,8"
+                                Click="BtnRestoreOriginalDns_Click"/>
 
                         <UniformGrid Columns="2">
                             <Button x:Name="BtnResetDns"

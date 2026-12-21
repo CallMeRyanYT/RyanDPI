@@ -528,5 +528,324 @@ namespace RyanPrivacy.Tests
             Assert.False(s.SmartBridgeEnabled);
             Assert.Contains("Smart Firefox Bridge", notice2);
         }
+
+        // ==================== RUSSIA (TSPU) OVERHAUL TESTS ====================
+
+        [Fact]
+        public void PathsWithSpacesAndCyrillic_StoreLoadAndSingBoxCheckAndScBinPath_WorkCleanly()
+        {
+            var tempRoot = Path.Combine(Path.GetTempPath(), $"RyanPrivacy Test KDFX Modes Тест {Guid.NewGuid():N}");
+            try
+            {
+                var store = new VpnProfileStore(tempRoot);
+                const string sampleConf = """
+                [Interface]
+                PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+                Address = 10.2.0.2/32
+                DNS = 10.2.0.1
+
+                [Peer]
+                # NL-FREE#255
+                PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+                AllowedIPs = 0.0.0.0/0
+                Endpoint = 203.0.113.55:51820
+                """;
+
+                var (ok, prof, msg) = store.ImportRawConfig(sampleConf, "KDFX Modes Тест.conf");
+                Assert.True(ok, msg);
+                Assert.NotNull(prof);
+                Assert.Equal(VpnProtocolType.WireGuard, prof!.Protocol);
+                Assert.True(File.Exists(store.GetProfileConfigPath(prof)));
+
+                // Verify round-trip reload from folder containing spaces + Cyrillic
+                var reloaded = new VpnProfileStore(tempRoot);
+                reloaded.LoadAndDiscover();
+                Assert.Single(reloaded.Settings.Profiles);
+                Assert.True(reloaded.TryLoadUnifiedProfile(reloaded.Settings.Profiles[0], out var parsed, out var err), err);
+                Assert.Equal("203.0.113.55", parsed!.EndpointHost);
+
+                // Verify CommandRunner.BuildScBinPath quotes paths containing spaces & Cyrillic cleanly
+                var scBin = CommandRunner.BuildScBinPath(
+                    @"C:\Program Files\RyanPrivacy\RyanPrivacy.exe",
+                    "--service-vpn",
+                    @"C:\Users\KDFX Modes\AppData\Roaming\RyanPrivacy\");
+                Assert.Contains("\\\"C:\\Program Files\\RyanPrivacy\\RyanPrivacy.exe\\\"", scBin);
+                Assert.Contains("--service-vpn", scBin);
+                Assert.Contains("\\\"C:\\Users\\KDFX Modes\\AppData\\Roaming\\RyanPrivacy\\\"", scBin);
+                Assert.DoesNotContain(@"RyanPrivacy\\""", scBin);
+
+                // Verify live sing-box check handles spaces + Cyrillic paths via CommandRunner.RunArgs
+                var sbExe = FindSingBoxForTest();
+                if (!string.IsNullOrEmpty(sbExe))
+                {
+                    var cfgPath = Path.Combine(tempRoot, "runtime", "singbox-tun.json");
+                    Directory.CreateDirectory(Path.GetDirectoryName(cfgPath)!);
+                    var json = SingBoxConfigBuilder.BuildTunConfigJson(
+                        new VpnSettingsModel { Mode = VpnTunnelMode.FullTunnel, Mtu = 1280 },
+                        prof,
+                        parsed.WireGuard!,
+                        null,
+                        19090,
+                        "testsecret");
+                    File.WriteAllText(cfgPath, json, new System.Text.UTF8Encoding(false));
+                    var res = CommandRunner.RunArgs(sbExe, new[] { "check", "-c", cfgPath }, 10000);
+                    Assert.Equal(0, res.ExitCode);
+                }
+            }
+            finally
+            {
+                try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void DnsSnapshot_SerializationRestoreScriptAndPreserveSecureDnsLogic_WorkCorrectly()
+        {
+            var snapshot = new DnsSystemSnapshot
+            {
+                CapturedAtUtc = new DateTime(2026, 12, 22, 10, 0, 0, DateTimeKind.Utc),
+                HadWindowsSecureDns = true,
+                Adapters = new List<AdapterDnsSnapshot>
+                {
+                    new()
+                    {
+                        InterfaceGuid = "{11111111-2222-3333-4444-555555555555}",
+                        InterfaceIndex = 12,
+                        InterfaceName = "Ethernet Беспроводная сеть",
+                        IsUp = true,
+                        Ipv4Dhcp = false,
+                        Ipv4Servers = new List<string> { "1.1.1.1", "1.0.0.1" },
+                        Ipv6Dhcp = true,
+                        DohEntries = new List<AdapterDohEntry>
+                        {
+                            new() { SubKey = @"Doh\1.1.1.1", DohFlags = 1, DohTemplate = "https://cloudflare-dns.com/dns-query" }
+                        }
+                    }
+                }
+            };
+
+            // 1. JSON round-trip preserves exact static servers, DHCP flags, and Windows 11 DoH templates
+            var json = DnsService.SerializeSnapshot(snapshot);
+            var restored = DnsService.DeserializeSnapshot(json);
+            Assert.NotNull(restored);
+            Assert.True(restored!.HadWindowsSecureDns);
+            Assert.Single(restored.Adapters);
+            Assert.Equal("https://cloudflare-dns.com/dns-query", restored.Adapters[0].DohEntries[0].DohTemplate);
+            Assert.Equal(1, restored.Adapters[0].DohEntries[0].DohFlags);
+
+            // 2. Existing Windows Secure DNS (DoH) detection
+            var (hasDoh, summary) = DnsService.DetectExistingWindowsSecureDns(restored.Adapters);
+            Assert.True(hasDoh);
+            Assert.Contains("cloudflare-dns.com", summary);
+
+            // 3. Preserve Existing Windows Secure DNS (DEFAULT ON) decision matrix
+            Assert.True(DnsService.ShouldPreserveExistingSecureDns(preserveExistingSecureDnsSetting: true, hasExistingWindowsSecureDns: true, plainIspDnsPoisoned: false));
+            Assert.False(DnsService.ShouldPreserveExistingSecureDns(preserveExistingSecureDnsSetting: true, hasExistingWindowsSecureDns: true, plainIspDnsPoisoned: true));
+            Assert.False(DnsService.ShouldPreserveExistingSecureDns(preserveExistingSecureDnsSetting: false, hasExistingWindowsSecureDns: true, plainIspDnsPoisoned: false));
+            Assert.False(DnsService.ShouldPreserveExistingSecureDns(preserveExistingSecureDnsSetting: true, hasExistingWindowsSecureDns: false, plainIspDnsPoisoned: false));
+
+            // 4. Restore script uses InterfaceGuid/InterfaceIndex (immune to Cyrillic/spaces) and recreates exact DohTemplate
+            var ps = DnsService.BuildRestoreSnapshotPowerShell(restored);
+            Assert.Contains("{11111111-2222-3333-4444-555555555555}", ps);
+            Assert.Contains("https://cloudflare-dns.com/dns-query", ps);
+            Assert.Contains("'1.1.1.1', '1.0.0.1'", ps);
+            Assert.DoesNotContain("netsh interface ip set dns \"\"", ps);
+        }
+
+        [Fact]
+        public void ObfuscatedProtocols_AmneziaWgVlessRealityHysteria2_ParseRoundTripAndPassSingBoxCheck()
+        {
+            // 1. AmneziaWG .conf parsing & byte-for-byte wire packet round-trip
+            const string awgConf = """
+            [Interface]
+            PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+            Address = 10.8.0.2/32
+            DNS = 1.1.1.1
+            Jc = 4
+            Jmin = 40
+            Jmax = 70
+            S1 = 28
+            S2 = 44
+            H1 = 123456789
+            H2 = 234567890
+            H3 = 345678901
+            H4 = 456789012
+
+            [Peer]
+            # DE-AWG#1
+            PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+            AllowedIPs = 0.0.0.0/0
+            Endpoint = 198.51.100.10:51820
+            """;
+
+            Assert.True(ObfuscatedProtocolParser.TryParseAny(awgConf, "de_awg.conf", out var awgProf, out var awgErr), awgErr);
+            Assert.Equal(VpnProtocolType.AmneziaWG, awgProf!.Protocol);
+            var awgParams = AmneziaWgParams.FromWireGuardConfig(awgProf.WireGuard!);
+            Assert.True(awgParams.IsEnabled);
+
+            // Round-trip Type 1 (148B Initiation) + Jc=4 junk packets + S1=28 prefix + H1 magic
+            var wgInit = new byte[148];
+            wgInit[0] = 1;
+            for (int i = 4; i < wgInit.Length; i++) wgInit[i] = (byte)(i & 0xFF);
+            var awgWire1 = AmneziaWgUdpObfuscatorProxy.TransformOutboundPacket(wgInit, awgParams, out var junk);
+            Assert.Equal(4, junk.Count);
+            Assert.All(junk, j => Assert.InRange(j.Length, 40, 70));
+            Assert.Equal(148 + 28, awgWire1.Length);
+            Assert.True(AmneziaWgUdpObfuscatorProxy.TryTransformInboundPacket(awgWire1, awgParams, out var decoded1));
+            Assert.Equal(wgInit, decoded1);
+            // Random junk must be rejected cleanly on inbound
+            Assert.False(AmneziaWgUdpObfuscatorProxy.TryTransformInboundPacket(junk[0], awgParams, out _));
+
+            // Round-trip Type 4 (Transport Data) with H4 magic
+            var wgData = new byte[80];
+            wgData[0] = 4;
+            wgData[10] = 0xAB;
+            var awgWire4 = AmneziaWgUdpObfuscatorProxy.TransformOutboundPacket(wgData, awgParams, out var junk4);
+            Assert.Empty(junk4);
+            Assert.True(AmneziaWgUdpObfuscatorProxy.TryTransformInboundPacket(awgWire4, awgParams, out var decoded4));
+            Assert.Equal(wgData, decoded4);
+
+            // 2. VLESS + Reality URI parsing
+            const string vlessUri =
+                "vless://11111111-2222-3333-4444-555555555555@203.0.113.88:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.google.com&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=0123456789abcdef&type=tcp#NL-Reality";
+            Assert.True(ObfuscatedProtocolParser.TryParseAny(vlessUri, "vless.uri", out var vlessProf, out var vlessErr), vlessErr);
+            Assert.Equal(VpnProtocolType.VlessReality, vlessProf!.Protocol);
+            Assert.Equal("203.0.113.88", vlessProf.EndpointHost);
+            Assert.Equal(443, vlessProf.EndpointPort);
+            Assert.NotNull(vlessProf.SingBoxOutbound);
+
+            // 3. Hysteria2 URI parsing (hy2:// with salamander obfs)
+            const string hy2Uri =
+                "hy2://test-pass-123@198.51.100.44:8443?sni=example.com&obfs=salamander&obfs-password=salamander-key&insecure=1&upmbps=50&downmbps=100#FI-Hy2";
+            Assert.True(ObfuscatedProtocolParser.TryParseAny(hy2Uri, "hy2.uri", out var hy2Prof, out var hy2Err), hy2Err);
+            Assert.Equal(VpnProtocolType.Hysteria2, hy2Prof!.Protocol);
+            Assert.Equal("198.51.100.44", hy2Prof.EndpointHost);
+            Assert.Equal(8443, hy2Prof.EndpointPort);
+            Assert.NotNull(hy2Prof.SingBoxOutbound);
+
+            // 4. Validate BOTH generated TUN configs against real sing-box.exe check!
+            var sbExe = FindSingBoxForTest();
+            if (!string.IsNullOrEmpty(sbExe))
+            {
+                var tmpDir = Path.Combine(Path.GetTempPath(), $"ryanprivacy-obfs-{Guid.NewGuid():N}");
+                Directory.CreateDirectory(tmpDir);
+                try
+                {
+                    var vlessCfg = Path.Combine(tmpDir, "vless.json");
+                    File.WriteAllText(vlessCfg,
+                        SingBoxConfigBuilder.BuildTunConfigForObfuscatedOutboundJson(
+                            new VpnSettingsModel { Mode = VpnTunnelMode.FullTunnel, Mtu = 1280 },
+                            vlessProf.SingBoxOutbound!, vlessProf.EndpointHost, 19090, "sec1"),
+                        new System.Text.UTF8Encoding(false));
+                    var r1 = CommandRunner.RunArgs(sbExe, new[] { "check", "-c", vlessCfg }, 10000);
+                    Assert.True(r1.ExitCode == 0, $"VLESS sing-box check failed: {r1.CombinedOutput}");
+
+                    var hy2Cfg = Path.Combine(tmpDir, "hy2.json");
+                    File.WriteAllText(hy2Cfg,
+                        SingBoxConfigBuilder.BuildTunConfigForObfuscatedOutboundJson(
+                            new VpnSettingsModel { Mode = VpnTunnelMode.FullTunnel, Mtu = 1280 },
+                            hy2Prof.SingBoxOutbound!, hy2Prof.EndpointHost, 19090, "sec2"),
+                        new System.Text.UTF8Encoding(false));
+                    var r2 = CommandRunner.RunArgs(sbExe, new[] { "check", "-c", hy2Cfg }, 10000);
+                    Assert.True(r2.ExitCode == 0, $"Hysteria2 sing-box check failed: {r2.CombinedOutput}");
+                }
+                finally
+                {
+                    try { Directory.Delete(tmpDir, recursive: true); } catch { }
+                }
+            }
+        }
+
+        [Fact]
+        public void ExternalDpiConflictDetector_FlagsForeignZapretAndIgnoresOwnEngine()
+        {
+            const string ownEngine = @"C:\Program Files\RyanDPI\engine";
+
+            // 1. Foreign zapret service + foreign winws.exe + WinDivert -> MUST flag conflict!
+            var foreignReport = ExternalDpiConflictService.ClassifyConflicts(
+                new[]
+                {
+                    new RunningProcessSnapshot { Pid = 4444, ProcessName = "winws", ExecutablePath = @"C:\zapret-discord-youtube\bin\winws.exe" }
+                },
+                new[]
+                {
+                    new ServiceSnapshot { ServiceName = "zapret", State = ComponentState.Running },
+                    new ServiceSnapshot { ServiceName = "WinDivert", State = ComponentState.Running }
+                },
+                ownEngine,
+                ownWinWsEngineRunning: false);
+
+            Assert.True(foreignReport.HasConflicts);
+            Assert.Contains("zapret", foreignReport.SummaryTools, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("winws.exe", foreignReport.SummaryTools, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("400+ ms", foreignReport.BannerMessage);
+            Assert.Contains("invalidates diagnostics", foreignReport.BannerMessage);
+
+            // 2. RyanPrivacy's OWN staged winws.exe + own WinDivert -> ZERO false positive!
+            var ownReport = ExternalDpiConflictService.ClassifyConflicts(
+                new[]
+                {
+                    new RunningProcessSnapshot { Pid = 5555, ProcessName = "winws", ExecutablePath = @"C:\Program Files\RyanDPI\engine\winws\winws.exe" }
+                },
+                new[]
+                {
+                    new ServiceSnapshot { ServiceName = "RyanDpiEngine", State = ComponentState.Running },
+                    new ServiceSnapshot { ServiceName = "WinDivert", State = ComponentState.Running }
+                },
+                ownEngine,
+                ownWinWsEngineRunning: true);
+
+            Assert.False(ownReport.HasConflicts);
+        }
+
+        [Fact]
+        public void RussiaTspuStrategyMatrix_EnforcesScreenShareSafeAndHarmonyAndPreservesTurkeyPreset()
+        {
+            var matrix = RussiaTspuStrategyService.GetRussiaStrategyMatrix();
+            Assert.True(matrix.Count >= 8);
+            Assert.Contains(matrix, p => p.Engine == RussiaDpiEngine.KernelWinWs);
+            Assert.Contains(matrix, p => p.Engine == RussiaDpiEngine.ByeDpi);
+
+            var ruSettings = new RyanDpiSettings();
+            ruSettings.ApplyRegionPreset(RegionPreset.Russia);
+            Assert.Equal(RussiaDpiEngine.KernelWinWs, ruSettings.RussiaEngine);
+            Assert.True(ruSettings.UsesKernelWinWsEngine);
+            Assert.True(ruSettings.PreserveExistingSecureDns);
+
+            // Verify WinWS arguments: Screen Share Safe Mode (--dpi-desync-cutoff=n2) + Harmony Mode (UDP 51820 & colliding port 50050 excluded!)
+            var preset = RussiaTspuStrategyService.FindPresetOrDefault("ru-winws-multisplit-badseq");
+            var wsArgs = RussiaTspuStrategyService.BuildWinWsArguments(
+                preset,
+                @"C:\Program Files\RyanDPI\engine\winws",
+                ruSettings,
+                localWireGuardPortsOverride: new[] { 51820, 50050 });
+            var joined = string.Join(" ", wsArgs);
+
+            Assert.Contains("--dpi-desync-cutoff=n2", joined);
+            Assert.Contains("--wf-tcp=80,443", joined);
+            Assert.DoesNotContain("51820", joined);
+            Assert.Contains("50000-50049,50051-50100", joined);
+
+            // Regression check: Turkey BTK preset stays 100% untouched on ByeDPI + -T 2!
+            var trSettings = new RyanDpiSettings();
+            trSettings.ApplyRegionPreset(RegionPreset.Turkey);
+            Assert.False(trSettings.UsesKernelWinWsEngine);
+            var trArgs = trSettings.BuildCiadpiArguments();
+            Assert.Contains("-T 2", trArgs);
+            Assert.Contains("--tlsrec 1+s --mod-http=h,d", trArgs);
+            Assert.DoesNotContain("-a 1", trArgs);
+        }
+
+        private static string? FindSingBoxForTest()
+        {
+            var dir = AppDomain.CurrentDomain.BaseDirectory;
+            for (int i = 0; i < 6 && dir != null; i++)
+            {
+                var cand = Path.Combine(dir, "src", "RyanDPI", "Resources", "singbox", "sing-box.exe");
+                if (File.Exists(cand)) return cand;
+                dir = Directory.GetParent(dir)?.FullName;
+            }
+            return null;
+        }
     }
 }

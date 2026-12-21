@@ -13,17 +13,20 @@ namespace RyanDPI.Models
         public ComponentState RouterState { get; init; }
         public ComponentState DnsProxyState { get; init; }
         public bool NdisDriverInstalled { get; init; }
+        public bool IsKernelWinWsMode { get; init; }
+        public bool KeepingUserSecureDns { get; init; }
         public bool HasLegacyServices { get; init; }
         public List<string> DetectedLegacyServices { get; init; } = new();
 
         public bool IsInstalled =>
             EngineState != ComponentState.NotInstalled || RouterState != ComponentState.NotInstalled;
 
-        public bool IsFullyActive =>
-            EngineState == ComponentState.Running && RouterState == ComponentState.Running;
+        public bool IsFullyActive => IsKernelWinWsMode
+            ? EngineState == ComponentState.Running
+            : (EngineState == ComponentState.Running && RouterState == ComponentState.Running);
 
         public bool IsPartiallyRunning =>
-            !IsFullyActive && (EngineState == ComponentState.Running || RouterState == ComponentState.Running);
+            !IsFullyActive && (EngineState == ComponentState.Running || (!IsKernelWinWsMode && RouterState == ComponentState.Running));
     }
 
     public sealed class InstallProgressUpdate

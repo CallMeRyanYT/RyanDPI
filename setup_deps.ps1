@@ -20,8 +20,7 @@ $targetExe = Join-Path $targetDir "sing-box.exe"
 if ((Test-Path $targetExe) -and -not $Force) {
     $verOut = & $targetExe version 2>&1 | Select-Object -First 1
     Write-Host "[OK] sing-box.exe already present: $verOut" -ForegroundColor Green
-    exit 0
-}
+} else {
 
 New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
 
@@ -86,4 +85,31 @@ try {
     if (Test-Path $tmpDir) {
         Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
     }
+}
+} # end else sing-box
+
+# Official zapret-win-bundle winws.exe + WinDivert64.sys + fake payloads for Russia (TSPU) kernel DPI mode
+$winwsDir = Join-Path $repoRoot "src\RyanDPI\Resources\winws"
+$winwsFakeDir = Join-Path $winwsDir "fake"
+$winwsExe = Join-Path $winwsDir "winws.exe"
+if ((Test-Path $winwsExe) -and -not $Force) {
+    Write-Host "[OK] winws.exe (WinDivert kernel RU engine) already present." -ForegroundColor Green
+} else {
+    New-Item -ItemType Directory -Path $winwsFakeDir -Force | Out-Null
+    $winwsFiles = @(
+        @{ Url = "https://raw.githubusercontent.com/bol-van/zapret-win-bundle/master/zapret-winws/winws.exe"; Dest = (Join-Path $winwsDir "winws.exe") },
+        @{ Url = "https://raw.githubusercontent.com/bol-van/zapret-win-bundle/master/zapret-winws/WinDivert.dll"; Dest = (Join-Path $winwsDir "WinDivert.dll") },
+        @{ Url = "https://raw.githubusercontent.com/bol-van/zapret-win-bundle/master/zapret-winws/WinDivert64.sys"; Dest = (Join-Path $winwsDir "WinDivert64.sys") },
+        @{ Url = "https://raw.githubusercontent.com/bol-van/zapret-win-bundle/master/zapret-winws/cygwin1.dll"; Dest = (Join-Path $winwsDir "cygwin1.dll") },
+        @{ Url = "https://raw.githubusercontent.com/bol-van/zapret/master/files/fake/tls_clienthello_www_google_com.bin"; Dest = (Join-Path $winwsFakeDir "tls_clienthello_www_google_com.bin") },
+        @{ Url = "https://raw.githubusercontent.com/bol-van/zapret/master/files/fake/tls_clienthello_vk_com.bin"; Dest = (Join-Path $winwsFakeDir "tls_clienthello_vk_com.bin") },
+        @{ Url = "https://raw.githubusercontent.com/bol-van/zapret/master/files/fake/quic_initial_www_google_com.bin"; Dest = (Join-Path $winwsFakeDir "quic_initial_www_google_com.bin") },
+        @{ Url = "https://raw.githubusercontent.com/bol-van/zapret/master/files/fake/stun.bin"; Dest = (Join-Path $winwsFakeDir "stun.bin") },
+        @{ Url = "https://raw.githubusercontent.com/bol-van/zapret/master/files/fake/discord-ip-discovery-with-port.bin"; Dest = (Join-Path $winwsFakeDir "discord-ip-discovery-with-port.bin") }
+    )
+    Write-Host "[INFO] Downloading official bol-van/zapret-win-bundle winws + fake payloads..." -ForegroundColor Cyan
+    foreach ($wf in $winwsFiles) {
+        Invoke-WebRequest -Uri $wf.Url -OutFile $wf.Dest -UseBasicParsing -TimeoutSec 60
+    }
+    Write-Host "[OK] Installed winws bundle to $winwsDir" -ForegroundColor Green
 }

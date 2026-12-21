@@ -25,7 +25,8 @@ namespace RyanDPI.Vpn
             List<(string Tag, ParsedWireGuardConfig Config)>? urlTestGroupNodes,
             int clashApiPort,
             string clashApiSecret,
-            string? lanBindIpv4 = null)
+            string? lanBindIpv4 = null,
+            Dictionary<string, (string Host, int Port)>? wireguardEndpointOverrides = null)
         {
             int effectiveMtu = ClampMtu(vpnSettings.Mtu, activeConfig.Mtu);
             bool useUrlTest = primaryProfile.FailoverStrategy == FailoverStrategy.SeamlessUrlTest &&
@@ -38,13 +39,15 @@ namespace RyanDPI.Vpn
             {
                 foreach (var (tag, cfg) in urlTestGroupNodes)
                 {
-                    endpoints.Add(BuildWireGuardEndpoint(tag, cfg, ClampMtu(vpnSettings.Mtu, cfg.Mtu), detour: "direct-wg"));
+                    (string Host, int Port)? epOverride = (wireguardEndpointOverrides != null && wireguardEndpointOverrides.TryGetValue(tag, out var ov)) ? ov : null;
+                    endpoints.Add(BuildWireGuardEndpoint(tag, cfg, ClampMtu(vpnSettings.Mtu, cfg.Mtu), detour: "direct-wg", endpointOverride: epOverride));
                     groupOutboundTags.Add(tag);
                 }
             }
             else
             {
-                endpoints.Add(BuildWireGuardEndpoint("wg-active", activeConfig, effectiveMtu, detour: "direct-wg"));
+                (string Host, int Port)? epOverride = (wireguardEndpointOverrides != null && wireguardEndpointOverrides.TryGetValue("wg-active", out var ov)) ? ov : null;
+                endpoints.Add(BuildWireGuardEndpoint("wg-active", activeConfig, effectiveMtu, detour: "direct-wg", endpointOverride: epOverride));
             }
 
             string mainVpnTag = useUrlTest ? "proxy-auto" : "wg-active";
@@ -322,6 +325,218 @@ namespace RyanDPI.Vpn
         }
 
         /// <summary>
+        /// Builds a schema-validated sing-box 1.14+ TUN config for Russia-surviving obfuscated protocols
+        /// (VLESS + Reality, Hysteria2) with full Mode A/B/LAN Share/IPv6 Leak Protection support!
+        /// </summary>
+        public static string BuildTunConfigForObfuscatedOutboundJson(
+            VpnSettingsModel vpnSettings,
+            Dictionary<string, object> customOutbound,
+            string serverHost,
+            int clashApiPort,
+            string clashApiSecret,
+            string? lanBindIpv4 = null)
+        {
+            int effectiveMtu = ClampMtu(vpnSettings.Mtu, null);
+            var outboundCopy = new Dictionary<string, object>(customOutbound)
+            {
+                ["tag"] = "proxy-active"
+            };
+
+            var outbounds = new List<object>
+            {
+                outboundCopy,
+                new Dictionary<string, object> { ["type"] = "direct", ["tag"] = "direct" }
+            };
+
+            var tunAddrs = vpnSettings.Ipv6LeakProtection
+                ? new[] { "172.19.0.1/30", "fdfe:dcba:9876::1/126" }
+                : new[] { "172.19.0.1/30" };
+
+            var inbounds = new List<object>
+            {
+                new Dictionary<string, object>
+                {
+                    ["type"] = "tun",
+                    ["tag"] = "tun-in",
+                    ["interface_name"] = "RyanPrivacyTUN",
+                    ["address"] = tunAddrs,
+                    ["mtu"] = effectiveMtu,
+                    ["auto_route"] = true,
+                    ["strict_route"] = true,
+                    ["stack"] = "mixed"
+                }
+            };
+
+            var routeRules = new List<object>
+            {
+                new Dictionary<string, object> { ["action"] = "sniff" },
+                new Dictionary<string, object> { ["protocol"] = "dns", ["action"] = "hijack-dns" }
+            };
+
+            if (vpnSettings.AllowLanClients)
+            {
+                int lanPort = vpnSettings.LanProxyPort is > 1024 and <= 65535 ? vpnSettings.LanProxyPort : 25344;
+                if (!IsValidRfc1918LanBindIp(lanBindIpv4))
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to bind VM LAN Proxy Share to invalid/non-RFC1918 IP '{lanBindIpv4 ?? "<null>"}'.");
+                }
+                inbounds.Add(new Dictionary<string, object>
+                {
+                    ["type"] = "socks",
+                    ["tag"] = "lan-socks-in",
+                    ["listen"] = lanBindIpv4!.Trim(),
+                    ["listen_port"] = lanPort
+                });
+                routeRules.Add(new Dictionary<string, object>
+                {
+                    ["inbound"] = new[] { "lan-socks-in" },
+                    ["source_ip_cidr"] = BuildAllowedLanSourceCidrs(vpnSettings.LanAllowedClientIp),
+                    ["outbound"] = "proxy-active"
+                });
+                routeRules.Add(new Dictionary<string, object>
+                {
+                    ["inbound"] = new[] { "lan-socks-in" },
+                    ["action"] = "reject"
+                });
+            }
+
+            routeRules.Add(new Dictionary<string, object>
+            {
+                ["ip_is_private"] = true,
+                ["outbound"] = "direct"
+            });
+
+            string finalOutbound;
+            string finalDnsServer;
+            if (vpnSettings.Mode == VpnTunnelMode.SplitTunnel && vpnSettings.SplitTunnelApps.Count > 0)
+            {
+                var procNames = new List<string>();
+                var procPaths = new List<string>();
+                foreach (var app in vpnSettings.SplitTunnelApps)
+                {
+                    var trimmed = app?.Trim();
+                    if (string.IsNullOrWhiteSpace(trimmed)) continue;
+                    if (trimmed.Contains('\\') || trimmed.Contains('/')) procPaths.Add(trimmed);
+                    else procNames.Add(trimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? trimmed : trimmed + ".exe");
+                }
+                if (procNames.Count > 0)
+                    routeRules.Add(new Dictionary<string, object> { ["process_name"] = procNames.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(), ["outbound"] = "proxy-active" });
+                if (procPaths.Count > 0)
+                    routeRules.Add(new Dictionary<string, object> { ["process_path"] = procPaths.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(), ["outbound"] = "proxy-active" });
+
+                finalOutbound = "direct";
+                finalDnsServer = "local-dns";
+            }
+            else
+            {
+                finalOutbound = "proxy-active";
+                finalDnsServer = "vpn-dns";
+            }
+
+            bool serverIsIp = System.Net.IPAddress.TryParse(serverHost, out _);
+            string defaultResolver = (finalDnsServer == "vpn-dns" && serverIsIp) ? "vpn-dns" : "local-dns";
+
+            var root = new Dictionary<string, object>
+            {
+                ["log"] = new Dictionary<string, object> { ["level"] = "info", ["timestamp"] = true },
+                ["experimental"] = new Dictionary<string, object>
+                {
+                    ["clash_api"] = new Dictionary<string, object>
+                    {
+                        ["external_controller"] = $"127.0.0.1:{clashApiPort}",
+                        ["secret"] = clashApiSecret
+                    }
+                },
+                ["dns"] = new Dictionary<string, object>
+                {
+                    ["servers"] = new object[]
+                    {
+                        new Dictionary<string, object>
+                        {
+                            ["tag"] = "vpn-dns",
+                            ["type"] = "https",
+                            ["server"] = "1.1.1.1",
+                            ["detour"] = "proxy-active"
+                        },
+                        new Dictionary<string, object>
+                        {
+                            ["tag"] = "local-dns",
+                            ["type"] = "udp",
+                            ["server"] = "1.1.1.1"
+                        }
+                    },
+                    ["final"] = finalDnsServer
+                },
+                ["inbounds"] = inbounds,
+                ["outbounds"] = outbounds,
+                ["route"] = new Dictionary<string, object>
+                {
+                    ["auto_detect_interface"] = true,
+                    ["default_domain_resolver"] = defaultResolver,
+                    ["rules"] = routeRules,
+                    ["final"] = finalOutbound
+                }
+            };
+
+            return JsonSerializer.Serialize(root, JsonOpts);
+        }
+
+        public static string BuildSmartBridgeObfuscatedJson(
+            int localPort,
+            Dictionary<string, object> customOutbound,
+            int clashApiPort,
+            string clashApiSecret)
+        {
+            var outboundCopy = new Dictionary<string, object>(customOutbound)
+            {
+                ["tag"] = "bridge-out"
+            };
+
+            var root = new Dictionary<string, object>
+            {
+                ["log"] = new Dictionary<string, object> { ["level"] = "info", ["timestamp"] = true },
+                ["experimental"] = new Dictionary<string, object>
+                {
+                    ["clash_api"] = new Dictionary<string, object>
+                    {
+                        ["external_controller"] = $"127.0.0.1:{clashApiPort}",
+                        ["secret"] = clashApiSecret
+                    }
+                },
+                ["inbounds"] = new object[]
+                {
+                    new Dictionary<string, object>
+                    {
+                        ["type"] = "socks",
+                        ["tag"] = "firefox-bridge-in",
+                        ["listen"] = "127.0.0.1",
+                        ["listen_port"] = localPort
+                    }
+                },
+                ["outbounds"] = new object[]
+                {
+                    outboundCopy,
+                    new Dictionary<string, object> { ["type"] = "direct", ["tag"] = "direct" }
+                },
+                ["route"] = new Dictionary<string, object>
+                {
+                    ["rules"] = new object[]
+                    {
+                        new Dictionary<string, object>
+                        {
+                            ["inbound"] = new[] { "firefox-bridge-in" },
+                            ["outbound"] = "bridge-out"
+                        }
+                    },
+                    ["final"] = "bridge-out"
+                }
+            };
+
+            return JsonSerializer.Serialize(root, JsonOpts);
+        }
+
+        /// <summary>
         /// Smart Firefox Bridge -> Local Userspace WireGuard (127.0.0.1:25344, NO TUN adapter, NO admin needed).
         /// Safely coexists with Host RyanDPI when VM/VPN Harmony Mode is ON!
         /// </summary>
@@ -330,7 +545,8 @@ namespace RyanDPI.Vpn
             ParsedWireGuardConfig activeConfig,
             int mtu,
             int clashApiPort,
-            string clashApiSecret)
+            string clashApiSecret,
+            (string Host, int Port)? endpointOverride = null)
         {
             var vpnDnsIp = activeConfig.DnsServers.FirstOrDefault(d => !d.Contains(':')) ?? "1.1.1.1";
 
@@ -371,7 +587,7 @@ namespace RyanDPI.Vpn
                 },
                 ["endpoints"] = new object[]
                 {
-                    BuildWireGuardEndpoint("wg-bridge", activeConfig, ClampMtu(mtu, activeConfig.Mtu), detour: "direct-wg")
+                    BuildWireGuardEndpoint("wg-bridge", activeConfig, ClampMtu(mtu, activeConfig.Mtu), detour: "direct-wg", endpointOverride: endpointOverride)
                 },
                 ["outbounds"] = new object[]
                 {
@@ -459,12 +675,13 @@ namespace RyanDPI.Vpn
             string tag,
             ParsedWireGuardConfig cfg,
             int mtu,
-            string? detour = null)
+            string? detour = null,
+            (string Host, int Port)? endpointOverride = null)
         {
             var peer = new Dictionary<string, object>
             {
-                ["address"] = cfg.EndpointHost,
-                ["port"] = cfg.EndpointPort,
+                ["address"] = endpointOverride?.Host ?? cfg.EndpointHost,
+                ["port"] = endpointOverride?.Port ?? cfg.EndpointPort,
                 ["public_key"] = cfg.PublicKey,
                 ["allowed_ips"] = cfg.AllowedIps.ToArray()
             };

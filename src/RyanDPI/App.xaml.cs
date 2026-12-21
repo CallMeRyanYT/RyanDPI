@@ -43,6 +43,15 @@ namespace RyanDPI
                 return;
             }
 
+            if (e.Args.Length >= 1 && e.Args[0].Equals("--service-winws", StringComparison.OrdinalIgnoreCase))
+            {
+                var winwsExe = e.Args.Length >= 2 ? e.Args[1] : RyanDpiEngineService.EngineWinWsExe;
+                var argsFile = e.Args.Length >= 3 ? e.Args[2] : RyanDpiEngineService.EngineWinWsArgsFile;
+                int rc = WindowsServiceHost.RunWinWsService(winwsExe, argsFile);
+                Environment.Exit(rc);
+                return;
+            }
+
             base.OnStartup(e);
 
             ParseCommandLineArgs(e.Args);

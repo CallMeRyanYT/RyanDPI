@@ -95,6 +95,8 @@ namespace RyanDPI.Services
         private static long _lastNetChangeTick = 0;
         private static volatile bool _networkRebindRequested = false;
         private static string _vpnServiceDataDir = string.Empty;
+        private static string _winwsExePath = string.Empty;
+        private static string _winwsArgsFilePath = string.Empty;
         private static RyanDPI.Vpn.RyanVpnController? _vpnServiceController;
         private static volatile bool _vpnRebindRequested = false;
         private static volatile bool _vpnPowerResumeRequested = false;
@@ -205,6 +207,140 @@ namespace RyanDPI.Services
             };
 
             return StartServiceCtrlDispatcher(table) ? 0 : Marshal.GetLastWin32Error();
+        }
+
+        public static int RunWinWsService(string winwsExePath, string argsFilePath)
+        {
+            _winwsExePath = winwsExePath;
+            _winwsArgsFilePath = argsFilePath;
+            var workDir = Path.GetDirectoryName(winwsExePath) ?? AppDomain.CurrentDomain.BaseDirectory;
+            _usqueLogPath = Path.Combine(workDir, "winws.log");
+
+            _serviceMainRef = WinWsServiceMain;
+            var table = new[]
+            {
+                new SERVICE_TABLE_ENTRY
+                {
+                    lpServiceName = RyanDpiEngineService.EngineServiceName,
+                    lpServiceProc = _serviceMainRef
+                },
+                new SERVICE_TABLE_ENTRY
+                {
+                    lpServiceName = null,
+                    lpServiceProc = null
+                }
+            };
+
+            return StartServiceCtrlDispatcher(table) ? 0 : Marshal.GetLastWin32Error();
+        }
+
+        private static void WinWsServiceMain(int argc, IntPtr argv)
+        {
+            _ctrlHandlerRef = ServiceCtrlHandler;
+            _statusHandle = RegisterServiceCtrlHandlerEx(
+                RyanDpiEngineService.EngineServiceName, _ctrlHandlerRef, IntPtr.Zero);
+            if (_statusHandle == IntPtr.Zero) return;
+
+            _status = new SERVICE_STATUS
+            {
+                dwServiceType = SERVICE_WIN32_OWN_PROCESS,
+                dwCurrentState = SERVICE_START_PENDING,
+                dwControlsAccepted = 0,
+                dwWaitHint = 6000
+            };
+            SetServiceStatus(_statusHandle, ref _status);
+
+            var worker = new Thread(SuperviseWinWsLoop) { IsBackground = true };
+            worker.Start();
+
+            _status.dwCurrentState = SERVICE_RUNNING;
+            _status.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+            _status.dwWaitHint = 0;
+            SetServiceStatus(_statusHandle, ref _status);
+
+            StopEvent.Wait();
+
+            _status.dwCurrentState = SERVICE_STOP_PENDING;
+            _status.dwControlsAccepted = 0;
+            _status.dwWaitHint = 4000;
+            SetServiceStatus(_statusHandle, ref _status);
+
+            KillChildProcess();
+            worker.Join(3000);
+
+            _status.dwCurrentState = SERVICE_STOPPED;
+            _status.dwWaitHint = 0;
+            SetServiceStatus(_statusHandle, ref _status);
+        }
+
+        private static void SuperviseWinWsLoop()
+        {
+            var workDir = Path.GetDirectoryName(_winwsExePath) ?? AppDomain.CurrentDomain.BaseDirectory;
+            Directory.CreateDirectory(workDir);
+            WriteUsqueLog($"=== RyanDpiEngine Russia TSPU Kernel WinWS started ({_winwsExePath}) ===");
+
+            while (!StopEvent.IsSet)
+            {
+                try
+                {
+                    if (!File.Exists(_winwsExePath))
+                    {
+                        WriteUsqueLog($"Missing winws.exe at {_winwsExePath}");
+                        StopEvent.Wait(5000);
+                        continue;
+                    }
+
+                    var argLines = File.Exists(_winwsArgsFilePath)
+                        ? File.ReadAllLines(_winwsArgsFilePath, new UTF8Encoding(false))
+                            .Select(l => l.Trim())
+                            .Where(l => !string.IsNullOrWhiteSpace(l))
+                            .ToList()
+                        : new List<string>();
+
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = _winwsExePath,
+                        WorkingDirectory = workDir,
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        CreateNoWindow = true
+                    };
+                    foreach (var tok in argLines) psi.ArgumentList.Add(tok);
+
+                    Process? proc;
+                    lock (ChildLock)
+                    {
+                        if (StopEvent.IsSet) break;
+                        proc = new Process { StartInfo = psi };
+                        proc.OutputDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) WriteUsqueLog($"[winws] {e.Data}"); };
+                        proc.ErrorDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) WriteUsqueLog($"[winws] {e.Data}"); };
+                        proc.Start();
+                        proc.BeginOutputReadLine();
+                        proc.BeginErrorReadLine();
+                        _childProcess = proc;
+                    }
+
+                    while (!StopEvent.IsSet && proc != null && !proc.HasExited)
+                    {
+                        StopEvent.Wait(500);
+                    }
+                    if (!StopEvent.IsSet && proc != null)
+                    {
+                        WriteUsqueLog($"[winws] exited with code {proc.ExitCode}; restarting in 2s...");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    WriteUsqueLog($"[winws] supervisor error: {ex.Message}");
+                }
+                finally
+                {
+                    KillChildProcess();
+                }
+
+                if (!StopEvent.IsSet) StopEvent.Wait(2000);
+            }
         }
 
         public static int RunVpnService(string dataDir)
@@ -644,13 +780,17 @@ namespace RyanDPI.Services
                     var psi = new ProcessStartInfo
                     {
                         FileName = _psiphonExePath,
-                        Arguments = $"-config \"{cfgPath}\" -dataRootDirectory \"{workDir}\" -formatNotices",
                         WorkingDirectory = workDir,
                         UseShellExecute = false,
                         RedirectStandardOutput = true,
                         RedirectStandardError = true,
                         CreateNoWindow = true
                     };
+                    psi.ArgumentList.Add("-config");
+                    psi.ArgumentList.Add(cfgPath);
+                    psi.ArgumentList.Add("-dataRootDirectory");
+                    psi.ArgumentList.Add(workDir);
+                    psi.ArgumentList.Add("-formatNotices");
 
                     int connectedFlag = 0;
                     Process? proc;
@@ -792,13 +932,14 @@ namespace RyanDPI.Services
                     var psi = new ProcessStartInfo
                     {
                         FileName = _psiphonUsqueExePath,
-                        Arguments = $"socks -c \"{usqueCfgPath}\" -b 127.0.0.1 -p {_internalUsquePort} -P {_psiphonH2ForwardPort} --http2 --insecure --always-reconnect -k 10s --udp-timeout 180s",
                         WorkingDirectory = workDir,
                         UseShellExecute = false,
                         RedirectStandardOutput = true,
                         RedirectStandardError = true,
                         CreateNoWindow = true
                     };
+                    foreach (var a in new[] { "socks", "-c", usqueCfgPath, "-b", "127.0.0.1", "-p", _internalUsquePort.ToString(), "-P", _psiphonH2ForwardPort.ToString(), "--http2", "--insecure", "--always-reconnect", "-k", "10s", "--udp-timeout", "180s" })
+                        psi.ArgumentList.Add(a);
 
                     Process? proc;
                     lock (UsqueChainLock)
@@ -842,13 +983,16 @@ namespace RyanDPI.Services
                 var regPsi = new ProcessStartInfo
                 {
                     FileName = exePath,
-                    Arguments = $"register -a -c \"{cfgPath}\"",
                     WorkingDirectory = workDir,
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     CreateNoWindow = true
                 };
+                regPsi.ArgumentList.Add("register");
+                regPsi.ArgumentList.Add("-a");
+                regPsi.ArgumentList.Add("-c");
+                regPsi.ArgumentList.Add(cfgPath);
                 using var regProc = new Process { StartInfo = regPsi };
                 regProc.OutputDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) WriteUsqueLog($"[usque-reg] {e.Data}"); };
                 regProc.ErrorDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) WriteUsqueLog($"[usque-reg] {e.Data}"); };
@@ -938,13 +1082,15 @@ namespace RyanDPI.Services
                     var psi = new ProcessStartInfo
                     {
                         FileName = _usqueExePath,
-                        Arguments = $"socks -c \"{_usqueConfigPath}\" -b 127.0.0.1 -p {_internalUsquePort} --always-reconnect -k 10s --udp-timeout 180s{extraFlags}",
                         WorkingDirectory = workDir,
                         UseShellExecute = false,
                         RedirectStandardOutput = true,
                         RedirectStandardError = true,
                         CreateNoWindow = true
                     };
+                    foreach (var a in new[] { "socks", "-c", _usqueConfigPath, "-b", "127.0.0.1", "-p", _internalUsquePort.ToString(), "--always-reconnect", "-k", "10s", "--udp-timeout", "180s" })
+                        psi.ArgumentList.Add(a);
+                    if (preferHttp2) psi.ArgumentList.Add("--http2");
 
                     int connectedFlag = 0;
                     Process? proc;
@@ -1063,13 +1209,16 @@ namespace RyanDPI.Services
                 var regPsi = new ProcessStartInfo
                 {
                     FileName = _usqueExePath,
-                    Arguments = $"register -a -c \"{_usqueConfigPath}\"",
                     WorkingDirectory = workDir,
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     CreateNoWindow = true
                 };
+                regPsi.ArgumentList.Add("register");
+                regPsi.ArgumentList.Add("-a");
+                regPsi.ArgumentList.Add("-c");
+                regPsi.ArgumentList.Add(_usqueConfigPath);
                 using var regProc = new Process { StartInfo = regPsi };
                 regProc.OutputDataReceived += (_, e) => { if (e.Data != null) WriteUsqueLog($"[register] {e.Data}"); };
                 regProc.ErrorDataReceived += (_, e) => { if (e.Data != null) WriteUsqueLog($"[register] {e.Data}"); };
