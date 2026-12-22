@@ -611,6 +611,46 @@
                         </StackPanel>
                     </Border>
 
+                    <!-- Quick Killer Mode (Conflict Terminator) Card (RyanDPI Tab) -->
+                    <Border Style="{StaticResource CardBorderStyle}" Margin="0,14,0,0">
+                        <StackPanel>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Margin="0,0,12,0">
+                                    <TextBlock Text="Killer Mode (Conflicting DPI &amp; VPN Terminator)" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}"/>
+                                    <TextBlock Text="Safely pauses conflicting DPI tools (zapret/GoodbyeDPI) &amp; VPNs/proxies so they never clash or pollute diagnostics. Zero self-kill; VMware &amp; core Windows protected." FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <CheckBox x:Name="ChkKillerModeHome" Grid.Column="1" Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center" Click="ChkKillerModeQuick_Click"/>
+                            </Grid>
+
+                            <Grid Margin="0,8,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <Button x:Name="BtnKillerBadgeHome"
+                                        Grid.Column="0"
+                                        Content="Killer Mode: OFF"
+                                        Style="{StaticResource SecondaryButtonStyle}"
+                                        HorizontalContentAlignment="Left"
+                                        Height="28" Padding="10,0" FontSize="11"
+                                        ToolTip="Click to view Killer Mode conflict breakdown"
+                                        Click="BtnKillerBreakdown_Click"/>
+                                <Button x:Name="BtnKillerRestoreHome"
+                                        Grid.Column="1"
+                                        Content="Restore"
+                                        Style="{StaticResource SecondaryButtonStyle}"
+                                        Height="28" Padding="10,0" FontSize="11"
+                                        Margin="6,0,0,0"
+                                        Visibility="Collapsed"
+                                        Click="BtnKillerRestore_Click"/>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+
                     <!-- Quick VM / VPN Harmony Card (RyanDPI Tab) -->
                     <Border Style="{StaticResource CardBorderStyle}" Margin="0,14,0,0">
                         <Grid>
@@ -944,6 +984,76 @@
                             </StackPanel>
                         </Border>
 
+                        <!-- Killer Mode (Conflicting DPI & VPN Terminator) -->
+                        <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,12">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Margin="0,0,12,0">
+                                        <TextBlock Text="Killer Mode (Conflicting DPI &amp; VPN Terminator)"
+                                                   FontFamily="{StaticResource FontBold}"
+                                                   FontSize="14"
+                                                   Foreground="{DynamicResource TextPrimaryBrush}"/>
+                                        <TextBlock Text="3-stage sweep (Tasks -> Services -> Processes + WinDivert release + dead WinINET proxy cleanup) with strict zero-self-kill &amp; VMware/OS protection."
+                                                   FontSize="11"
+                                                   Foreground="{DynamicResource TextSecondaryBrush}"
+                                                   TextWrapping="Wrap"
+                                                   Margin="0,2,0,0"/>
+                                    </StackPanel>
+                                    <CheckBox Grid.Column="1" x:Name="ChkKillerModeSettings" Style="{StaticResource ToggleSwitchStyle}" VerticalAlignment="Center" Click="ChkKillerModeSettings_Click"/>
+                                </Grid>
+
+                                <TextBlock Text="Restoration Behavior:" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                                <ComboBox x:Name="CmbKillerBehavior" Style="{StaticResource ModernComboBoxStyle}" Margin="0,0,0,10">
+                                    <ComboBoxItem Content="Pause &amp; Auto-Restore (Default — restores on Disconnect / Stop / Exit)" Tag="PauseAndAutoRestore"/>
+                                    <ComboBoxItem Content="Hard Kill (Keep Dead — manual Restore still available)" Tag="HardKillKeepDead"/>
+                                </ComboBox>
+
+                                <!-- Category Filters -->
+                                <CheckBox x:Name="ChkKillerDpi" Content="Kill Conflicting DPI Bypass Tools (zapret, winws, GoodbyeDPI, foreign ByeDPI)" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="11.5" Margin="0,0,0,6"/>
+                                <CheckBox x:Name="ChkKillerVpn" Content="Kill Conflicting VPN &amp; Proxy Clients (WARP, Proton, Amnezia, Clash, v2rayN, Hiddify, etc.)" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="11.5" Margin="0,0,0,6"/>
+                                <CheckBox x:Name="ChkKillerMesh" Content="Include Mesh / LAN VPNs (Tailscale, ZeroTier, Radmin VPN, Hamachi — OFF by default)" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="11.5" Margin="0,0,0,6"/>
+                                <CheckBox x:Name="ChkKillerWinInet" Content="Clear Dead Localhost System Proxy (WinINET) left by killed proxy apps (protects port 25344)" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="11.5" Margin="0,0,0,10"/>
+
+                                <!-- Custom User Whitelist -->
+                                <TextBlock Text="Killer Mode User Whitelist (never stop these process or service names):" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,5"/>
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="8"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox Grid.Column="0" x:Name="TxtKillerWhitelistInput" Style="{StaticResource ModernTextBoxStyle}" Height="34" KeyDown="TxtKillerWhitelistInput_KeyDown" ToolTip="e.g. Tailscale or openvpn.exe"/>
+                                    <Button Grid.Column="2" Content="Add" Style="{StaticResource SecondaryButtonStyle}" Height="34" Padding="14,0" Click="BtnAddKillerWhitelist_Click"/>
+                                </Grid>
+
+                                <ItemsControl x:Name="ListKillerWhitelist" Margin="0,0,0,8">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border Background="{DynamicResource BgCardAltBrush}" CornerRadius="8" Padding="10,5" Margin="0,2">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock Grid.Column="0" Text="{Binding}" FontSize="11.5" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+                                                    <Button Grid.Column="1" Content="×" Tag="{Binding}" Style="{StaticResource IconButtonStyle}" Width="22" Height="22" FontSize="13" Click="BtnRemoveKillerWhitelist_Click"/>
+                                                </Grid>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+
+                                <UniformGrid Columns="2">
+                                    <Button x:Name="BtnKillerScanNow" Content="Scan &amp; Kill Conflicts Now" Style="{StaticResource PrimaryButtonStyle}" Height="34" FontSize="11.5" Margin="0,0,5,0" Click="BtnKillerScanNow_Click"/>
+                                    <Button x:Name="BtnKillerRestoreSettings" Content="Restore Last Stopped Tools" Style="{StaticResource SecondaryButtonStyle}" Height="34" FontSize="11.5" Margin="5,0,0,0" Click="BtnKillerRestore_Click"/>
+                                </UniformGrid>
+                            </StackPanel>
+                        </Border>
+
                         <!-- Excluded Apps -->
                         <Border Style="{StaticResource CardBorderStyle}">
                             <StackPanel>
@@ -1052,12 +1162,20 @@
                                    Foreground="{DynamicResource TextPrimaryBrush}"
                                    Margin="0,0,0,10"/>
 
-                        <Button x:Name="BtnRestoreOriginalDns"
-                                Content="Restore Original Windows DNS &amp; Secure DNS (DoH)"
-                                Style="{StaticResource PrimaryButtonStyle}"
-                                Height="38" FontSize="12"
-                                Margin="0,0,0,8"
-                                Click="BtnRestoreOriginalDns_Click"/>
+                        <UniformGrid Columns="2" Margin="0,0,0,8">
+                            <Button x:Name="BtnRestoreOriginalDns"
+                                    Content="Restore Original DNS &amp; DoH"
+                                    Style="{StaticResource PrimaryButtonStyle}"
+                                    Height="36" FontSize="11.5"
+                                    Margin="0,0,5,0"
+                                    Click="BtnRestoreOriginalDns_Click"/>
+                            <Button x:Name="BtnKillerRestoreTools"
+                                    Content="Restore Last Stopped Tools"
+                                    Style="{StaticResource SecondaryButtonStyle}"
+                                    Height="36" FontSize="11.5"
+                                    Margin="5,0,0,0"
+                                    Click="BtnKillerRestore_Click"/>
+                        </UniformGrid>
 
                         <UniformGrid Columns="2">
                             <Button x:Name="BtnResetDns"

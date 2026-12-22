@@ -376,8 +376,16 @@ namespace RyanDPI.Services
         public static async Task<RussiaStrategyScanReport> RunAutoStrategyScannerAsync(
             RyanDpiSettings settings,
             IProgress<string>? progress = null,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            ConflictKillerService? conflictKiller = null)
         {
+            // If Killer Mode is ON, automatically run 3-stage conflict sweep before scanning!
+            if (settings.KillerModeEnabled && conflictKiller != null)
+            {
+                progress?.Report("Killer Mode: clearing conflicting DPI/VPN tools before RU strategy scan...");
+                await conflictKiller.SweepConflictsAsync(settings, ct: ct);
+            }
+
             // Guard 1: Never run or count a test valid while external DPI (zapret/GoodbyeDPI/winws) is running!
             var conflict = ExternalDpiConflictService.DetectConflicts();
             if (conflict.HasConflicts)

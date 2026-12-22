@@ -35,6 +35,11 @@ namespace RyanDPI.Views
         private RyanVpnController? _vpn;
         private Func<RyanDpiSettings>? _getDpiSettings;
         private Func<Task>? _stopHostRyanDpiAsync;
+        private Func<Task>? _beforeVpnConnectSweepAsync;
+        private Func<Task>? _afterVpnDisconnectRestoreAsync;
+        private Func<bool, Task>? _toggleKillerModeAsync;
+        private Action? _showKillerBreakdown;
+        private Func<Task>? _restoreKillerToolsAsync;
         private bool _isLoadingUi;
 
         private readonly ObservableCollection<ProfileListDisplayItem> _profileItems = new();
@@ -57,11 +62,21 @@ namespace RyanDPI.Views
         public void BindController(
             RyanVpnController controller,
             Func<RyanDpiSettings> getDpiSettings,
-            Func<Task> stopHostRyanDpiAsync)
+            Func<Task> stopHostRyanDpiAsync,
+            Func<Task>? beforeVpnConnectSweepAsync = null,
+            Func<Task>? afterVpnDisconnectRestoreAsync = null,
+            Func<bool, Task>? toggleKillerModeAsync = null,
+            Action? showKillerBreakdown = null,
+            Func<Task>? restoreKillerToolsAsync = null)
         {
             _vpn = controller;
             _getDpiSettings = getDpiSettings;
             _stopHostRyanDpiAsync = stopHostRyanDpiAsync;
+            _beforeVpnConnectSweepAsync = beforeVpnConnectSweepAsync;
+            _afterVpnDisconnectRestoreAsync = afterVpnDisconnectRestoreAsync;
+            _toggleKillerModeAsync = toggleKillerModeAsync;
+            _showKillerBreakdown = showKillerBreakdown;
+            _restoreKillerToolsAsync = restoreKillerToolsAsync;
 
             _vpn.TelemetryUpdated += OnTelemetryUpdated;
             _vpn.Store.LoadAndDiscover();
@@ -73,6 +88,38 @@ namespace RyanDPI.Views
                 await _vpn.Store.EnrichCountryMetadataAsync();
                 _ = Dispatcher.BeginInvoke(RefreshUiFromStore);
             });
+        }
+
+        public void UpdateKillerModeBadge(KillerGuardStatusSnapshot snap)
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                _isLoadingUi = true;
+                try
+                {
+                    if (ChkKillerModeVpn != null) ChkKillerModeVpn.IsChecked = snap.IsEnabled;
+                    if (BtnKillerBadgeVpn != null) BtnKillerBadgeVpn.Content = snap.BadgeText;
+                    if (BtnKillerRestoreVpn != null)
+                        BtnKillerRestoreVpn.Visibility = snap.HasSnapshotToRestore ? Visibility.Visible : Visibility.Collapsed;
+                }
+                finally
+                {
+                    _isLoadingUi = false;
+                }
+            });
+        }
+
+        private async void ChkKillerModeVpn_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isLoadingUi || _toggleKillerModeAsync == null) return;
+            await _toggleKillerModeAsync(ChkKillerModeVpn.IsChecked == true);
+        }
+
+        private void BtnKillerBadgeVpn_Click(object sender, RoutedEventArgs e) => _showKillerBreakdown?.Invoke();
+
+        private async void BtnKillerRestoreVpn_Click(object sender, RoutedEventArgs e)
+        {
+            if (_restoreKillerToolsAsync != null) await _restoreKillerToolsAsync();
         }
 
         public void RefreshUiFromStore()
@@ -365,9 +412,13 @@ namespace RyanDPI.Views
                 if (_vpn.IsTunRunning)
                 {
                     await _vpn.StopTunAsync();
+                    if (_afterVpnDisconnectRestoreAsync != null)
+                        await _afterVpnDisconnectRestoreAsync();
                 }
                 else
                 {
+                    if (_beforeVpnConnectSweepAsync != null)
+                        await _beforeVpnConnectSweepAsync();
                     var id = _vpn.Store.Settings.SelectedProfileId;
                     var (ok, msg) = await _vpn.StartTunAsync(id, _stopHostRyanDpiAsync);
                     if (!ok)
@@ -871,6 +922,8 @@ namespace RyanDPI.Views
                 _vpn.Store.Settings.SelectedProfileId = best.ProfileId;
                 _vpn.Store.Save();
                 RefreshUiFromStore();
+                if (_beforeVpnConnectSweepAsync != null)
+                    await _beforeVpnConnectSweepAsync();
                 var (ok, msg) = await _vpn.StartTunAsync(best.ProfileId, _stopHostRyanDpiAsync);
                 if (!ok) MessageBox.Show(msg, "Connect Fastest", MessageBoxButton.OK, MessageBoxImage.Warning);
                 RefreshUiFromStore();

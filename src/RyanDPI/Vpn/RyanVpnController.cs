@@ -90,6 +90,25 @@ namespace RyanDPI.Vpn
         public string ActiveLanBindIp => _activeLanBindIp;
         public bool IsRecovering => _isRecovering;
 
+        public IEnumerable<int> GetTrackedChildPids()
+        {
+            var list = new List<int>();
+            lock (_procLock)
+            {
+                try { if (_tunProcess != null && !_tunProcess.HasExited) list.Add(_tunProcess.Id); } catch { }
+                try { if (_bridgeProcess != null && !_bridgeProcess.HasExited) list.Add(_bridgeProcess.Id); } catch { }
+            }
+            return list;
+        }
+
+        public IEnumerable<int> GetProtectedProxyPorts()
+        {
+            var ports = new List<int> { 25344 };
+            if (Store.Settings.SmartBridgePort is > 0 and <= 65535) ports.Add(Store.Settings.SmartBridgePort);
+            if (Store.Settings.LanProxyPort is > 0 and <= 65535) ports.Add(Store.Settings.LanProxyPort);
+            return ports;
+        }
+
         public event Action<VpnTelemetrySnapshot>? TelemetryUpdated;
         public event Action<string>? StatusChanged;
 

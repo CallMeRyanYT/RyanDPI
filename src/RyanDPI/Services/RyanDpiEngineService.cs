@@ -96,6 +96,7 @@ namespace RyanDPI.Services
         };
 
         private readonly DnsService _dnsService;
+        public ConflictKillerService? ConflictKiller { get; set; }
 
         public RyanDpiEngineService()
         {
@@ -163,6 +164,13 @@ namespace RyanDPI.Services
                 }
 
                 LogService.Info("=== Starting RyanDPI Full System Installation ===");
+
+                // Killer Mode 3-Stage Sweep (if enabled): cleanly pause/stop conflicting DPI & VPN tools FIRST!
+                if (settings.KillerModeEnabled && ConflictKiller != null)
+                {
+                    var sweep = await ConflictKiller.SweepConflictsAsync(settings);
+                    LogService.Info($"[Install] {sweep.Summary}");
+                }
 
                 // Phase 4 External DPI Conflict Check: NEVER silently delete user's zapret/GoodbyeDPI!
                 var conflict = ExternalDpiConflictService.DetectConflicts(ownWinWsRunningOverride: false);
@@ -323,6 +331,13 @@ namespace RyanDPI.Services
                 try
                 {
                     LogService.Info("Starting RyanDPI services...");
+
+                    // Killer Mode 3-Stage Sweep (if enabled): clear conflicting DPI/VPN tools before starting!
+                    if (settings.KillerModeEnabled && ConflictKiller != null)
+                    {
+                        var sweep = await ConflictKiller.SweepConflictsAsync(settings);
+                        LogService.Info($"[Start] {sweep.Summary}");
+                    }
 
                     // Re-apply non-destructive DNS protection on resume (preserves Windows 11 Secure DNS when enabled!)
                     if (settings.DnsMode != DnsProtectionMode.KeepSystemDns)
@@ -882,6 +897,23 @@ namespace RyanDPI.Services
         {
             var settings = activeSettings ?? RyanDpiSettings.Load();
             var results = new List<SelfTestCheckResult>();
+
+            // Killer Mode Pre-Check: clear conflicting DPI/VPN tools BEFORE running diagnostics so results are 100% real!
+            if (settings.KillerModeEnabled && ConflictKiller != null)
+            {
+                var sweep = await ConflictKiller.SweepConflictsAsync(settings);
+                results.Add(new SelfTestCheckResult
+                {
+                    Name = "Killer Mode Pre-Check",
+                    Passed = true,
+                    StateOverride = SelfTestState.Passed,
+                    StatusLabel = sweep.NeutralizedCount > 0 ? $"Cleared {sweep.NeutralizedCount}" : "Clean",
+                    LatencyMs = 0,
+                    Summary = sweep.NeutralizedCount > 0
+                        ? $"Cleared {sweep.NeutralizedCount} conflict(s) before test ({string.Join(", ", sweep.Neutralized.Select(n => n.Name).Distinct(StringComparer.OrdinalIgnoreCase))}) — 100% real diagnostics"
+                        : "Killer Mode armed — 0 conflicting DPI/VPN tools active (100% real diagnostics)"
+                });
+            }
 
             // Phase 4 External DPI Conflict Guard: NEVER pretend RyanDPI passed when zapret/GoodbyeDPI/winws is active!
             var extConflict = ExternalDpiConflictService.DetectConflicts();

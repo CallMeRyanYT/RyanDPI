@@ -274,10 +274,28 @@ namespace RyanDPI.Services
         /// </summary>
         public static async Task<List<DiscordDiagnosticCheck>> RunDiscordScreenShareDiagnosticAsync(
             RyanDpiSettings settings,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            ConflictKillerService? conflictKiller = null)
         {
             var results = new List<DiscordDiagnosticCheck>();
             var detection = DetectInstalledAndRunningClients();
+
+            // Killer Mode Pre-Check: clear conflicting DPI/VPN tools BEFORE probing Discord & Phoenix!
+            if (settings.KillerModeEnabled && conflictKiller != null)
+            {
+                var sweep = await conflictKiller.SweepConflictsAsync(settings, ct: ct);
+                results.Add(new DiscordDiagnosticCheck
+                {
+                    Name = "Killer Mode Pre-Check",
+                    Passed = true,
+                    IsWarning = false,
+                    StatusLabel = sweep.NeutralizedCount > 0 ? $"Cleared {sweep.NeutralizedCount}" : "Clean",
+                    LatencyMs = 0,
+                    Detail = sweep.NeutralizedCount > 0
+                        ? $"Cleared {sweep.NeutralizedCount} conflict(s) before test ({string.Join(", ", sweep.Neutralized.Select(n => n.Name).Distinct(StringComparer.OrdinalIgnoreCase))})"
+                        : "Killer Mode armed — 0 conflicting DPI/VPN tools active (results verified clean)"
+                });
+            }
 
             // Phase 4 External DPI Conflict Guard: NEVER pretend RyanDPI passed diagnostics if zapret/GoodbyeDPI/winws is overriding packets!
             var conflict = ExternalDpiConflictService.DetectConflicts();
