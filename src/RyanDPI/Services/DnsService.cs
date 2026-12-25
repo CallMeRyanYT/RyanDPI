@@ -1,12 +1,11 @@
-using System.Diagnostics;
 using System.IO;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Text.RegularExpressions;
+using Microsoft.Win32;
 using RyanDPI.Models;
 
 namespace RyanDPI.Services
@@ -197,117 +196,226 @@ namespace RyanDPI.Services
         }
 
         /// <summary>
+        /// <summary>
         /// Captures the exact live IPv4/IPv6 DNS servers (DHCP vs Static) and Windows 11 DohInterfaceSettings
-        /// registry entries for all physical & active non-virtual adapters.
+        /// registry entries for all physical & active non-virtual adapters via pure native .NET + Registry APIs
+        /// (ZERO PowerShell / hidden child-process spawns!).
         /// </summary>
         public DnsSystemSnapshot CaptureLiveDnsSnapshot()
         {
-            const string psScript = @"
-$ErrorActionPreference = 'SilentlyContinue'
-$seen = @{}
-$targets = @()
-
-$phys = Get-NetAdapter -Physical | Where-Object { $_.InterfaceDescription -notlike '*Bluetooth*' -and $_.Name -notlike '*Bluetooth*' }
-foreach ($a in $phys) {
-    if (-not $seen.ContainsKey($a.InterfaceIndex)) { $seen[$a.InterfaceIndex] = $true; $targets += $a }
-}
-
-$active = Get-NetAdapter | Where-Object {
-    $_.Status -eq 'Up' -and
-    $_.InterfaceDescription -notlike '*Virtual*' -and
-    $_.InterfaceDescription -notlike '*Hyper-V*' -and
-    $_.InterfaceDescription -notlike '*WSL*' -and
-    $_.Name -notlike '*vEthernet*' -and
-    $_.InterfaceDescription -notlike '*TAP*' -and
-    $_.InterfaceDescription -notlike '*TUN*' -and
-    $_.InterfaceDescription -notlike '*VPN*' -and
-    $_.InterfaceDescription -notlike '*Tailscale*' -and
-    $_.InterfaceDescription -notlike '*Bluetooth*'
-}
-foreach ($a in $active) {
-    if (-not $seen.ContainsKey($a.InterfaceIndex)) { $seen[$a.InterfaceIndex] = $true; $targets += $a }
-}
-
-$outList = @()
-foreach ($a in $targets) {
-    $guid = $a.InterfaceGuid
-    $v4Reg = Get-ItemProperty -Path ('HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\' + $guid) -ErrorAction SilentlyContinue
-    $v6Reg = Get-ItemProperty -Path ('HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\' + $guid) -ErrorAction SilentlyContinue
-
-    $v4Static = if ($v4Reg -and $v4Reg.NameServer) { [string]$v4Reg.NameServer } else { '' }
-    $v6Static = if ($v6Reg -and $v6Reg.NameServer) { [string]$v6Reg.NameServer } else { '' }
-
-    $v4Servers = @((Get-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -AddressFamily IPv4).ServerAddresses | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-    $v6Servers = @((Get-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -AddressFamily IPv6).ServerAddresses | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-
-    $dohEntries = @()
-    $dohRoot = 'HKLM:\System\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters\' + $guid + '\DohInterfaceSettings'
-    if (Test-Path $dohRoot) {
-        foreach ($family in @('Doh', 'Doh6')) {
-            $famPath = Join-Path $dohRoot $family
-            if (Test-Path $famPath) {
-                Get-ChildItem -Path $famPath | ForEach-Object {
-                    $props = Get-ItemProperty -Path $_.PSPath -ErrorAction SilentlyContinue
-                    $flags = if ($null -ne $props.DohFlags) { [int64]$props.DohFlags } else { 0 }
-                    $tmpl = if ($null -ne $props.DohTemplate) { [string]$props.DohTemplate } else { '' }
-                    $dohEntries += [PSCustomObject]@{
-                        subKey = ($family + '\' + $_.PSChildName)
-                        dohFlags = $flags
-                        dohTemplate = $tmpl
-                    }
-                }
-            }
-        }
-    }
-
-    $outList += [PSCustomObject]@{
-        interfaceGuid = [string]$guid
-        interfaceIndex = [int]$a.InterfaceIndex
-        interfaceName = [string]$a.Name
-        isUp = ($a.Status -eq 'Up')
-        ipv4Dhcp = [string]::IsNullOrWhiteSpace($v4Static)
-        ipv4Servers = $v4Servers
-        ipv6Dhcp = [string]::IsNullOrWhiteSpace($v6Static)
-        ipv6Servers = $v6Servers
-        dohEntries = $dohEntries
-    }
-}
-ConvertTo-Json -InputObject @($outList) -Depth 6 -Compress
-";
-            var res = CommandRunner.RunPowerShell(psScript, 25000);
             var adapters = new List<AdapterDnsSnapshot>();
-            if (res.ExitCode == 0 && !string.IsNullOrWhiteSpace(res.StdOut))
+            try
             {
-                try
+                foreach (var ni in EnumerateTargetAdaptersNative())
                 {
-                    var trimmed = res.StdOut.Trim();
-                    if (trimmed.StartsWith("{"))
+                    var guid = ni.Id;
+                    if (string.IsNullOrWhiteSpace(guid)) continue;
+
+                    var ipProps = ni.GetIPProperties();
+                    int ifIndex = 0;
+                    try { ifIndex = ipProps.GetIPv4Properties()?.Index ?? 0; } catch { }
+                    if (ifIndex <= 0)
                     {
-                        var single = JsonSerializer.Deserialize<AdapterDnsSnapshot>(trimmed, SnapshotJsonOpts);
-                        if (single != null) adapters.Add(single);
+                        try { ifIndex = ipProps.GetIPv6Properties()?.Index ?? 0; } catch { }
                     }
-                    else if (trimmed.StartsWith("["))
+
+                    string v4Static = ReadInterfaceNameServerRegistry(isIpv6: false, guid);
+                    string v6Static = ReadInterfaceNameServerRegistry(isIpv6: true, guid);
+
+                    var v4Servers = ipProps.DnsAddresses
+                        .Where(a => a.AddressFamily == AddressFamily.InterNetwork)
+                        .Select(a => a.ToString())
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+                    var v6Servers = ipProps.DnsAddresses
+                        .Where(a => a.AddressFamily == AddressFamily.InterNetworkV6 && !a.IsIPv6SiteLocal)
+                        .Select(a => a.ToString())
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+
+                    var dohEntries = ReadDohEntriesFromRegistry(guid);
+
+                    adapters.Add(new AdapterDnsSnapshot
                     {
-                        var many = JsonSerializer.Deserialize<List<AdapterDnsSnapshot>>(trimmed, SnapshotJsonOpts);
-                        if (many != null) adapters.AddRange(many);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    LogService.Warn($"[DNS Snapshot] JSON parse warning: {ex.Message}");
+                        InterfaceGuid = guid,
+                        InterfaceIndex = ifIndex,
+                        InterfaceName = ni.Name,
+                        IsUp = ni.OperationalStatus == OperationalStatus.Up,
+                        Ipv4Dhcp = string.IsNullOrWhiteSpace(v4Static),
+                        Ipv4Servers = v4Servers,
+                        Ipv6Dhcp = string.IsNullOrWhiteSpace(v6Static),
+                        Ipv6Servers = v6Servers,
+                        DohEntries = dohEntries
+                    });
                 }
             }
+            catch (Exception ex)
+            {
+                LogService.Warn($"[DNS Snapshot] Native capture warning: {ex.Message}");
+            }
 
-            var netshEnc = CommandRunner.RunArgs("netsh.exe", new[] { "dns", "show", "encryption" }, 8000);
-            var (hasDoh, _) = DetectExistingWindowsSecureDns(adapters, netshEnc.StdOut);
-
+            var (hasDoh, _) = DetectExistingWindowsSecureDns(adapters, netshEncryptionOutput: null);
             return new DnsSystemSnapshot
             {
                 CapturedAtUtc = DateTime.UtcNow,
                 HadWindowsSecureDns = hasDoh,
-                NetshEncryptionRaw = netshEnc.StdOut ?? string.Empty,
+                NetshEncryptionRaw = string.Empty,
                 Adapters = adapters
             };
+        }
+
+        private static List<NetworkInterface> EnumerateTargetAdaptersNative()
+        {
+            var result = new List<NetworkInterface>();
+            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                    ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel)
+                    continue;
+
+                var desc = ni.Description ?? string.Empty;
+                var name = ni.Name ?? string.Empty;
+                if (desc.Contains("Bluetooth", StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains("Bluetooth", StringComparison.OrdinalIgnoreCase) ||
+                    desc.Contains("Virtual", StringComparison.OrdinalIgnoreCase) ||
+                    desc.Contains("Hyper-V", StringComparison.OrdinalIgnoreCase) ||
+                    desc.Contains("WSL", StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains("vEthernet", StringComparison.OrdinalIgnoreCase) ||
+                    desc.Contains("TAP", StringComparison.OrdinalIgnoreCase) ||
+                    desc.Contains("TUN", StringComparison.OrdinalIgnoreCase) ||
+                    desc.Contains("VPN", StringComparison.OrdinalIgnoreCase) ||
+                    desc.Contains("Tailscale", StringComparison.OrdinalIgnoreCase) ||
+                    desc.Contains("VMware", StringComparison.OrdinalIgnoreCase) ||
+                    desc.Contains("Npcap", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                bool isPhysicalType =
+                    ni.NetworkInterfaceType == NetworkInterfaceType.Ethernet ||
+                    ni.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 ||
+                    ni.NetworkInterfaceType == NetworkInterfaceType.GigabitEthernet ||
+                    ni.NetworkInterfaceType == NetworkInterfaceType.FastEthernetT;
+
+                if (isPhysicalType || ni.OperationalStatus == OperationalStatus.Up)
+                {
+                    result.Add(ni);
+                }
+            }
+            return result;
+        }
+
+        private static string ReadInterfaceNameServerRegistry(bool isIpv6, string interfaceGuid)
+        {
+            try
+            {
+                var sub = isIpv6
+                    ? $@"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\{interfaceGuid}"
+                    : $@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{interfaceGuid}";
+                using var key = Registry.LocalMachine.OpenSubKey(sub, writable: false);
+                return key?.GetValue("NameServer") as string ?? string.Empty;
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        private static List<AdapterDohEntry> ReadDohEntriesFromRegistry(string interfaceGuid)
+        {
+            var list = new List<AdapterDohEntry>();
+            try
+            {
+                var rootPath = $@"SYSTEM\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters\{interfaceGuid}\DohInterfaceSettings";
+                using var root = Registry.LocalMachine.OpenSubKey(rootPath, writable: false);
+                if (root == null) return list;
+
+                foreach (var family in new[] { "Doh", "Doh6" })
+                {
+                    using var famKey = root.OpenSubKey(family, writable: false);
+                    if (famKey == null) continue;
+                    foreach (var ipSubName in famKey.GetSubKeyNames())
+                    {
+                        using var entryKey = famKey.OpenSubKey(ipSubName, writable: false);
+                        if (entryKey == null) continue;
+                        long flags = 0;
+                        var rawFlags = entryKey.GetValue("DohFlags");
+                        if (rawFlags is long l) flags = l;
+                        else if (rawFlags is int i) flags = i;
+                        var tmpl = entryKey.GetValue("DohTemplate") as string ?? string.Empty;
+                        list.Add(new AdapterDohEntry
+                        {
+                            SubKey = $@"{family}\{ipSubName}",
+                            DohFlags = flags,
+                            DohTemplate = tmpl
+                        });
+                    }
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        private static void WriteDohEntriesToRegistry(string interfaceGuid, IEnumerable<AdapterDohEntry> entries)
+        {
+            try
+            {
+                var parentPath = $@"SYSTEM\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters\{interfaceGuid}";
+                using var parent = Registry.LocalMachine.CreateSubKey(parentPath, writable: true);
+                if (parent == null) return;
+                try { parent.DeleteSubKeyTree("DohInterfaceSettings", throwOnMissingSubKey: false); } catch { }
+
+                var list = entries.Where(e => !string.IsNullOrWhiteSpace(e.SubKey)).ToList();
+                if (list.Count == 0) return;
+
+                using var dohRoot = parent.CreateSubKey("DohInterfaceSettings", writable: true);
+                if (dohRoot == null) return;
+                foreach (var e in list)
+                {
+                    using var sub = dohRoot.CreateSubKey(e.SubKey, writable: true);
+                    if (sub == null) continue;
+                    sub.SetValue("DohFlags", e.DohFlags, RegistryValueKind.QWord);
+                    if (!string.IsNullOrWhiteSpace(e.DohTemplate))
+                    {
+                        sub.SetValue("DohTemplate", e.DohTemplate, RegistryValueKind.String);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                LogService.Warn($"[DNS Registry] Could not update DoH entries for {interfaceGuid}: {ex.Message}");
+            }
+        }
+
+        private static void ApplyAdapterDnsServersNative(string interfaceName, bool ipv4Dhcp, IEnumerable<string>? ipv4Servers, bool ipv6Dhcp, IEnumerable<string>? ipv6Servers)
+        {
+            if (string.IsNullOrWhiteSpace(interfaceName)) return;
+
+            var v4List = (ipv4Servers ?? Array.Empty<string>()).Where(s => !string.IsNullOrWhiteSpace(s)).Distinct().ToList();
+            if (ipv4Dhcp || v4List.Count == 0)
+            {
+                CommandRunner.RunArgs("netsh.exe", new[] { "interface", "ipv4", "set", "dnsservers", $"name={interfaceName}", "source=dhcp" }, 8000);
+            }
+            else
+            {
+                CommandRunner.RunArgs("netsh.exe", new[] { "interface", "ipv4", "set", "dnsservers", $"name={interfaceName}", "source=static", $"address={v4List[0]}", "validate=no" }, 8000);
+                for (int i = 1; i < v4List.Count; i++)
+                {
+                    CommandRunner.RunArgs("netsh.exe", new[] { "interface", "ipv4", "add", "dnsservers", $"name={interfaceName}", $"address={v4List[i]}", $"index={i + 1}", "validate=no" }, 8000);
+                }
+            }
+
+            var v6List = (ipv6Servers ?? Array.Empty<string>()).Where(s => !string.IsNullOrWhiteSpace(s)).Distinct().ToList();
+            if (ipv6Dhcp || v6List.Count == 0)
+            {
+                CommandRunner.RunArgs("netsh.exe", new[] { "interface", "ipv6", "set", "dnsservers", $"name={interfaceName}", "source=dhcp" }, 8000);
+            }
+            else
+            {
+                CommandRunner.RunArgs("netsh.exe", new[] { "interface", "ipv6", "set", "dnsservers", $"name={interfaceName}", "source=static", $"address={v6List[0]}", "validate=no" }, 8000);
+                for (int i = 1; i < v6List.Count; i++)
+                {
+                    CommandRunner.RunArgs("netsh.exe", new[] { "interface", "ipv6", "add", "dnsservers", $"name={interfaceName}", $"address={v6List[i]}", $"index={i + 1}", "validate=no" }, 8000);
+                }
+            }
         }
 
         /// <summary>
@@ -502,42 +610,56 @@ ConvertTo-Json -InputObject @($outList) -Depth 6 -Compress
                         var snapshot = DeserializeSnapshot(json);
                         if (snapshot != null && snapshot.Adapters.Count > 0)
                         {
-                            LogService.Info($"[DNS Restore] Restoring pre-RyanPrivacy DNS & Windows Secure DNS (DoH) snapshot ({snapshot.Adapters.Count} adapter(s))...");
-                            var restoreScript = BuildRestoreSnapshotPowerShell(snapshot);
-                            var res = CommandRunner.RunPowerShell(restoreScript, 45000);
-                            if (res.ExitCode == 0)
+                            LogService.Info($"[DNS Restore] Restoring pre-RyanPrivacy DNS & Windows Secure DNS (DoH) snapshot natively ({snapshot.Adapters.Count} adapter(s))...");
+                            var liveByGuid = NetworkInterface.GetAllNetworkInterfaces()
+                                .Where(n => !string.IsNullOrWhiteSpace(n.Id))
+                                .ToDictionary(n => n.Id, n => n, StringComparer.OrdinalIgnoreCase);
+
+                            foreach (var a in snapshot.Adapters)
                             {
-                                try { File.Delete(_snapshotPath); } catch { }
+                                if (string.IsNullOrWhiteSpace(a.InterfaceGuid)) continue;
+                                var liveName = liveByGuid.TryGetValue(a.InterfaceGuid, out var liveNi)
+                                    ? liveNi.Name
+                                    : a.InterfaceName;
+                                var v4Clean = a.Ipv4Servers.Where(s => !string.IsNullOrWhiteSpace(s) && s != "127.0.0.1").ToList();
+                                var v6Clean = a.Ipv6Servers.Where(s => !string.IsNullOrWhiteSpace(s) && s != "::1").ToList();
+                                ApplyAdapterDnsServersNative(liveName, a.Ipv4Dhcp, v4Clean, a.Ipv6Dhcp, v6Clean);
+                                WriteDohEntriesToRegistry(a.InterfaceGuid, a.DohEntries);
                             }
+
+                            NativeDnsFlush.Flush();
+                            try { File.Delete(_snapshotPath); } catch { }
 
                             var verified = VerifyLiveDnsSummary();
                             var report = $"Restored original Windows DNS & Secure DNS (DoH) from snapshot ({snapshot.CapturedAtUtc.ToLocalTime():yyyy-MM-dd HH:mm:ss}).\n{verified}";
                             LogService.Info($"[DNS Restore] {report.Replace('\n', ' ')}");
-                            return (res.ExitCode == 0, report);
+                            return (true, report);
                         }
                     }
 
                     // No snapshot present: non-destructively revert ONLY adapters pointing to 127.0.0.1 / ::1
                     // so we NEVER wipe a user's existing Windows 11 Secure DNS (DoH)!
-                    LogService.Info("[DNS Restore] No active snapshot file — restoring any adapters pointing to 127.0.0.1/::1 back to DHCP (preserving existing Windows Secure DNS)...");
-                    const string safeFallbackPs = @"
-$ErrorActionPreference = 'SilentlyContinue'
-$adapters = Get-NetAdapter | Where-Object { $_.InterfaceDescription -notlike '*Bluetooth*' }
-foreach ($a in $adapters) {
-    $v4 = (Get-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -AddressFamily IPv4).ServerAddresses
-    $v6 = (Get-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -AddressFamily IPv6).ServerAddresses
-    if ($v4 -contains '127.0.0.1' -or $v6 -contains '::1') {
-        Set-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -ResetServerAddresses
-    }
-}
-Clear-DnsClientCache
-ipconfig /flushdns | Out-Null
-";
-                    var fbRes = CommandRunner.RunPowerShell(safeFallbackPs, 30000);
+                    LogService.Info("[DNS Restore] No active snapshot file — restoring any adapters pointing to 127.0.0.1/::1 back to DHCP natively (preserving existing Windows Secure DNS)...");
+                    foreach (var ni in EnumerateTargetAdaptersNative())
+                    {
+                        var dnsAddrs = ni.GetIPProperties().DnsAddresses.Select(a => a.ToString()).ToList();
+                        bool hasLocalV4 = dnsAddrs.Contains("127.0.0.1");
+                        bool hasLocalV6 = dnsAddrs.Contains("::1");
+                        if (hasLocalV4 || hasLocalV6)
+                        {
+                            ApplyAdapterDnsServersNative(
+                                ni.Name,
+                                ipv4Dhcp: hasLocalV4,
+                                ipv4Servers: hasLocalV4 ? null : dnsAddrs.Where(x => x.Contains('.')),
+                                ipv6Dhcp: hasLocalV6,
+                                ipv6Servers: hasLocalV6 ? null : dnsAddrs.Where(x => x.Contains(':')));
+                        }
+                    }
+                    NativeDnsFlush.Flush();
                     var liveSummary = VerifyLiveDnsSummary();
                     var fbReport = $"Cleared local DNS proxy references (existing Windows Secure DNS preserved).\n{liveSummary}";
                     LogService.Info($"[DNS Restore] {fbReport.Replace('\n', ' ')}");
-                    return (fbRes.ExitCode == 0, fbReport);
+                    return (true, fbReport);
                 }
                 catch (Exception ex)
                 {
@@ -647,43 +769,13 @@ ipconfig /flushdns | Out-Null
                         StopDnsCryptIfRunning();
                     }
 
-                    const string psScript = @"
-$ErrorActionPreference = 'SilentlyContinue'
-$seen = @{}
-$targets = @()
-
-$phys = Get-NetAdapter -Physical
-foreach ($a in $phys) {
-    if (-not $seen.ContainsKey($a.InterfaceIndex)) { $seen[$a.InterfaceIndex] = $true; $targets += $a }
-}
-
-$active = Get-NetAdapter | Where-Object {
-    $_.Status -eq 'Up' -and
-    $_.InterfaceDescription -notlike '*Virtual*' -and
-    $_.InterfaceDescription -notlike '*Hyper-V*' -and
-    $_.InterfaceDescription -notlike '*WSL*' -and
-    $_.Name -notlike '*vEthernet*' -and
-    $_.InterfaceDescription -notlike '*TAP*' -and
-    $_.InterfaceDescription -notlike '*TUN*' -and
-    $_.InterfaceDescription -notlike '*VPN*' -and
-    $_.InterfaceDescription -notlike '*Tailscale*' -and
-    $_.InterfaceDescription -notlike '*Bluetooth*'
-}
-foreach ($a in $active) {
-    if (-not $seen.ContainsKey($a.InterfaceIndex)) { $seen[$a.InterfaceIndex] = $true; $targets += $a }
-}
-
-foreach ($adapter in $targets) {
-    Set-DnsClientServerAddress -InterfaceIndex $adapter.InterfaceIndex -ResetServerAddresses
-}
-
-Clear-DnsClientCache
-ipconfig /flushdns | Out-Null
-";
-
-                    var result = CommandRunner.RunPowerShell(psScript, 45000);
-                    LogService.Info($"DNS reset completed (exit code {result.ExitCode}).");
-                    return result.ExitCode == 0;
+                    foreach (var ni in EnumerateTargetAdaptersNative())
+                    {
+                        ApplyAdapterDnsServersNative(ni.Name, ipv4Dhcp: true, ipv4Servers: null, ipv6Dhcp: true, ipv6Servers: null);
+                    }
+                    NativeDnsFlush.Flush();
+                    LogService.Info("DNS reset to DHCP completed natively.");
+                    return true;
                 }
                 catch (Exception ex)
                 {
@@ -698,8 +790,8 @@ ipconfig /flushdns | Out-Null
             var state = GetDnsCryptState();
             if (state == ComponentState.Stopped)
             {
-                LogService.Info("Starting dnscrypt-proxy service...");
-                CommandRunner.RunArgs("sc.exe", new[] { "start", DnsCryptServiceName }, 15000);
+                LogService.Info("Starting dnscrypt-proxy service natively...");
+                ServiceControlHelper.StartService(DnsCryptServiceName, 12000);
             }
         }
 
@@ -725,8 +817,8 @@ ipconfig /flushdns | Out-Null
 
                 if (!needsServiceRegistration)
                 {
-                    var qc = CommandRunner.RunArgs("sc.exe", new[] { "qc", DnsCryptServiceName }, 10000);
-                    if (!qc.StdOut.Contains(_engineDnsCryptDir, StringComparison.OrdinalIgnoreCase))
+                    var binPath = ServiceControlHelper.QueryServiceBinaryPath(DnsCryptServiceName);
+                    if (!binPath.Contains(_engineDnsCryptDir, StringComparison.OrdinalIgnoreCase))
                     {
                         LogService.Info("Existing dnscrypt-proxy service points to another folder. Migrating cleanly to RyanDPI engine...");
                         ServiceControlHelper.StopAndDeleteService(DnsCryptServiceName);
@@ -782,15 +874,17 @@ ipconfig /flushdns | Out-Null
                         return false;
                     }
 
-                    CommandRunner.Run("sc.exe", $"config {DnsCryptServiceName} start= auto", 10000);
-                    CommandRunner.Run("sc.exe", $"failure {DnsCryptServiceName} reset= 86400 actions= restart/5000/restart/10000/restart/30000", 10000);
-                    CommandRunner.Run("sc.exe", $"description {DnsCryptServiceName} \"RyanDPI encrypted DNS resolver (DNSCrypt-Proxy)\"", 10000);
+                    bool autoStart = RyanDpiSettings.Load().StartWithWindows;
+                    ServiceControlHelper.UpdateServiceStartTypeAndClearRecovery(
+                        DnsCryptServiceName,
+                        autoStart: autoStart,
+                        description: "RyanPrivacy encrypted DNS resolver (DNSCrypt-Proxy)");
                 }
 
                 if (GetDnsCryptState() != ComponentState.Running)
                 {
-                    var startRes = CommandRunner.RunArgs("sc.exe", new[] { "start", DnsCryptServiceName }, 20000);
-                    LogService.Info($"dnscrypt-proxy start exit code: {startRes.ExitCode}");
+                    var (started, err) = ServiceControlHelper.StartService(DnsCryptServiceName, 15000);
+                    LogService.Info($"dnscrypt-proxy start ok={started}, err={err}");
                 }
 
                 for (int attempt = 1; attempt <= 8; attempt++)
@@ -817,110 +911,58 @@ ipconfig /flushdns | Out-Null
 
         private static bool SetAdaptersToLocalDnsCrypt()
         {
-            // Uses Set-DnsClientServerAddress by InterfaceIndex (100% safe for adapter names with spaces/Cyrillic!)
-            const string psScript = @"
-$ErrorActionPreference = 'SilentlyContinue'
-$seen = @{}
-$targets = @()
-
-$phys = Get-NetAdapter -Physical | Where-Object {
-    $_.InterfaceDescription -notlike '*Bluetooth*' -and
-    $_.Name -notlike '*Bluetooth*'
-}
-foreach ($a in $phys) {
-    if (-not $seen.ContainsKey($a.InterfaceIndex)) { $seen[$a.InterfaceIndex] = $true; $targets += $a }
-}
-
-$active = Get-NetAdapter | Where-Object {
-    $_.Status -eq 'Up' -and
-    $_.InterfaceDescription -notlike '*Virtual*' -and
-    $_.InterfaceDescription -notlike '*Hyper-V*' -and
-    $_.InterfaceDescription -notlike '*WSL*' -and
-    $_.Name -notlike '*vEthernet*' -and
-    $_.InterfaceDescription -notlike '*TAP*' -and
-    $_.InterfaceDescription -notlike '*TUN*' -and
-    $_.InterfaceDescription -notlike '*VPN*' -and
-    $_.InterfaceDescription -notlike '*Tailscale*' -and
-    $_.InterfaceDescription -notlike '*Bluetooth*'
-}
-foreach ($a in $active) {
-    if (-not $seen.ContainsKey($a.InterfaceIndex)) { $seen[$a.InterfaceIndex] = $true; $targets += $a }
-}
-
-foreach ($adapter in $targets) {
-    Set-DnsClientServerAddress -InterfaceIndex $adapter.InterfaceIndex -ServerAddresses @('127.0.0.1', '::1')
-}
-Clear-DnsClientCache
-ipconfig /flushdns | Out-Null
-";
-            var res = CommandRunner.RunPowerShell(psScript, 45000);
-            LogService.Info($"Configured physical & active adapters (Ethernet + Wi-Fi) to 127.0.0.1 / ::1 (exit code {res.ExitCode}).");
-            return res.ExitCode == 0;
+            try
+            {
+                int count = 0;
+                foreach (var ni in EnumerateTargetAdaptersNative())
+                {
+                    ApplyAdapterDnsServersNative(ni.Name, ipv4Dhcp: false, ipv4Servers: new[] { "127.0.0.1" }, ipv6Dhcp: false, ipv6Servers: new[] { "::1" });
+                    count++;
+                }
+                NativeDnsFlush.Flush();
+                LogService.Info($"Configured {count} physical/active adapter(s) to 127.0.0.1 / ::1 natively.");
+                return count > 0;
+            }
+            catch (Exception ex)
+            {
+                LogService.Warn($"SetAdaptersToLocalDnsCrypt failed: {ex.Message}");
+                return false;
+            }
         }
 
         private static bool ApplyWindowsNativeDoH()
         {
-            const string psScript = @"
-$ErrorActionPreference = 'SilentlyContinue'
-$seen = @{}
-$targets = @()
+            try
+            {
+                var dohEntries = new[]
+                {
+                    new AdapterDohEntry { SubKey = @"Doh\8.8.8.8", DohFlags = 1, DohTemplate = "https://dns.google/dns-query" },
+                    new AdapterDohEntry { SubKey = @"Doh\9.9.9.9", DohFlags = 1, DohTemplate = "https://dns.quad9.net/dns-query" },
+                    new AdapterDohEntry { SubKey = @"Doh6\2001:4860:4860::8888", DohFlags = 1, DohTemplate = "https://dns.google/dns-query" },
+                    new AdapterDohEntry { SubKey = @"Doh6\2620:fe::9", DohFlags = 1, DohTemplate = "https://dns.quad9.net/dns-query" }
+                };
 
-$phys = Get-NetAdapter -Physical | Where-Object {
-    $_.InterfaceDescription -notlike '*Bluetooth*' -and
-    $_.Name -notlike '*Bluetooth*'
-}
-foreach ($a in $phys) {
-    if (-not $seen.ContainsKey($a.InterfaceIndex)) { $seen[$a.InterfaceIndex] = $true; $targets += $a }
-}
-
-$active = Get-NetAdapter | Where-Object {
-    $_.Status -eq 'Up' -and
-    $_.InterfaceDescription -notlike '*Virtual*' -and
-    $_.InterfaceDescription -notlike '*Hyper-V*' -and
-    $_.InterfaceDescription -notlike '*WSL*' -and
-    $_.Name -notlike '*vEthernet*' -and
-    $_.InterfaceDescription -notlike '*TAP*' -and
-    $_.InterfaceDescription -notlike '*TUN*' -and
-    $_.InterfaceDescription -notlike '*VPN*' -and
-    $_.InterfaceDescription -notlike '*Tailscale*' -and
-    $_.InterfaceDescription -notlike '*Bluetooth*'
-}
-foreach ($a in $active) {
-    if (-not $seen.ContainsKey($a.InterfaceIndex)) { $seen[$a.InterfaceIndex] = $true; $targets += $a }
-}
-
-foreach ($adapter in $targets) {
-    $adapterGuid = $adapter.InterfaceGuid
-    Set-DnsClientServerAddress -InterfaceIndex $adapter.InterfaceIndex -ServerAddresses @('8.8.8.8', '9.9.9.9', '2001:4860:4860::8888', '2620:fe::9')
-
-    $dohPath = 'HKLM:\System\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters\' + $adapterGuid + '\DohInterfaceSettings'
-    try {
-        if (Test-Path $dohPath) {
-            Remove-Item -Path $dohPath -Recurse -Force -ErrorAction SilentlyContinue
-        }
-
-        $entries = @(
-            @{ Sub = 'Doh\8.8.8.8'; Template = 'https://dns.google/dns-query' },
-            @{ Sub = 'Doh\9.9.9.9'; Template = 'https://dns.quad9.net/dns-query' },
-            @{ Sub = 'Doh6\2001:4860:4860::8888'; Template = 'https://dns.google/dns-query' },
-            @{ Sub = 'Doh6\2620:fe::9'; Template = 'https://dns.quad9.net/dns-query' }
-        )
-
-        foreach ($entry in $entries) {
-            $p = Join-Path $dohPath $entry.Sub
-            New-Item -Path $p -Force | Out-Null
-            New-ItemProperty -Path $p -Name 'DohFlags' -Value 1 -PropertyType Qword -Force | Out-Null
-            New-ItemProperty -Path $p -Name 'DohTemplate' -Value $entry.Template -PropertyType String -Force | Out-Null
-        }
-    } catch {}
-}
-
-Clear-DnsClientCache
-ipconfig /flushdns | Out-Null
-";
-            var res = CommandRunner.RunPowerShell(psScript, 45000);
-            LogService.Info($"Configured Windows Native DoH on physical & active adapters (exit code {res.ExitCode}).");
-            return res.ExitCode == 0;
+                int count = 0;
+                foreach (var ni in EnumerateTargetAdaptersNative())
+                {
+                    ApplyAdapterDnsServersNative(
+                        ni.Name,
+                        ipv4Dhcp: false,
+                        ipv4Servers: new[] { "8.8.8.8", "9.9.9.9" },
+                        ipv6Dhcp: false,
+                        ipv6Servers: new[] { "2001:4860:4860::8888", "2620:fe::9" });
+                    WriteDohEntriesToRegistry(ni.Id, dohEntries);
+                    count++;
+                }
+                NativeDnsFlush.Flush();
+                LogService.Info($"Configured Windows Native DoH on {count} physical/active adapter(s) natively.");
+                return count > 0;
+            }
+            catch (Exception ex)
+            {
+                LogService.Warn($"ApplyWindowsNativeDoH failed: {ex.Message}");
+                return false;
+            }
         }
 
         /// <summary>
@@ -973,192 +1015,6 @@ ipconfig /flushdns | Out-Null
             ms.WriteByte(0x00);
             ms.Write(new byte[] { 0x00, 0x01, 0x00, 0x01 });
             return ms.ToArray();
-        }
-    }
-
-    internal static class ServiceControlHelper
-    {
-        private const uint SC_MANAGER_CONNECT = 0x0001;
-        private const uint SERVICE_QUERY_STATUS = 0x0004;
-        private const uint SERVICE_STOP = 0x0020;
-        private const uint DELETE = 0x00010000;
-        private const uint SERVICE_CONTROL_STOP = 0x00000001;
-        private const uint SERVICE_RUNNING = 0x00000004;
-        private const int ERROR_SERVICE_DOES_NOT_EXIST = 1060;
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct SERVICE_STATUS
-        {
-            public uint dwServiceType;
-            public uint dwCurrentState;
-            public uint dwControlsAccepted;
-            public uint dwWin32ExitCode;
-            public uint dwServiceSpecificExitCode;
-            public uint dwCheckPoint;
-            public uint dwWaitHint;
-        }
-
-        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-        private static extern IntPtr OpenSCManagerW(string? lpMachineName, string? lpDatabaseName, uint dwDesiredAccess);
-
-        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-        private static extern IntPtr OpenServiceW(IntPtr hSCManager, string lpServiceName, uint dwDesiredAccess);
-
-        [DllImport("advapi32.dll", SetLastError = true)]
-        private static extern bool QueryServiceStatus(IntPtr hService, out SERVICE_STATUS lpServiceStatus);
-
-        [DllImport("advapi32.dll", SetLastError = true)]
-        private static extern bool ControlService(IntPtr hService, uint dwControl, out SERVICE_STATUS lpServiceStatus);
-
-        [DllImport("advapi32.dll", SetLastError = true)]
-        private static extern bool DeleteService(IntPtr hService);
-
-        [DllImport("advapi32.dll", SetLastError = true)]
-        private static extern bool CloseServiceHandle(IntPtr hSCObject);
-
-        private static readonly Regex LocalizedStateCodeRegex =
-            new(@"(?m)^\s*[^\r\n:]+:\s*(\d+)\s+[A-Z_]+", RegexOptions.Compiled);
-
-        public static ComponentState QueryServiceState(string serviceName)
-        {
-            IntPtr scm = IntPtr.Zero;
-            IntPtr svc = IntPtr.Zero;
-            try
-            {
-                scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
-                if (scm != IntPtr.Zero)
-                {
-                    svc = OpenServiceW(scm, serviceName, SERVICE_QUERY_STATUS);
-                    if (svc == IntPtr.Zero)
-                    {
-                        int err = Marshal.GetLastWin32Error();
-                        if (err == ERROR_SERVICE_DOES_NOT_EXIST)
-                        {
-                            return ComponentState.NotInstalled;
-                        }
-                    }
-                    else if (QueryServiceStatus(svc, out var status))
-                    {
-                        return status.dwCurrentState == SERVICE_RUNNING
-                            ? ComponentState.Running
-                            : ComponentState.Stopped;
-                    }
-                }
-            }
-            catch { }
-            finally
-            {
-                if (svc != IntPtr.Zero) CloseServiceHandle(svc);
-                if (scm != IntPtr.Zero) CloseServiceHandle(scm);
-            }
-
-            var res = CommandRunner.RunArgs("sc.exe", new[] { "query", serviceName }, 8000);
-            if (res.ExitCode == ERROR_SERVICE_DOES_NOT_EXIST || res.CombinedOutput.Contains("1060"))
-            {
-                return ComponentState.NotInstalled;
-            }
-            if (res.ExitCode != 0 && string.IsNullOrWhiteSpace(res.StdOut))
-            {
-                return ComponentState.NotInstalled;
-            }
-            if (res.StdOut.Contains("RUNNING", StringComparison.OrdinalIgnoreCase))
-            {
-                return ComponentState.Running;
-            }
-
-            foreach (Match m in LocalizedStateCodeRegex.Matches(res.StdOut))
-            {
-                if (m.Groups[0].Value.Contains("STOPPED", StringComparison.OrdinalIgnoreCase) ||
-                    m.Groups[0].Value.Contains("PENDING", StringComparison.OrdinalIgnoreCase) ||
-                    m.Groups[0].Value.Contains("PAUSED", StringComparison.OrdinalIgnoreCase))
-                {
-                    return ComponentState.Stopped;
-                }
-            }
-
-            return ComponentState.Stopped;
-        }
-
-        public static void StopService(string serviceName, int waitMs = 8000)
-        {
-            var state = QueryServiceState(serviceName);
-            if (state == ComponentState.NotInstalled || state == ComponentState.Stopped) return;
-
-            bool sentStop = false;
-            IntPtr scm = IntPtr.Zero;
-            IntPtr svc = IntPtr.Zero;
-            try
-            {
-                scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
-                if (scm != IntPtr.Zero)
-                {
-                    svc = OpenServiceW(scm, serviceName, SERVICE_STOP | SERVICE_QUERY_STATUS);
-                    if (svc != IntPtr.Zero)
-                    {
-                        sentStop = ControlService(svc, SERVICE_CONTROL_STOP, out _);
-                    }
-                }
-            }
-            catch { }
-            finally
-            {
-                if (svc != IntPtr.Zero) CloseServiceHandle(svc);
-                if (scm != IntPtr.Zero) CloseServiceHandle(scm);
-            }
-
-            if (!sentStop)
-            {
-                CommandRunner.RunArgs("sc.exe", new[] { "stop", serviceName }, 15000);
-            }
-
-            var sw = Stopwatch.StartNew();
-            while (sw.ElapsedMilliseconds < waitMs)
-            {
-                if (QueryServiceState(serviceName) != ComponentState.Running) break;
-                Thread.Sleep(200);
-            }
-        }
-
-        public static void StopAndDeleteService(string serviceName, int waitDeleteMs = 8000)
-        {
-            var state = QueryServiceState(serviceName);
-            if (state == ComponentState.NotInstalled) return;
-
-            StopService(serviceName);
-
-            bool deletedNative = false;
-            IntPtr scm = IntPtr.Zero;
-            IntPtr svc = IntPtr.Zero;
-            try
-            {
-                scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
-                if (scm != IntPtr.Zero)
-                {
-                    svc = OpenServiceW(scm, serviceName, DELETE);
-                    if (svc != IntPtr.Zero)
-                    {
-                        deletedNative = DeleteService(svc);
-                    }
-                }
-            }
-            catch { }
-            finally
-            {
-                if (svc != IntPtr.Zero) CloseServiceHandle(svc);
-                if (scm != IntPtr.Zero) CloseServiceHandle(scm);
-            }
-
-            if (!deletedNative)
-            {
-                CommandRunner.RunArgs("sc.exe", new[] { "delete", serviceName }, 15000);
-            }
-
-            var sw = Stopwatch.StartNew();
-            while (sw.ElapsedMilliseconds < waitDeleteMs)
-            {
-                if (QueryServiceState(serviceName) == ComponentState.NotInstalled) break;
-                Thread.Sleep(200);
-            }
         }
     }
 }

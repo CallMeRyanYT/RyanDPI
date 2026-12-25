@@ -376,19 +376,11 @@ namespace RyanDPI.Services
         public static async Task<RussiaStrategyScanReport> RunAutoStrategyScannerAsync(
             RyanDpiSettings settings,
             IProgress<string>? progress = null,
-            CancellationToken ct = default,
-            ConflictKillerService? conflictKiller = null)
+            CancellationToken ct = default)
         {
-            // If Killer Mode is ON, automatically run 3-stage conflict sweep before scanning!
-            if (settings.KillerModeEnabled && conflictKiller != null)
-            {
-                progress?.Report("Killer Mode: clearing conflicting DPI/VPN tools before RU strategy scan...");
-                await conflictKiller.SweepConflictsAsync(settings, ct: ct);
-            }
-
-            // Guard 1: Never run or count a test valid while external DPI (zapret/GoodbyeDPI/winws) is running!
+            // Strictly read-only conflict check: warn user to close external DPI tools manually before scanning
             var conflict = ExternalDpiConflictService.DetectConflicts();
-            if (conflict.HasConflicts)
+            if (conflict.HasExternalDpiConflicts)
             {
                 return new RussiaStrategyScanReport
                 {
@@ -477,12 +469,12 @@ namespace RyanDPI.Services
             }
             else if (engineWasRunning)
             {
-                // Restore previously running services if no strategy won
+                // Restore previously running RyanPrivacy services natively if no strategy won
                 await Task.Run(() =>
                 {
-                    CommandRunner.RunArgs("sc.exe", new[] { "start", RyanDpiEngineService.EngineServiceName }, 12000);
+                    ServiceControlHelper.StartService(RyanDpiEngineService.EngineServiceName, 12000);
                     if (routerWasRunning)
-                        CommandRunner.RunArgs("sc.exe", new[] { "start", RyanDpiEngineService.RouterServiceName }, 12000);
+                        ServiceControlHelper.StartService(RyanDpiEngineService.RouterServiceName, 12000);
                 });
             }
 

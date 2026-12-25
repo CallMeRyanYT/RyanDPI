@@ -8,9 +8,15 @@ import com.ryandpi.android.engine.DohProvider
 import com.ryandpi.android.engine.RegionPreset
 import com.ryandpi.android.engine.RyanDpiSettings
 import com.ryandpi.android.engine.RyanDpiSocksGateway
+import com.ryandpi.android.network.DpiStrategyScanner
 import com.ryandpi.android.network.SelfTestEngine
 import com.ryandpi.android.network.UpdateChecker
 import com.ryandpi.android.ui.StringsRepository
+import com.ryandpi.android.vpn.AmneziaWgParams
+import com.ryandpi.android.vpn.AmneziaWgUdpObfuscatorProxy
+import com.ryandpi.android.vpn.VpnConfigParser
+import com.ryandpi.android.vpn.VpnProtocolType
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -409,6 +415,148 @@ class RyanDpiAndroidTests {
         val dismissed = UpdateChecker.parseReleaseJson(sampleJson, "2.4.0", dismissedVersion = "3.0.0")
         assertTrue(dismissed.success)
         assertFalse("Dismissed version 3.0.0 must not re-prompt", dismissed.updateAvailable)
+
+        // New unified naming convention RyanPrivacy-vX.Y.Z-android.apk
+        val unifiedJson = """
+        {
+          "tag_name": "v4.4.0",
+          "name": "RyanPrivacy v4.4.0",
+          "draft": false,
+          "prerelease": false,
+          "assets": [
+            {
+              "name": "RyanPrivacy-v4.4.0-android.apk",
+              "size": 34000000,
+              "browser_download_url": "https://github.com/CallMeRyanYT/RyanDPI/releases/download/v4.4.0/RyanPrivacy-v4.4.0-android.apk"
+            }
+          ]
+        }
+        """.trimIndent()
+        val unifiedNew = UpdateChecker.parseReleaseJson(unifiedJson, "4.1.1")
+        assertTrue(unifiedNew.success)
+        assertTrue(unifiedNew.updateAvailable)
+        assertEquals("4.4.0", unifiedNew.latestVersion)
+        assertEquals("RyanPrivacy-v4.4.0-android.apk", unifiedNew.assetName)
+
+        val unifiedSame = UpdateChecker.parseReleaseJson(unifiedJson, "4.4.0")
+        assertTrue(unifiedSame.success)
+        assertFalse("Installed 4.4.0 must NEVER re-prompt on v4.4.0!", unifiedSame.updateAvailable)
+
+        // Desktop-only release with zero APK assets -> graceful no-update (never an error loop!)
+        val noApkJson = """{"tag_name":"v4.3.0","draft":false,"prerelease":false,"assets":[{"name":"RyanPrivacy-Setup-Windows-4.3.0.exe","browser_download_url":"https://github.com/CallMeRyanYT/RyanDPI/releases/download/v4.3.0/RyanPrivacy-Setup-Windows-4.3.0.exe"}]}"""
+        val noApkRes = UpdateChecker.parseReleaseJson(noApkJson, "4.1.1")
+        assertTrue(noApkRes.success)
+        assertFalse(noApkRes.updateAvailable)
+    }
+
+    @Test
+    fun androidVpnParserSupportsWireGuardAmneziaWgVlessAndHysteria2() {
+        // 1. Standard WireGuard .conf -> enforces MTU=1280 & PersistentKeepalive=25 defaults + dual-stack
+        val wgConf = """
+            [Interface]
+            PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+            Address = 10.2.0.2/32, 2a07:b944::2:2/128
+            DNS = 10.2.0.1
+
+            [Peer]
+            # NL-FREE#16
+            PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+            AllowedIPs = 0.0.0.0/0, ::/0
+            Endpoint = 89.39.107.185:51820
+        """.trimIndent()
+
+        val wgParsed = VpnConfigParser.parseAny(wgConf, "nl_test.conf").getOrThrow()
+        assertEquals(VpnProtocolType.WIREGUARD, wgParsed.protocol)
+        assertEquals("NL", wgParsed.countryCode)
+        assertTrue(wgParsed.hasDualStack)
+        assertEquals(1280, wgParsed.wireGuard!!.mtu)
+        assertEquals(25, wgParsed.wireGuard!!.persistentKeepalive)
+
+        val wgJson = JSONObject(VpnConfigParser.buildSingBoxSocksConfigJson(wgParsed, 1089))
+        val ep0 = wgJson.getJSONArray("endpoints").getJSONObject(0)
+        assertEquals("wireguard", ep0.getString("type"))
+        assertEquals(1280, ep0.getInt("mtu"))
+        assertEquals(25, ep0.getJSONArray("peers").getJSONObject(0).getInt("persistent_keepalive_interval"))
+
+        // 2. AmneziaWG .conf -> parses Jc/Jmin/Jmax/S1/S2/H1-H4 & routes peer through local UDP obfuscator
+        val awgConf = """
+            [Interface]
+            PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+            Address = 10.8.1.2/32
+            DNS = 1.1.1.1
+            Jc = 4
+            Jmin = 40
+            Jmax = 80
+            S1 = 24
+            S2 = 36
+            H1 = 123456789
+            H2 = 223456789
+            H3 = 323456789
+            H4 = 423456789
+
+            [Peer]
+            # DE-AWG-RU
+            PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+            AllowedIPs = 0.0.0.0/0
+            Endpoint = 198.51.100.10:51820
+        """.trimIndent()
+        val awgParsed = VpnConfigParser.parseAny(awgConf, "de_awg.conf").getOrThrow()
+        assertEquals(VpnProtocolType.AMNEZIA_WG, awgParsed.protocol)
+        assertEquals("DE", awgParsed.countryCode)
+        assertTrue(awgParsed.wireGuard!!.amneziaWg.isEnabled)
+        assertEquals(4, awgParsed.wireGuard!!.amneziaWg.jc)
+        assertEquals(123456789L, awgParsed.wireGuard!!.amneziaWg.h1)
+
+        val awgJson = JSONObject(VpnConfigParser.buildSingBoxSocksConfigJson(awgParsed, 1089, awgLocalRelayPort = 41234))
+        val awgPeer = awgJson.getJSONArray("endpoints").getJSONObject(0).getJSONArray("peers").getJSONObject(0)
+        assertEquals("127.0.0.1", awgPeer.getString("address"))
+        assertEquals(41234, awgPeer.getInt("port"))
+
+        // 3. AmneziaWG wire packet outbound/inbound round-trip
+        val awgParams = awgParsed.wireGuard!!.amneziaWg
+        val wgInit = ByteArray(148) { (it and 0xFF).toByte() }
+        AmneziaWgUdpObfuscatorProxy.writeUInt32LE(wgInit, 0, 1L)
+        val (junk, obf) = AmneziaWgUdpObfuscatorProxy.transformOutboundPacket(wgInit, awgParams)
+        assertEquals(4, junk.size)
+        assertTrue(junk.all { it.size in 40..80 })
+        assertEquals(148 + 24, obf.size)
+        assertEquals(123456789L, AmneziaWgUdpObfuscatorProxy.readUInt32LE(obf, 24))
+        val restored = AmneziaWgUdpObfuscatorProxy.tryTransformInboundPacket(obf, obf.size, awgParams)
+        assertNotNull(restored)
+        assertTrue(wgInit.contentEquals(restored!!))
+        assertNull("Random server junk must be dropped cleanly", AmneziaWgUdpObfuscatorProxy.tryTransformInboundPacket(ByteArray(50), 50, awgParams))
+
+        // 4. VLESS + Reality URI -> verified sing-box outbound JSON
+        val vlessUri = "vless://11111111-2222-3333-4444-555555555555@nl.example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.google.com&fp=chrome&pbk=PUBKEY123&sid=a1b2&type=tcp#NL-Reality"
+        val vlessParsed = VpnConfigParser.parseAny(vlessUri).getOrThrow()
+        assertEquals(VpnProtocolType.VLESS_REALITY, vlessParsed.protocol)
+        assertEquals("NL", vlessParsed.countryCode)
+        val vlessJson = JSONObject(VpnConfigParser.buildSingBoxSocksConfigJson(vlessParsed, 1089))
+        val vlessOut = vlessJson.getJSONArray("outbounds").getJSONObject(0)
+        assertEquals("vless", vlessOut.getString("type"))
+        assertTrue(vlessOut.getJSONObject("tls").getJSONObject("reality").getBoolean("enabled"))
+
+        // 5. Hysteria2 URI -> verified sing-box outbound JSON
+        val hy2Uri = "hy2://MySecretPass@de.example.org:8443?sni=cdn.example.org&obfs=salamander&obfs-password=obfpass&insecure=1#DE-Hy2"
+        val hy2Parsed = VpnConfigParser.parseAny(hy2Uri).getOrThrow()
+        assertEquals(VpnProtocolType.HYSTERIA2, hy2Parsed.protocol)
+        assertEquals("DE", hy2Parsed.countryCode)
+        val hy2Json = JSONObject(VpnConfigParser.buildSingBoxSocksConfigJson(hy2Parsed, 1089))
+        val hy2Out = hy2Json.getJSONArray("outbounds").getJSONObject(0)
+        assertEquals("hysteria2", hy2Out.getString("type"))
+        assertEquals("salamander", hy2Out.getJSONObject("obfs").getString("type"))
+    }
+
+    @Test
+    fun dpiStrategyScannerMatrixCoversTurkeyRussiaAndGlobal() {
+        val ruMatrix = DpiStrategyScanner.getStrategyMatrix(RegionPreset.RUSSIA)
+        val trMatrix = DpiStrategyScanner.getStrategyMatrix(RegionPreset.TURKEY)
+        val glMatrix = DpiStrategyScanner.getStrategyMatrix(RegionPreset.GLOBAL_UNIVERSAL)
+        assertTrue(ruMatrix.size >= 6)
+        assertTrue(trMatrix.size >= 4)
+        assertTrue(glMatrix.size >= 4)
+        assertTrue(ruMatrix.any { it.args.contains("googlevideo.com") })
+        assertTrue(trMatrix.first().args.contains("--tlsrec 1+s"))
     }
 
     @Test

@@ -237,43 +237,6 @@
                         </StackPanel>
                     </Grid>
 
-                    <!-- Compact Killer Mode Quick-Toggle Pill & Live Badge -->
-                    <Border Background="{DynamicResource BgCardAltBrush}"
-                            BorderBrush="{DynamicResource BorderSubtleBrush}"
-                            BorderThickness="1"
-                            CornerRadius="9"
-                            Padding="10,6"
-                            Margin="0,10,0,0">
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <Button x:Name="BtnKillerBadgeVpn"
-                                    Grid.Column="0"
-                                    Content="Killer Mode: OFF"
-                                    Style="{StaticResource SecondaryButtonStyle}"
-                                    HorizontalContentAlignment="Left"
-                                    Height="26" Padding="8,0" FontSize="11"
-                                    Margin="0,0,8,0"
-                                    ToolTip="Click to view neutralized conflicting DPI/VPN tools"
-                                    Click="BtnKillerBadgeVpn_Click"/>
-                            <Button x:Name="BtnKillerRestoreVpn"
-                                    Grid.Column="1"
-                                    Content="Restore"
-                                    Style="{StaticResource SecondaryButtonStyle}"
-                                    Height="26" Padding="8,0" FontSize="10.5"
-                                    Margin="0,0,8,0"
-                                    Visibility="Collapsed"
-                                    Click="BtnKillerRestoreVpn_Click"/>
-                            <CheckBox x:Name="ChkKillerModeVpn"
-                                      Grid.Column="2"
-                                      Style="{StaticResource ToggleSwitchStyle}"
-                                      VerticalAlignment="Center"
-                                      Click="ChkKillerModeVpn_Click"/>
-                        </Grid>
-                    </Border>
                 </StackPanel>
             </Border>
 

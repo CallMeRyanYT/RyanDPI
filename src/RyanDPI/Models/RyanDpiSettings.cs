@@ -23,12 +23,6 @@ namespace RyanDPI.Models
         ByeDpi       // User-space ciadpi.exe + ProxiFyre engine
     }
 
-    public enum KillerModeBehavior
-    {
-        PauseAndAutoRestore, // Default: snapshot stopped tools and auto-restore on Disconnect/Stop/Exit/Crash Recovery
-        HardKillKeepDead     // Keep stopped tools dead on exit (manual Restore button still available)
-    }
-
     public enum DnsProtectionMode
     {
         EncryptedDnsProxy, // dnscrypt-proxy (127.0.0.1 / ::1) - works on Win 10 & 11
@@ -135,14 +129,8 @@ namespace RyanDPI.Models
         public string DismissedUpdateVersion { get; set; } = string.Empty;
         public List<string> ExcludedApps { get; set; } = new();
 
-        // Killer Mode (Conflicting DPI & VPN Terminator) settings
-        public bool KillerModeEnabled { get; set; } = false;
-        public KillerModeBehavior KillerModeBehavior { get; set; } = KillerModeBehavior.PauseAndAutoRestore;
-        public bool KillerModeKillDpi { get; set; } = true;
-        public bool KillerModeKillVpnProxy { get; set; } = true;
-        public bool KillerModeIncludeMeshVpns { get; set; } = false;
-        public bool KillerModeCleanStaleSystemProxy { get; set; } = true;
-        public List<string> KillerModeWhitelist { get; set; } = new();
+        // Explicit opt-in for Windows service AUTO_START (default OFF -> DEMAND_START so services never linger unexpectedly)
+        public bool StartWithWindows { get; set; } = false;
 
         public static string RyanPrivacyDataDirectory =>
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "RyanPrivacy");
@@ -283,7 +271,6 @@ namespace RyanDPI.Models
                     if (loaded != null)
                     {
                         loaded.ExcludedApps ??= new List<string>();
-                        loaded.KillerModeWhitelist ??= new List<string>();
                         loaded.Language = Services.LocalizationService.NormalizeLanguage(loaded.Language);
                         loaded.CustomSocksEndpoint ??= string.Empty;
                         loaded.CustomSocksUsername ??= string.Empty;

@@ -7,6 +7,7 @@ runtime-profiles/
 
 # Downloaded official runtime binaries (fetched & SHA-256 verified via setup_deps.ps1)
 src/RyanDPI/Resources/singbox/sing-box.exe
+android/app/src/main/jniLibs/**/libsingbox.so
 
 # Build outputs
 **/bin/

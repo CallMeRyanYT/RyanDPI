@@ -776,10 +776,11 @@ namespace RyanPrivacy.Tests
                 ownWinWsEngineRunning: false);
 
             Assert.True(foreignReport.HasConflicts);
+            Assert.True(foreignReport.HasExternalDpiConflicts);
             Assert.Contains("zapret", foreignReport.SummaryTools, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("winws.exe", foreignReport.SummaryTools, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("400+ ms", foreignReport.BannerMessage);
-            Assert.Contains("invalidates diagnostics", foreignReport.BannerMessage);
+            Assert.Contains("Close it manually", foreignReport.BannerMessage);
+            Assert.Contains("accurate diagnostics", foreignReport.BannerMessage);
 
             // 2. RyanPrivacy's OWN staged winws.exe + own WinDivert -> ZERO false positive!
             var ownReport = ExternalDpiConflictService.ClassifyConflicts(
@@ -836,238 +837,82 @@ namespace RyanPrivacy.Tests
             Assert.DoesNotContain("-a 1", trArgs);
         }
 
-        // ==================== KILLER MODE (CONFLICT TERMINATOR) TESTS ====================
+        // ==================== READ-ONLY CONFLICT NOTICE, ORPHANED SERVICE & WINDIVERT SAFETY TESTS ====================
 
         [Fact]
-        public void KillerMode_SelfProtection_NeverFlagsOwnBinariesPidsOrServices_AndCatchesForeignConflicts()
+        public void ReadOnlyConflictNotice_DetectsForeignDpiAndVpnWithoutTouchingOwnBinaries()
         {
-            var settings = new RyanDpiSettings
-            {
-                KillerModeEnabled = true,
-                KillerModeKillDpi = true,
-                KillerModeKillVpnProxy = true,
-                KillerModeIncludeMeshVpns = false
-            };
+            const string ownEngine = @"C:\Program Files\RyanDPI\engine";
 
-            var self = new KillerSelfContext
-            {
-                OwnPid = 1000,
-                ProtectedPids = new HashSet<int> { 1000, 1001, 1002 },
-                ProtectedDirectories = new List<string>
+            var report = ExternalDpiConflictService.ClassifyConflicts(
+                new[]
                 {
-                    @"C:\Program Files\RyanDPI",
-                    @"C:\Program Files\RyanPrivacy",
-                    @"C:\ProgramData\RyanDPI",
-                    @"C:\RyanPrivacy",
-                    @"C:\Users\KDFX Modes\AppData\Roaming\RyanPrivacy"
+                    new RunningProcessSnapshot { Pid = 101, ProcessName = "winws", ExecutablePath = @"C:\Program Files\RyanDPI\engine\winws\winws.exe" },
+                    new RunningProcessSnapshot { Pid = 202, ProcessName = "sing-box", ExecutablePath = @"C:\Program Files\RyanDPI\engine\singbox\sing-box.exe" },
+                    new RunningProcessSnapshot { Pid = 303, ProcessName = "warp-svc", ExecutablePath = @"C:\Program Files\Cloudflare\Cloudflare WARP\warp-svc.exe" },
+                    new RunningProcessSnapshot { Pid = 404, ProcessName = "goodbyedpi", ExecutablePath = @"C:\GoodbyeDPI\goodbyedpi.exe" }
                 },
-                OwnWinWsEngineRunning = true
-            };
+                new[]
+                {
+                    new ServiceSnapshot { ServiceName = "RyanDpiEngine", State = ComponentState.Running },
+                    new ServiceSnapshot { ServiceName = "RyanPrivacyVpn", State = ComponentState.Running },
+                    new ServiceSnapshot { ServiceName = "CloudflareWARP", State = ComponentState.Running }
+                },
+                ownEngine,
+                ownWinWsEngineRunning: true);
 
-            // 1. ZERO SELF-KILL: own processes & child trees & own install dirs MUST ALL return ConflictCategory.None!
-            Assert.Equal(ConflictCategory.None, ConflictKillerService.ClassifyProcessCandidate(
-                new KillerProcessCandidate { Pid = 1000, ProcessName = "RyanPrivacy", ExecutablePath = @"C:\RyanPrivacy\RyanPrivacy.exe" }, settings, self));
-            Assert.Equal(ConflictCategory.None, ConflictKillerService.ClassifyProcessCandidate(
-                new KillerProcessCandidate { Pid = 2001, ParentPid = 1000, ProcessName = "sing-box", ExecutablePath = @"C:\RyanPrivacy\res\singbox\sing-box.exe" }, settings, self));
-            Assert.Equal(ConflictCategory.None, ConflictKillerService.ClassifyProcessCandidate(
-                new KillerProcessCandidate { Pid = 2002, ProcessName = "sing-box", ExecutablePath = @"C:\RyanPrivacy\res\singbox\sing-box.exe" }, settings, self));
-            Assert.Equal(ConflictCategory.None, ConflictKillerService.ClassifyProcessCandidate(
-                new KillerProcessCandidate { Pid = 2003, ProcessName = "ciadpi", ExecutablePath = @"C:\Program Files\RyanDPI\engine\byedpi\ciadpi.exe" }, settings, self));
-            Assert.Equal(ConflictCategory.None, ConflictKillerService.ClassifyProcessCandidate(
-                new KillerProcessCandidate { Pid = 2004, ProcessName = "winws", ExecutablePath = @"C:\Program Files\RyanDPI\engine\winws\winws.exe" }, settings, self));
-
-            // Own services MUST NEVER be flagged!
-            Assert.Equal(ConflictCategory.None, ConflictKillerService.ClassifyServiceCandidate(
-                new KillerServiceCandidate { ServiceName = "RyanDpiEngine", State = ComponentState.Running, BinaryPath = @"C:\Program Files\RyanDPI\engine\byedpi\ciadpi.exe" }, settings, self));
-            Assert.Equal(ConflictCategory.None, ConflictKillerService.ClassifyServiceCandidate(
-                new KillerServiceCandidate { ServiceName = "ProxiFyreService", State = ComponentState.Running, BinaryPath = @"C:\Program Files\RyanDPI\engine\proxifyre\ProxiFyre.exe" }, settings, self));
-            Assert.Equal(ConflictCategory.None, ConflictKillerService.ClassifyServiceCandidate(
-                new KillerServiceCandidate { ServiceName = "ProxiFyreService", State = ComponentState.Running, BinaryPath = @"C:\ProgramData\RyanDPI\proxifyre\ProxiFyre.exe" }, settings, self));
-            Assert.Equal(ConflictCategory.None, ConflictKillerService.ClassifyServiceCandidate(
-                new KillerServiceCandidate { ServiceName = "RyanPrivacyVpn", State = ComponentState.Running, BinaryPath = @"C:\RyanPrivacy\RyanPrivacy.exe --service-vpn" }, settings, self));
-            Assert.Equal(ConflictCategory.None, ConflictKillerService.ClassifyServiceCandidate(
-                new KillerServiceCandidate { ServiceName = "dnscrypt-proxy", State = ComponentState.Running, BinaryPath = @"C:\Program Files\RyanDPI\engine\dnscrypt\dnscrypt-proxy.exe" }, settings, self));
-            // WinDivert MUST NOT be flagged while our own WinWS engine is running!
-            Assert.Equal(ConflictCategory.None, ConflictKillerService.ClassifyServiceCandidate(
-                new KillerServiceCandidate { ServiceName = "WinDivert", State = ComponentState.Running }, settings, self));
-
-            // 2. FOREIGN conflicts OUTSIDE RyanPrivacy dirs MUST be accurately classified!
-            Assert.Equal(ConflictCategory.DpiBypass, ConflictKillerService.ClassifyProcessCandidate(
-                new KillerProcessCandidate { Pid = 9001, ProcessName = "winws", ExecutablePath = @"C:\zapret\bin\winws.exe" }, settings, self));
-            Assert.Equal(ConflictCategory.DpiBypass, ConflictKillerService.ClassifyProcessCandidate(
-                new KillerProcessCandidate { Pid = 9002, ProcessName = "goodbyedpi", ExecutablePath = @"C:\GoodbyeDPI\goodbyedpi.exe" }, settings, self));
-            Assert.Equal(ConflictCategory.VpnOrProxy, ConflictKillerService.ClassifyProcessCandidate(
-                new KillerProcessCandidate { Pid = 9003, ProcessName = "sing-box", ExecutablePath = @"C:\Tools\NekoBox\sing-box.exe" }, settings, self));
-            Assert.Equal(ConflictCategory.VpnOrProxy, ConflictKillerService.ClassifyProcessCandidate(
-                new KillerProcessCandidate { Pid = 9004, ProcessName = "v2rayN", ExecutablePath = @"C:\Tools\v2rayN\v2rayN.exe" }, settings, self));
-            Assert.Equal(ConflictCategory.VpnOrProxy, ConflictKillerService.ClassifyProcessCandidate(
-                new KillerProcessCandidate { Pid = 9005, ProcessName = "warp-svc", ExecutablePath = @"C:\Program Files\Cloudflare\Cloudflare WARP\warp-svc.exe" }, settings, self));
-
-            Assert.Equal(ConflictCategory.DpiBypass, ConflictKillerService.ClassifyServiceCandidate(
-                new KillerServiceCandidate { ServiceName = "zapret", State = ComponentState.Running, BinaryPath = @"C:\zapret\winws.exe" }, settings, self));
-            Assert.Equal(ConflictCategory.DpiBypass, ConflictKillerService.ClassifyServiceCandidate(
-                new KillerServiceCandidate { ServiceName = "ProxiFyreCustom", State = ComponentState.Running, BinaryPath = @"C:\OtherApp\ProxiFyre.exe" }, settings, self));
-            Assert.Equal(ConflictCategory.VpnOrProxy, ConflictKillerService.ClassifyServiceCandidate(
-                new KillerServiceCandidate { ServiceName = "CloudflareWARP", State = ComponentState.Running, BinaryPath = @"C:\Program Files\Cloudflare\warp-svc.exe" }, settings, self));
-            Assert.Equal(ConflictCategory.VpnOrProxy, ConflictKillerService.ClassifyServiceCandidate(
-                new KillerServiceCandidate { ServiceName = "WireGuardTunnel$proton", State = ComponentState.Running, BinaryPath = @"C:\Program Files\WireGuard\wireguard.exe" }, settings, self));
-            Assert.Equal(ConflictCategory.DpiBypass, ConflictKillerService.ClassifyScheduledTask(
-                new KillerTaskCandidate { TaskName = "zapret-autostart", IsEnabled = true, IsRunning = true }, settings));
-            Assert.Equal(ConflictCategory.None, ConflictKillerService.ClassifyScheduledTask(
-                new KillerTaskCandidate { TaskName = "RyanDpiNetworkWatch", IsEnabled = true, IsRunning = true }, settings));
+            Assert.True(report.HasConflicts);
+            Assert.True(report.HasExternalDpiConflicts);
+            Assert.True(report.HasExternalVpnConflicts);
+            Assert.Contains("goodbyedpi.exe", report.SummaryTools, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("warp-svc.exe", report.SummaryTools, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("RyanDpiEngine", report.SummaryTools, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("sing-box.exe", report.SummaryTools, StringComparison.OrdinalIgnoreCase);
         }
 
         [Fact]
-        public void KillerMode_ProtectsVmwareCoreWindowsAndMeshVpnsByDefault_AndRespectsUserWhitelist()
+        public void OrphanedServiceGuard_ExitsCleanlyWhenHostOrWorkerBinaryIsDeletedOrQuarantined()
         {
-            var settings = new RyanDpiSettings
+            var tmpHost = Path.Combine(Path.GetTempPath(), $"rp_host_{Guid.NewGuid():N}.exe");
+            var tmpWorker = Path.Combine(Path.GetTempPath(), $"rp_winws_{Guid.NewGuid():N}.exe");
+            try
             {
-                KillerModeEnabled = true,
-                KillerModeKillDpi = true,
-                KillerModeKillVpnProxy = true,
-                KillerModeIncludeMeshVpns = false, // Default OFF!
-                KillerModeWhitelist = new List<string> { "ProtonVPNService", "hiddify.exe" }
-            };
-            var self = new KillerSelfContext { OwnPid = 1000, ProtectedDirectories = new List<string> { @"C:\RyanPrivacy" } };
+                File.WriteAllText(tmpHost, "stub");
+                File.WriteAllText(tmpWorker, "stub");
 
-            // VMware & Core Windows infrastructure MUST NEVER be killed even if Mesh VPNs is turned ON!
-            var allOnSettings = new RyanDpiSettings
-            {
-                KillerModeEnabled = true,
-                KillerModeKillDpi = true,
-                KillerModeKillVpnProxy = true,
-                KillerModeIncludeMeshVpns = true
-            };
-            foreach (var protectedSvc in new[] { "VMware NAT Service", "VMnetDHCP", "VMnet8", "VMTools", "mpssvc", "Dnscache", "NlaSvc", "vmms" })
-            {
-                Assert.Equal(ConflictCategory.None, ConflictKillerService.ClassifyServiceCandidate(
-                    new KillerServiceCandidate { ServiceName = protectedSvc, State = ComponentState.Running }, allOnSettings, self));
+                Assert.False(WindowsServiceHost.ShouldExitBecauseHostBinaryMissing(tmpHost, tmpWorker));
+                Assert.False(WindowsServiceHost.ShouldExitBecauseHostBinaryMissing(tmpHost, null));
+
+                // Simulate AV quarantine removing RyanPrivacy.exe -> MUST immediately signal clean exit!
+                File.Delete(tmpHost);
+                Assert.True(WindowsServiceHost.ShouldExitBecauseHostBinaryMissing(tmpHost, tmpWorker));
+
+                // Recreate host but delete winws.exe -> MUST signal clean exit!
+                File.WriteAllText(tmpHost, "stub");
+                File.Delete(tmpWorker);
+                Assert.True(WindowsServiceHost.ShouldExitBecauseHostBinaryMissing(tmpHost, tmpWorker));
             }
-            foreach (var protectedProc in new[] { "vmnat", "vmnetdhcp", "vmware-vmx", "svchost", "explorer" })
+            finally
             {
-                Assert.Equal(ConflictCategory.None, ConflictKillerService.ClassifyProcessCandidate(
-                    new KillerProcessCandidate { Pid = 5000, ProcessName = protectedProc, ExecutablePath = @"C:\Program Files (x86)\VMware\" + protectedProc + ".exe" }, allOnSettings, self));
+                try { if (File.Exists(tmpHost)) File.Delete(tmpHost); } catch { }
+                try { if (File.Exists(tmpWorker)) File.Delete(tmpWorker); } catch { }
             }
-
-            // Mesh VPNs (Tailscale, ZeroTier, Radmin, Hamachi) MUST be skipped by default!
-            Assert.Equal(ConflictCategory.None, ConflictKillerService.ClassifyServiceCandidate(
-                new KillerServiceCandidate { ServiceName = "Tailscale", State = ComponentState.Running }, settings, self));
-            Assert.Equal(ConflictCategory.None, ConflictKillerService.ClassifyServiceCandidate(
-                new KillerServiceCandidate { ServiceName = "ZeroTierOneService", State = ComponentState.Running }, settings, self));
-            Assert.Equal(ConflictCategory.None, ConflictKillerService.ClassifyProcessCandidate(
-                new KillerProcessCandidate { Pid = 6001, ProcessName = "tailscaled", ExecutablePath = @"C:\Program Files\Tailscale\tailscaled.exe" }, settings, self));
-
-            // When user explicitly opts in, Mesh VPNs ARE classified as MeshVpn!
-            Assert.Equal(ConflictCategory.MeshVpn, ConflictKillerService.ClassifyServiceCandidate(
-                new KillerServiceCandidate { ServiceName = "Tailscale", State = ComponentState.Running }, allOnSettings, self));
-            Assert.Equal(ConflictCategory.MeshVpn, ConflictKillerService.ClassifyProcessCandidate(
-                new KillerProcessCandidate { Pid = 6001, ProcessName = "tailscaled", ExecutablePath = @"C:\Program Files\Tailscale\tailscaled.exe" }, allOnSettings, self));
-
-            // Custom User Whitelist MUST be respected!
-            Assert.Equal(ConflictCategory.None, ConflictKillerService.ClassifyServiceCandidate(
-                new KillerServiceCandidate { ServiceName = "ProtonVPNService", State = ComponentState.Running }, settings, self));
-            Assert.Equal(ConflictCategory.None, ConflictKillerService.ClassifyProcessCandidate(
-                new KillerProcessCandidate { Pid = 6002, ProcessName = "hiddify", ExecutablePath = @"C:\Tools\Hiddify\hiddify.exe" }, settings, self));
         }
 
         [Fact]
-        public void KillerMode_SnapshotSerialization_AndSpacesCyrillicCommandLine_RoundTripCleanly()
+        public void ServiceStartPolicy_DefaultsToDemandStart_AndSafeWinDivertCleanupProtectsForeignOwners()
         {
-            const string exePath = @"C:\Users\KDFX Modes\Запрет Тест\bin\winws.exe";
-            const string cmdLine = "\"C:\\Users\\KDFX Modes\\Запрет Тест\\bin\\winws.exe\" --wf-tcp=80,443 --hostlist=\"C:\\Users\\KDFX Modes\\Запрет Тест\\list-general.txt\"";
+            var defaults = new RyanDpiSettings();
+            Assert.False(defaults.StartWithWindows);
+            Assert.True(defaults.PreserveExistingSecureDns);
+            Assert.Equal(ServiceControlHelper.SERVICE_DEMAND_START, ServiceControlHelper.ComputeDesiredStartType(defaults.StartWithWindows));
+            Assert.Equal(ServiceControlHelper.SERVICE_AUTO_START, ServiceControlHelper.ComputeDesiredStartType(true));
 
-            var snap = new KillerModeSnapshot
-            {
-                Behavior = nameof(KillerModeBehavior.PauseAndAutoRestore),
-                Tasks = new List<SnapshottedScheduledTask>
-                {
-                    new() { TaskName = "zapret-autostart", TaskPath = "\\", WasEnabled = true, WasRunning = true }
-                },
-                Services = new List<SnapshottedService>
-                {
-                    new() { ServiceName = "zapret", DisplayName = "zapret DPI", StartType = "Auto", BinaryPath = exePath, Category = "DpiBypass" }
-                },
-                Processes = new List<SnapshottedProcess>
-                {
-                    new()
-                    {
-                        ProcessName = "winws.exe",
-                        ExecutablePath = exePath,
-                        CommandLine = cmdLine,
-                        WorkingDirectory = @"C:\Users\KDFX Modes\Запрет Тест\bin",
-                        Category = "DpiBypass"
-                    }
-                },
-                WinInetProxy = new SnapshottedWinInetProxy
-                {
-                    Cleared = true,
-                    PreviousProxyEnable = 1,
-                    PreviousProxyServer = "127.0.0.1:10808",
-                    PreviousProxyOverride = "<local>"
-                }
-            };
-
-            var json = ConflictKillerService.SerializeSnapshot(snap);
-            var reloaded = ConflictKillerService.DeserializeSnapshot(json);
-            Assert.NotNull(reloaded);
-            Assert.True(reloaded!.HasAnyRestorableItem);
-            Assert.Equal(exePath, reloaded.Processes[0].ExecutablePath);
-            Assert.Equal(cmdLine, reloaded.Processes[0].CommandLine);
-            Assert.Equal("127.0.0.1:10808", reloaded.WinInetProxy!.PreviousProxyServer);
-
-            // Command-line splitter preserves paths with spaces + Cyrillic cleanly for ArgumentList
-            var tokens = ConflictKillerService.SplitWindowsCommandLine(reloaded.Processes[0].CommandLine);
-            Assert.Equal(3, tokens.Count);
-            Assert.Equal(exePath, tokens[0]);
-            Assert.Equal("--wf-tcp=80,443", tokens[1]);
-            Assert.Equal(@"--hostlist=C:\Users\KDFX Modes\Запрет Тест\list-general.txt", tokens[2]);
-        }
-
-        [Fact]
-        public void KillerMode_WinInetStaleProxyEvaluator_ClearsDeadForeignProxyAndProtectsOwnPort25344()
-        {
-            var protectedPorts = new HashSet<int> { 1080, 1082, 25344 };
-
-            // 1. Dead foreign localhost proxy (e.g. left behind by killed v2rayN / Clash) -> CLEAR!
-            var deadForeign = ConflictKillerService.EvaluateStaleWinInetProxy(
-                proxyEnable: 1,
-                proxyServer: "127.0.0.1:10808",
-                protectedLocalPorts: protectedPorts,
-                isLoopbackPortListening: (_, _) => false);
-            Assert.True(deadForeign.ShouldClear);
-            Assert.Equal(10808, deadForeign.DetectedPort);
-
-            // 2. Dead multi-protocol WinINET proxy string -> CLEAR!
-            var deadMulti = ConflictKillerService.EvaluateStaleWinInetProxy(
-                proxyEnable: 1,
-                proxyServer: "http=127.0.0.1:10809;https=127.0.0.1:10809;socks=127.0.0.1:10808",
-                protectedLocalPorts: protectedPorts,
-                isLoopbackPortListening: (_, _) => false);
-            Assert.True(deadMulti.ShouldClear);
-
-            // 3. RyanPrivacy's OWN Smart Firefox Bridge port 25344 -> NEVER CLEAR (even if not listening)!
-            var ownBridge = ConflictKillerService.EvaluateStaleWinInetProxy(
-                proxyEnable: 1,
-                proxyServer: "socks=127.0.0.1:25344",
-                protectedLocalPorts: protectedPorts,
-                isLoopbackPortListening: (_, _) => false);
-            Assert.False(ownBridge.ShouldClear);
-
-            // 4. Live listening localhost port -> NEVER CLEAR!
-            var liveLocal = ConflictKillerService.EvaluateStaleWinInetProxy(
-                proxyEnable: 1,
-                proxyServer: "127.0.0.1:7890",
-                protectedLocalPorts: protectedPorts,
-                isLoopbackPortListening: (_, port) => port == 7890);
-            Assert.False(liveLocal.ShouldClear);
-
-            // 5. Non-localhost LAN/corporate proxy -> NEVER CLEAR!
-            var corpProxy = ConflictKillerService.EvaluateStaleWinInetProxy(
-                proxyEnable: 1,
-                proxyServer: "10.10.0.5:8080",
-                protectedLocalPorts: protectedPorts,
-                isLoopbackPortListening: (_, _) => false);
-            Assert.False(corpProxy.ShouldClear);
+            // WinDivert driver MUST ONLY be stopped when our own winws exited AND no foreign consumer owns it
+            Assert.True(ServiceControlHelper.ShouldStopWinDivertDriver(ownWinWsStopped: true, hasForeignWinDivertOwner: false, ComponentState.Running));
+            Assert.False(ServiceControlHelper.ShouldStopWinDivertDriver(ownWinWsStopped: true, hasForeignWinDivertOwner: true, ComponentState.Running));
+            Assert.False(ServiceControlHelper.ShouldStopWinDivertDriver(ownWinWsStopped: false, hasForeignWinDivertOwner: false, ComponentState.Running));
+            Assert.False(ServiceControlHelper.ShouldStopWinDivertDriver(ownWinWsStopped: true, hasForeignWinDivertOwner: false, ComponentState.Stopped));
         }
 
         private static string? FindSingBoxForTest()

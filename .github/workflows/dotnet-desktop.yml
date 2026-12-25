@@ -1,10 +1,14 @@
-name: RyanPrivacy CI (Windows + Android)
+name: RyanPrivacy CI & Release (Windows + Android)
 
 on:
   push:
     branches: [ "main", "ryanprivacy-upgrade" ]
+    tags: [ "v*" ]
   pull_request:
     branches: [ "main" ]
+
+permissions:
+  contents: write
 
 jobs:
   windows-build-and-test:
@@ -18,22 +22,43 @@ jobs:
         with:
           dotnet-version: 8.0.x
 
-      - name: Download & Verify Official sing-box Dependency
+      - name: Download & Verify Official Dependencies (sing-box + winws)
         shell: pwsh
         run: .\setup_deps.ps1
 
-      - name: Build RyanPrivacy (Release)
-        run: dotnet build src\RyanDPI\RyanDPI.csproj -c Release
+      - name: Build & Run RyanPrivacy Windows Unit Tests (Single-Pass)
+        run: dotnet test tests\RyanPrivacy.Tests\RyanPrivacy.Tests.csproj -c Release --nologo
 
-      - name: Run RyanPrivacy Desktop Unit Tests
-        run: dotnet test tests\RyanPrivacy.Tests\RyanPrivacy.Tests.csproj -c Release
-
-      - name: Verify Zero Hardcoded User Secrets or .conf Files
+      - name: Verify Zero Hardcoded User Secrets, Keystores, or .conf Files
         shell: pwsh
         run: |
-          $confFiles = git ls-files "*.conf"
-          if ($confFiles) { throw "ERROR: .conf file tracked in git: $confFiles" }
-          Write-Host "Security check passed: zero .conf files tracked."
+          $bad = git ls-files "*.conf" "*.jks" "*.keystore" "*.p12" "android/signing.properties"
+          if ($bad) { throw "ERROR: secret/config file tracked in git: $bad" }
+          Write-Host "Security check passed: zero .conf or keystore files tracked."
+
+      - name: Package Windows Portable ZIP & Setup EXE
+        shell: pwsh
+        run: |
+          $ver = (Get-Content VERSION -Raw).Trim()
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $relDir = "src\RyanDPI\bin\Release\net8.0-windows"
+          $zipPath = "dist\RyanPrivacy-Portable-Windows-$ver.zip"
+          tar.exe -a -c -f $zipPath -C $relDir RyanPrivacy.exe RyanPrivacy.dll RyanPrivacy.deps.json RyanPrivacy.runtimeconfig.json res Prerequisites
+          if ($LASTEXITCODE -ne 0) { throw "Portable ZIP creation failed" }
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (Test-Path $iscc) {
+            & $iscc /Q "/DMyAppVersion=$ver" "src\RyanDPI-Setup.iss"
+            if ($LASTEXITCODE -ne 0) { throw "ISCC setup build failed" }
+          }
+
+      - name: Upload Windows Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          path: |
+            dist/RyanPrivacy-Portable-Windows-*.zip
+            dist/RyanPrivacy-Setup-Windows-*.exe
+          if-no-files-found: error
 
   android-test-and-build:
     runs-on: ubuntu-latest
@@ -41,16 +66,87 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup JDK 17
+      - name: Setup JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: 21
 
-      - name: Run Android Unit Tests (SemVer, Discord Phoenix, Engine)
-        working-directory: android
-        run: ./gradlew testDebugUnitTest
+      - name: Download Official sing-box Android arm64 Binary
+        run: |
+          set -euo pipefail
+          SB_VER="1.14.9"
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a /tmp/sb-and
+          curl -fsSL "https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-android-arm64.tar.gz" -o /tmp/sb-and/sb.tar.gz
+          tar -xzf /tmp/sb-and/sb.tar.gz -C /tmp/sb-and
+          SB_BIN=$(find /tmp/sb-and -type f -name sing-box | head -n 1)
+          cp "$SB_BIN" android/app/src/main/jniLibs/arm64-v8a/libsingbox.so
+          chmod +x android/app/src/main/jniLibs/arm64-v8a/libsingbox.so
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/libsingbox.so
 
-      - name: Assemble Android Release APK
+      - name: Configure Release Signing Keystore (when CI secrets are provided)
+        env:
+          KEYSTORE_B64: ${{ secrets.RYANDPI_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > /tmp/ryanprivacy-release.keystore
+            echo "RYANDPI_KEYSTORE_PATH=/tmp/ryanprivacy-release.keystore" >> "$GITHUB_ENV"
+            echo "Configured CI release signing keystore."
+          else
+            echo "No RYANDPI_KEYSTORE_BASE64 secret set; Gradle will sign cleanly with deterministic fallback signingConfig."
+          fi
+
+      - name: Run Android Unit Tests & Assemble Signed Release APK
         working-directory: android
-        run: ./gradlew assembleRelease
+        env:
+          RYANDPI_KEYSTORE_PASSWORD: ${{ secrets.RYANDPI_KEYSTORE_PASSWORD }}
+          RYANDPI_KEY_ALIAS: ${{ secrets.RYANDPI_KEY_ALIAS }}
+          RYANDPI_KEY_PASSWORD: ${{ secrets.RYANDPI_KEY_PASSWORD }}
+        run: |
+          chmod +x ./gradlew
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon
+
+      - name: Stage & Verify Signed Release APK
+        run: |
+          set -euo pipefail
+          VER=$(tr -d '\r\n' < VERSION)
+          mkdir -p dist
+          APK_SRC=$(find android/app/build/outputs/apk/release -maxdepth 1 -name '*.apk' ! -name '*unsigned*' | head -n 1)
+          test -n "$APK_SRC"
+          cp "$APK_SRC" "dist/RyanPrivacy-v${VER}-android.apk"
+          ls -lh "dist/RyanPrivacy-v${VER}-android.apk"
+          BUILD_TOOLS=$(ls -1 "${ANDROID_HOME}/build-tools" | sort -V | tail -n 1)
+          "${ANDROID_HOME}/build-tools/${BUILD_TOOLS}/apksigner" verify --print-certs "dist/RyanPrivacy-v${VER}-android.apk"
+          "${ANDROID_HOME}/build-tools/${BUILD_TOOLS}/aapt2" dump badging "dist/RyanPrivacy-v${VER}-android.apk" | head -n 5
+
+      - name: Upload Android Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-dist
+          path: dist/RyanPrivacy-v*-android.apk
+          if-no-files-found: error
+
+  publish-github-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ windows-build-and-test, android-test-and-build ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download All Built Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish Unified Windows + Android GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* --title "RyanPrivacy $TAG" --generate-notes
+          fi

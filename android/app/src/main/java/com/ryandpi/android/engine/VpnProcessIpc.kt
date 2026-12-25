@@ -3,6 +3,7 @@ package com.ryandpi.android.engine
 import android.content.Context
 import android.content.Intent
 import android.os.Debug
+import com.ryandpi.android.vpn.ActiveTunnelEngineMode
 import org.json.JSONObject
 import java.io.File
 
@@ -68,6 +69,8 @@ object VpnProcessIpc {
                 put("vpnPssMb", state.vpnPssMb)
                 put("vpnRssMb", state.vpnRssMb)
                 put("reconnectCount", state.reconnectCount)
+                put("activeEngineMode", state.activeEngineMode.name)
+                put("activeVpnProfileName", state.activeVpnProfileName)
             }
             val tmp = File(context.filesDir, "$SNAPSHOT_FILE.tmp")
             val dst = File(context.filesDir, SNAPSHOT_FILE)
@@ -97,6 +100,8 @@ object VpnProcessIpc {
                     putExtra("vpnPssMb", state.vpnPssMb)
                     putExtra("vpnRssMb", state.vpnRssMb)
                     putExtra("reconnectCount", state.reconnectCount)
+                    putExtra("activeEngineMode", state.activeEngineMode.name)
+                    putExtra("activeVpnProfileName", state.activeVpnProfileName)
                 }
                 context.sendBroadcast(intent)
             }
@@ -129,7 +134,10 @@ object VpnProcessIpc {
                 errorMessage = obj.optString("errorMessage", "").takeIf { it.isNotBlank() },
                 vpnPssMb = obj.optDouble("vpnPssMb", 0.0),
                 vpnRssMb = obj.optDouble("vpnRssMb", 0.0),
-                reconnectCount = obj.optInt("reconnectCount", 0)
+                reconnectCount = obj.optInt("reconnectCount", 0),
+                activeEngineMode = runCatching { ActiveTunnelEngineMode.valueOf(obj.optString("activeEngineMode", "DPI_BYPASS")) }
+                    .getOrDefault(ActiveTunnelEngineMode.DPI_BYPASS),
+                activeVpnProfileName = obj.optString("activeVpnProfileName", "")
             )
         }.getOrNull()
     }
@@ -156,7 +164,10 @@ object VpnProcessIpc {
             errorMessage = intent.getStringExtra("errorMessage")?.takeIf { it.isNotBlank() },
             vpnPssMb = intent.getDoubleExtra("vpnPssMb", 0.0),
             vpnRssMb = intent.getDoubleExtra("vpnRssMb", 0.0),
-            reconnectCount = intent.getIntExtra("reconnectCount", 0)
+            reconnectCount = intent.getIntExtra("reconnectCount", 0),
+            activeEngineMode = runCatching { ActiveTunnelEngineMode.valueOf(intent.getStringExtra("activeEngineMode") ?: "") }
+                .getOrDefault(ActiveTunnelEngineMode.DPI_BYPASS),
+            activeVpnProfileName = intent.getStringExtra("activeVpnProfileName") ?: ""
         )
     }
 

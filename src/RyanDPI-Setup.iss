@@ -3,7 +3,7 @@
 
 #define MyAppName "RyanPrivacy"
 #ifndef MyAppVersion
-  #define MyAppVersion "4.3.0"
+  #define MyAppVersion "4.4.0"
 #endif
 #define MyAppPublisher "RyanPrivacy"
 #define MyAppURL "https://github.com/CallMeRyanYT/RyanDPI"
@@ -199,76 +199,26 @@ var
   ResultCode: Integer;
   EngineDir: String;
   LocalAppDir: String;
-  ResetDnsCmd: String;
 begin
   if CurUninstallStep = usUninstall then
   begin
     if Assigned(WizardForm) and Assigned(WizardForm.StatusLabel) then
       WizardForm.StatusLabel.Caption := CustomMessage('UninstallProgress');
 
-    // Stop and remove ONLY RyanPrivacy's own services — NEVER silently delete user's zapret / GoodbyeDPI / ByeDPI!
-    StopAndDeleteService('RyanPrivacyVpn');
-    StopAndDeleteService('ProxiFyreService');
-    StopAndDeleteService('RyanDpiEngine');
-    StopAndDeleteService('RyanDPI');
-    StopAndDeleteService('dnscrypt-proxy');
-    Exec('schtasks.exe', '/delete /tn "RyanDpiNetworkWatch" /f', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-
-    // Remove firewall rules
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Engine TCP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Engine UDP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Engine In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Engine Out"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo Engine TCP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo Engine UDP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo Engine In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo Engine Out"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo Bridge TCP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo Bridge UDP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo Bridge Out"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo US TCP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo US UDP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo US Out"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo US MASQUE TCP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo US MASQUE UDP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo US MASQUE Out"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo US Host TCP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo US Host UDP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Geo US Host Out"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Router TCP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Router UDP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Router In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Router Out"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Encrypted DNS TCP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Encrypted DNS UDP-In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Encrypted DNS In"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Encrypted DNS Out"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanDPI Block QUIC UDP-443"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanPrivacy VM-VPN Harmony WireGuard UDP"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanPrivacy VM LAN Proxy Share"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanPrivacy sing-box Engine"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanPrivacy VPN KillSwitch Allow SingBox"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanPrivacy VPN KillSwitch Allow LAN"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="RyanPrivacy VPN KillSwitch Allow WG"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-
-    // Ensure no lingering engine processes lock files before deleting {app}\engine
-    Exec('taskkill.exe', '/F /IM ProxiFyre.exe /IM ciadpi.exe /IM usque.exe /IM psiphon-tunnel-core.exe /IM dnscrypt-proxy.exe /IM sing-box.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-
-    // Non-destructively restore original Windows DNS + Secure DNS (DoH) from snapshot if present,
-    // or clear only 127.0.0.1/::1 adapters without clobbering user's Windows 11 Secure DNS!
+    // Run native RyanPrivacy --uninstall-prep FIRST: stops/deletes ONLY RyanPrivacy-owned services,
+    // closes WinDivert handles safely (never touching foreign zapret/GoodbyeDPI), clears own firewall rules
+    // via COM API, and restores original Windows DNS + Secure DNS (DoH) snapshot cleanly (zero taskkill/PowerShell!).
     if FileExists(ExpandConstant('{app}\{#MyAppExeName}')) then
     begin
-      Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--restore-dns-snapshot', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--uninstall-prep', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     end
     else
     begin
-      ResetDnsCmd := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' +
-        'Get-NetAdapter -ErrorAction SilentlyContinue | ForEach-Object { ' +
-        '$v4 = (Get-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses; ' +
-        '$v6 = (Get-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv6 -ErrorAction SilentlyContinue).ServerAddresses; ' +
-        'if ($v4 -contains ''127.0.0.1'' -or $v6 -contains ''::1'') { Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ResetServerAddresses -ErrorAction SilentlyContinue } }; ' +
-        'Clear-DnsClientCache -ErrorAction SilentlyContinue; ipconfig /flushdns | Out-Null"';
-      Exec('powershell.exe', ResetDnsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      StopAndDeleteService('RyanPrivacyVpn');
+      StopAndDeleteService('ProxiFyreService');
+      StopAndDeleteService('RyanDpiEngine');
+      StopAndDeleteService('RyanDPI');
+      StopAndDeleteService('dnscrypt-proxy');
     end;
 
     // Clean up engine and local app data

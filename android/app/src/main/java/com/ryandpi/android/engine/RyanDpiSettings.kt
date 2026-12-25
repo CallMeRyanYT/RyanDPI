@@ -2,6 +2,7 @@ package com.ryandpi.android.engine
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.ryandpi.android.vpn.ActiveTunnelEngineMode
 import java.util.Locale
 
 enum class RegionPreset {
@@ -67,18 +68,21 @@ data class RyanDpiSettings(
     val autoCheckUpdates: Boolean = true,
     val splitTunnelMode: SplitTunnelMode = SplitTunnelMode.EXCLUDE_SELECTED,
     val excludedPackages: Set<String> = emptySet(),
-    val selectedOnlyPackages: Set<String> = emptySet()
+    val selectedOnlyPackages: Set<String> = emptySet(),
+    val activeEngineMode: ActiveTunnelEngineMode = ActiveTunnelEngineMode.DPI_BYPASS,
+    val activeStrategyLabel: String = ""
 ) {
     companion object {
         const val GATEWAY_PORT = 1080
         const val CIADPI_INTERNAL_PORT = 1081
         const val USQUE_SOCKS_PORT = 1082
+        const val SINGBOX_SOCKS_PORT = 1089
         const val VIRTUAL_TUN_IPV4 = "10.10.10.1"
         const val VIRTUAL_DNS_IPV4 = "10.10.10.2"
         const val VIRTUAL_TUN_IPV6 = "fd00::1"
-        // WebRTC & WireGuard safe MTU (1400): eliminates Discord Go Live black-screen keyframe fragmentation
-        // and slashes lwIP native per-packet buffer RAM inside hev-socks5-tunnel!
+        // WebRTC & WireGuard safe MTU (1400 for DPI, 1280 for RyanVPN WireGuard/sing-box)
         const val TUN_MTU = 1400
+        const val VPN_TUN_MTU = 1280
 
         val SUPPORTED_LANGUAGES = listOf("en", "tr", "pt", "ru", "fa", "id", "zh", "ar")
 
@@ -194,6 +198,7 @@ data class RyanDpiSettings(
             val dohName = prefs.getString("doh_provider", DohProvider.CLOUDFLARE.name)
             val profileName = prefs.getString("bypass_profile", BypassProfile.AUTO_UNIVERSAL.name)
             val splitModeName = prefs.getString("split_tunnel_mode", SplitTunnelMode.EXCLUDE_SELECTED.name)
+            val engineModeName = prefs.getString("active_engine_mode", ActiveTunnelEngineMode.DPI_BYPASS.name)
             val rawCustom = prefs.getString("custom_strategy", AUTO_UNIVERSAL_STRATEGY)
                 ?.takeIf { it.isNotBlank() } ?: AUTO_UNIVERSAL_STRATEGY
 
@@ -220,7 +225,9 @@ data class RyanDpiSettings(
                 autoCheckUpdates = prefs.getBoolean("auto_check_updates", true),
                 splitTunnelMode = runCatching { SplitTunnelMode.valueOf(splitModeName ?: "") }.getOrDefault(SplitTunnelMode.EXCLUDE_SELECTED),
                 excludedPackages = prefs.getStringSet("excluded_packages", emptySet())?.toSet() ?: emptySet(),
-                selectedOnlyPackages = prefs.getStringSet("selected_only_packages", emptySet())?.toSet() ?: emptySet()
+                selectedOnlyPackages = prefs.getStringSet("selected_only_packages", emptySet())?.toSet() ?: emptySet(),
+                activeEngineMode = runCatching { ActiveTunnelEngineMode.valueOf(engineModeName ?: "") }.getOrDefault(ActiveTunnelEngineMode.DPI_BYPASS),
+                activeStrategyLabel = prefs.getString("active_strategy_label", "") ?: ""
             )
         }
 
@@ -250,6 +257,8 @@ data class RyanDpiSettings(
                 .putString("split_tunnel_mode", settings.splitTunnelMode.name)
                 .putStringSet("excluded_packages", settings.excludedPackages)
                 .putStringSet("selected_only_packages", settings.selectedOnlyPackages)
+                .putString("active_engine_mode", settings.activeEngineMode.name)
+                .putString("active_strategy_label", settings.activeStrategyLabel)
                 .apply()
         }
     }

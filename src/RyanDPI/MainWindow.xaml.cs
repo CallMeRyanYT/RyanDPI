@@ -17,7 +17,6 @@ namespace RyanDPI
     {
         private readonly RyanDpiEngineService _engine = new();
         private readonly RyanVpnController _vpnController = new();
-        private readonly ConflictKillerService _conflictKiller = new();
         private readonly AutoUpdateService _updater = new();
         private readonly CancellationTokenSource _windowCts = new();
         private RyanDpiSettings _settings;
@@ -28,7 +27,6 @@ namespace RyanDPI
         private List<SelfTestCheckResult> _lastSelfTestRaw = new();
 
         private readonly ObservableCollection<string> _excludedApps = new();
-        private readonly ObservableCollection<string> _killerWhitelist = new();
         private readonly ObservableCollection<SelfTestDisplayItem> _selfTestItems = new();
         private IntPtr _hIconBig = IntPtr.Zero;
         private IntPtr _hIconSmall = IntPtr.Zero;
@@ -63,11 +61,7 @@ namespace RyanDPI
             UpdateThemeIcon();
 
             ListExcludes.ItemsSource = _excludedApps;
-            ListKillerWhitelist.ItemsSource = _killerWhitelist;
             ListSelfTestResults.ItemsSource = _selfTestItems;
-
-            _engine.ConflictKiller = _conflictKiller;
-            _conflictKiller.GuardStatusChanged += OnKillerGuardStatusChanged;
 
             LoadSettingsIntoUI();
             ApplyLanguage();
@@ -81,31 +75,13 @@ namespace RyanDPI
             TxtLogs.Text = LogService.GetRecentLogsText();
             LogService.LineLogged += OnLogLineReceived;
 
-            // Bind RyanVPN controller + clean shutdown, mutual-exclusion guard & Killer Mode hooks
+            // Bind RyanVPN controller + clean shutdown & mutual-exclusion guard
             App.CleanupVpnOnExit = () => _vpnController.EmergencyStopAllSync();
             PageVpn.BindController(
                 _vpnController,
                 getDpiSettings: () => _settings,
                 stopHostRyanDpiAsync: StopRyanDpiForMutualExclusionAsync,
-                beforeVpnConnectSweepAsync: async () =>
-                {
-                    if (_settings.KillerModeEnabled)
-                    {
-                        await _conflictKiller.SweepConflictsAsync(_settings, BuildKillerSelfContext());
-                        EnsureKillerGuardSynced();
-                    }
-                },
-                afterVpnDisconnectRestoreAsync: async () =>
-                {
-                    await RefreshStatusAsync();
-                    await _conflictKiller.AutoRestoreIfConfiguredAsync(_settings, IsAnyRyanPrivacyEngineActive());
-                    EnsureKillerGuardSynced();
-                },
-                toggleKillerModeAsync: SetKillerModeEnabledAsync,
-                showKillerBreakdown: ShowKillerBreakdownDialog,
-                restoreKillerToolsAsync: RestoreKillerToolsAsync);
-
-            UpdateKillerModeUi(_conflictKiller.GetStatusSnapshot(_settings));
+                afterVpnDisconnectRefreshAsync: RefreshStatusAsync);
 
             StateChanged += (_, _) =>
             {
@@ -140,9 +116,6 @@ namespace RyanDPI
             // Crash recovery: if RyanDPI is stopped while an un-restored DNS/DoH snapshot exists, restore user DNS cleanly!
             await _engine.RecoverStaleDnsSnapshotIfEngineStoppedAsync();
             await RefreshStatusAsync();
-            await _conflictKiller.RecoverCrashSnapshotIfIdleAsync(_settings, IsAnyRyanPrivacyEngineActive());
-            EnsureKillerGuardSynced();
-            UpdateKillerModeUi(_conflictKiller.GetStatusSnapshot(_settings));
 
             if (App.AutoConnectVpnOnStartup)
             {
@@ -283,22 +256,7 @@ namespace RyanDPI
         {
             try
             {
-                _conflictKiller.GuardStatusChanged -= OnKillerGuardStatusChanged;
-                _conflictKiller.StopActiveGuard();
                 _vpnController.EmergencyStopAllSync();
-
-                // Auto-restore stopped tools on graceful exit ONLY if no RyanDPI/RyanVPN background service remains running!
-                bool anyBgServiceActive =
-                    ServiceControlHelper.QueryServiceState(RyanDpiEngineService.EngineServiceName) == ComponentState.Running ||
-                    _vpnController.IsVpnServiceRunning;
-                if (!anyBgServiceActive &&
-                    _settings.KillerModeBehavior == KillerModeBehavior.PauseAndAutoRestore &&
-                    _conflictKiller.HasPendingSnapshot)
-                {
-                    _conflictKiller.RestoreSnapshotAsync(_settings).GetAwaiter().GetResult();
-                }
-
-                _conflictKiller.Dispose();
                 _windowCts.Cancel();
                 _windowCts.Dispose();
             }
@@ -603,7 +561,6 @@ namespace RyanDPI
                     TxtEngineState.Text = LocalizationService.T("State_Checking");
                     TxtRouterState.Text = LocalizationService.T("State_Checking");
                     TxtDnsState.Text = LocalizationService.T("State_Checking");
-                    BtnCleanLegacy.Content = LocalizationService.T("Btn_CleanLegacy");
                 }
 
                 if (_lastSelfTestRaw.Count > 0)
@@ -692,15 +649,6 @@ namespace RyanDPI
                 if (report.HasConflicts)
                 {
                     TxtExternalDpiWarning.Text = report.BannerMessage;
-                    BtnPauseExternalDpi.Visibility = Visibility.Visible;
-                    BtnResumeExternalDpi.Visibility = report.HasPausedExternalState ? Visibility.Visible : Visibility.Collapsed;
-                    BannerExternalDpiConflict.Visibility = Visibility.Visible;
-                }
-                else if (report.HasPausedExternalState)
-                {
-                    TxtExternalDpiWarning.Text = "External DPI (zapret/GoodbyeDPI) is temporarily paused — click Resume External DPI anytime to re-enable it.";
-                    BtnPauseExternalDpi.Visibility = Visibility.Collapsed;
-                    BtnResumeExternalDpi.Visibility = Visibility.Visible;
                     BannerExternalDpiConflict.Visibility = Visibility.Visible;
                 }
                 else
@@ -851,11 +799,6 @@ namespace RyanDPI
                     ? LocalizationService.T("State_Custom")
                     : LocalizationService.T("State_Default");
             }
-
-            // Update Tools legacy button label if legacy services exist
-            BtnCleanLegacy.Content = status.HasLegacyServices
-                ? LocalizationService.Tf("Btn_CleanLegacyCount", status.DetectedLegacyServices.Count)
-                : LocalizationService.T("Btn_CleanLegacy");
         }
 
         private void SetPill(System.Windows.Shapes.Ellipse dot, TextBlock label, ComponentState state,
@@ -890,9 +833,7 @@ namespace RyanDPI
             BtnResetDns.IsEnabled = !busy;
             if (BtnRestoreOriginalDns != null) BtnRestoreOriginalDns.IsEnabled = !busy;
             if (BtnAutoFindRuStrategy != null) BtnAutoFindRuStrategy.IsEnabled = !busy;
-            if (BtnPauseExternalDpi != null) BtnPauseExternalDpi.IsEnabled = !busy;
-            if (BtnResumeExternalDpi != null) BtnResumeExternalDpi.IsEnabled = !busy;
-            BtnCleanLegacy.IsEnabled = !busy;
+            if (BtnCleanUninstallPrep != null) BtnCleanUninstallPrep.IsEnabled = !busy;
             BtnToolsUninstall.IsEnabled = !busy;
             BtnCheckUpdates.IsEnabled = !busy;
 
@@ -933,16 +874,9 @@ namespace RyanDPI
             if (_settings.Region != RegionPreset.Brazil) return;
             if (!RyanDpiEngineService.IsDiscordRunning()) return;
 
-            var confirm = MessageBox.Show(
-                LocalizationService.T("Confirm_RestartDiscordBody"),
-                LocalizationService.T("Confirm_RestartDiscordTitle"),
-                MessageBoxButton.YesNo,
-                MessageBoxImage.Question);
-
-            if (confirm == MessageBoxResult.Yes)
-            {
-                RyanDpiEngineService.RestartDiscordCleanly();
-            }
+            ShowNotice(
+                "Brazil US Geo-Tunnel is active! Close and reopen Discord manually once so it picks up the new US tunnel cleanly.",
+                isSuccess: true);
         }
 
         private void ShowNotice(string message, bool isSuccess, bool showRebootButton = false)
@@ -991,9 +925,6 @@ namespace RyanDPI
                 try
                 {
                     var res = await _engine.StopAsync();
-                    await RefreshStatusAsync();
-                    await _conflictKiller.AutoRestoreIfConfiguredAsync(_settings, IsAnyRyanPrivacyEngineActive());
-                    EnsureKillerGuardSynced();
                     ShowNotice(res.Message, res.Success);
                 }
                 finally
@@ -1103,38 +1034,6 @@ namespace RyanDPI
             }
         }
 
-        private async void BtnPauseExternalDpi_Click(object sender, RoutedEventArgs e)
-        {
-            if (_isBusy) return;
-            SetBusy(true, showProgressCard: false);
-            try
-            {
-                var (ok, msg) = await ExternalDpiConflictService.PauseExternalDpiTemporarilyAsync();
-                ShowNotice(msg, ok);
-            }
-            finally
-            {
-                SetBusy(false);
-                await RefreshStatusAsync();
-            }
-        }
-
-        private async void BtnResumeExternalDpi_Click(object sender, RoutedEventArgs e)
-        {
-            if (_isBusy) return;
-            SetBusy(true, showProgressCard: false);
-            try
-            {
-                var (ok, msg) = await ExternalDpiConflictService.ResumePausedExternalDpiAsync();
-                ShowNotice(msg, ok);
-            }
-            finally
-            {
-                SetBusy(false);
-                await RefreshStatusAsync();
-            }
-        }
-
         private async void BtnAutoFindRuStrategy_Click(object sender, RoutedEventArgs e)
         {
             if (_isBusy) return;
@@ -1153,11 +1052,11 @@ namespace RyanDPI
             try
             {
                 LogService.Info("=== Starting 1-Click Auto-Find Working Strategy (RU / TSPU) Scanner ===");
-                var report = await RussiaTspuStrategyService.RunAutoStrategyScannerAsync(_settings, progress, _windowCts.Token, _conflictKiller);
+                var report = await RussiaTspuStrategyService.RunAutoStrategyScannerAsync(_settings, progress, _windowCts.Token);
 
                 if (report.BlockedByExternalDpi)
                 {
-                    ShowNotice(report.ExternalDpiWarning + " Pause external DPI first so scanner results are accurate.", isSuccess: false);
+                    ShowNotice(report.ExternalDpiWarning, isSuccess: false);
                     await RefreshExternalDpiBannerAsync();
                     return;
                 }
@@ -1227,7 +1126,7 @@ namespace RyanDPI
             try
             {
                 LogService.Info("Running Discord & Discord Phoenix Screen Share / UDP MTU Diagnostic...");
-                var diag = await DiscordCompatibilityService.RunDiscordScreenShareDiagnosticAsync(_settings, _windowCts.Token, _conflictKiller);
+                var diag = await DiscordCompatibilityService.RunDiscordScreenShareDiagnosticAsync(_settings, _windowCts.Token);
                 var mapped = diag.Select(d => new SelfTestCheckResult
                 {
                     Name = d.Name,
@@ -1365,18 +1264,7 @@ namespace RyanDPI
                 ChkVmHarmony.IsChecked = _settings.VmVpnHarmonyMode;
                 ChkVmHarmonyHome.IsChecked = _settings.VmVpnHarmonyMode;
                 ChkAutoUpdate.IsChecked = _settings.AutoUpdateOnStartup;
-
-                // Killer Mode UI sync
-                if (ChkKillerModeSettings != null) ChkKillerModeSettings.IsChecked = _settings.KillerModeEnabled;
-                if (ChkKillerModeHome != null) ChkKillerModeHome.IsChecked = _settings.KillerModeEnabled;
-                if (CmbKillerBehavior != null) SelectComboByTag(CmbKillerBehavior, _settings.KillerModeBehavior.ToString());
-                if (ChkKillerDpi != null) ChkKillerDpi.IsChecked = _settings.KillerModeKillDpi;
-                if (ChkKillerVpn != null) ChkKillerVpn.IsChecked = _settings.KillerModeKillVpnProxy;
-                if (ChkKillerMesh != null) ChkKillerMesh.IsChecked = _settings.KillerModeIncludeMeshVpns;
-                if (ChkKillerWinInet != null) ChkKillerWinInet.IsChecked = _settings.KillerModeCleanStaleSystemProxy;
-                _killerWhitelist.Clear();
-                foreach (var w in _settings.KillerModeWhitelist) _killerWhitelist.Add(w);
-                UpdateKillerModeUi(_conflictKiller.GetStatusSnapshot(_settings));
+                if (ChkStartWithWindows != null) ChkStartWithWindows.IsChecked = _settings.StartWithWindows;
 
                 _excludedApps.Clear();
                 foreach (var app in _settings.ExcludedApps)
@@ -1640,22 +1528,8 @@ namespace RyanDPI
             _settings.VmVpnHarmonyMode = ChkVmHarmony.IsChecked == true;
             ChkVmHarmonyHome.IsChecked = _settings.VmVpnHarmonyMode;
             _settings.AutoUpdateOnStartup = ChkAutoUpdate.IsChecked == true;
+            if (ChkStartWithWindows != null) _settings.StartWithWindows = ChkStartWithWindows.IsChecked == true;
             _settings.ExcludedApps = _excludedApps.ToList();
-
-            // Persist Killer Mode settings
-            if (ChkKillerModeSettings != null) _settings.KillerModeEnabled = ChkKillerModeSettings.IsChecked == true;
-            if (CmbKillerBehavior?.SelectedItem is ComboBoxItem kbItem &&
-                Enum.TryParse<KillerModeBehavior>(kbItem.Tag?.ToString(), out var parsedKb))
-            {
-                _settings.KillerModeBehavior = parsedKb;
-            }
-            if (ChkKillerDpi != null) _settings.KillerModeKillDpi = ChkKillerDpi.IsChecked == true;
-            if (ChkKillerVpn != null) _settings.KillerModeKillVpnProxy = ChkKillerVpn.IsChecked == true;
-            if (ChkKillerMesh != null) _settings.KillerModeIncludeMeshVpns = ChkKillerMesh.IsChecked == true;
-            if (ChkKillerWinInet != null) _settings.KillerModeCleanStaleSystemProxy = ChkKillerWinInet.IsChecked == true;
-            _settings.KillerModeWhitelist = _killerWhitelist.ToList();
-            EnsureKillerGuardSynced();
-            UpdateKillerModeUi(_conflictKiller.GetStatusSnapshot(_settings));
 
             BtnRegionPicker.Content = GetRegionShortTag(_settings.Region);
 
@@ -1696,212 +1570,40 @@ namespace RyanDPI
             }
         }
 
-        // ==================== KILLER MODE UI & GUARD HANDLERS ====================
-
-        private KillerSelfContext BuildKillerSelfContext() =>
-            ConflictKillerService.BuildLiveSelfContext(
-                extraProtectedPids: _vpnController.GetTrackedChildPids(),
-                extraProtectedPorts: _vpnController.GetProtectedProxyPorts());
-
-        private bool IsAnyRyanPrivacyEngineActive() =>
-            (_currentStatus?.IsFullyActive == true) ||
-            (_currentStatus?.IsPartiallyRunning == true) ||
-            _vpnController.IsTunRunning ||
-            _vpnController.IsSmartBridgeRunning;
-
-        private void EnsureKillerGuardSynced()
-        {
-            if (_settings.KillerModeEnabled)
-            {
-                _conflictKiller.StartActiveGuard(
-                    settingsProvider: () => _settings,
-                    selfContextProvider: BuildKillerSelfContext,
-                    isRyanPrivacyActiveProvider: IsAnyRyanPrivacyEngineActive);
-            }
-            else
-            {
-                _conflictKiller.StopActiveGuard();
-            }
-            UpdateKillerModeUi(_conflictKiller.GetStatusSnapshot(_settings));
-        }
-
-        private void OnKillerGuardStatusChanged(KillerGuardStatusSnapshot snap)
-        {
-            Dispatcher.BeginInvoke(() => UpdateKillerModeUi(snap));
-        }
-
-        private void UpdateKillerModeUi(KillerGuardStatusSnapshot snap)
-        {
-            var prev = _isUpdatingLanguage;
-            _isUpdatingLanguage = true;
-            try
-            {
-                if (ChkKillerModeHome != null) ChkKillerModeHome.IsChecked = snap.IsEnabled;
-                if (ChkKillerModeSettings != null) ChkKillerModeSettings.IsChecked = snap.IsEnabled;
-                if (BtnKillerBadgeHome != null) BtnKillerBadgeHome.Content = snap.BadgeText;
-                if (BtnKillerRestoreHome != null)
-                    BtnKillerRestoreHome.Visibility = snap.HasSnapshotToRestore ? Visibility.Visible : Visibility.Collapsed;
-                PageVpn?.UpdateKillerModeBadge(snap);
-            }
-            finally
-            {
-                _isUpdatingLanguage = prev;
-            }
-        }
-
-        private async Task SetKillerModeEnabledAsync(bool enabled)
-        {
-            _settings.KillerModeEnabled = enabled;
-            _settings.Save();
-            EnsureKillerGuardSynced();
-
-            if (enabled && IsAnyRyanPrivacyEngineActive())
-            {
-                var sweep = await _conflictKiller.SweepConflictsAsync(_settings, BuildKillerSelfContext());
-                if (sweep.NeutralizedCount > 0)
-                {
-                    ShowNotice(sweep.Summary, isSuccess: true);
-                }
-                await RefreshExternalDpiBannerAsync();
-            }
-            else if (!enabled)
-            {
-                await RefreshExternalDpiBannerAsync();
-            }
-            UpdateKillerModeUi(_conflictKiller.GetStatusSnapshot(_settings));
-        }
-
-        private async void ChkKillerModeQuick_Click(object sender, RoutedEventArgs e)
-        {
-            if (_isUpdatingLanguage) return;
-            await SetKillerModeEnabledAsync(ChkKillerModeHome.IsChecked == true);
-        }
-
-        private async void ChkKillerModeSettings_Click(object sender, RoutedEventArgs e)
-        {
-            if (_isUpdatingLanguage) return;
-            await SetKillerModeEnabledAsync(ChkKillerModeSettings.IsChecked == true);
-        }
-
-        private void TxtKillerWhitelistInput_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
-        {
-            if (e.Key == System.Windows.Input.Key.Enter)
-            {
-                BtnAddKillerWhitelist_Click(sender, e);
-                e.Handled = true;
-            }
-        }
-
-        private void BtnAddKillerWhitelist_Click(object sender, RoutedEventArgs e)
-        {
-            var entry = TxtKillerWhitelistInput.Text.Trim();
-            if (string.IsNullOrWhiteSpace(entry)) return;
-            if (!_killerWhitelist.Any(x => x.Equals(entry, StringComparison.OrdinalIgnoreCase)))
-            {
-                _killerWhitelist.Add(entry);
-                _settings.KillerModeWhitelist = _killerWhitelist.ToList();
-                _settings.Save();
-            }
-            TxtKillerWhitelistInput.Clear();
-        }
-
-        private void BtnRemoveKillerWhitelist_Click(object sender, RoutedEventArgs e)
-        {
-            if (sender is Button b && b.Tag is string item)
-            {
-                _killerWhitelist.Remove(item);
-                _settings.KillerModeWhitelist = _killerWhitelist.ToList();
-                _settings.Save();
-            }
-        }
-
-        private async void BtnKillerScanNow_Click(object sender, RoutedEventArgs e)
+        private async void BtnCleanUninstallPrep_Click(object sender, RoutedEventArgs e)
         {
             if (_isBusy) return;
-            // Sync category checkboxes before running immediate sweep
-            if (CmbKillerBehavior?.SelectedItem is ComboBoxItem kbItem &&
-                Enum.TryParse<KillerModeBehavior>(kbItem.Tag?.ToString(), out var parsedKb))
-                _settings.KillerModeBehavior = parsedKb;
-            if (ChkKillerDpi != null) _settings.KillerModeKillDpi = ChkKillerDpi.IsChecked == true;
-            if (ChkKillerVpn != null) _settings.KillerModeKillVpnProxy = ChkKillerVpn.IsChecked == true;
-            if (ChkKillerMesh != null) _settings.KillerModeIncludeMeshVpns = ChkKillerMesh.IsChecked == true;
-            if (ChkKillerWinInet != null) _settings.KillerModeCleanStaleSystemProxy = ChkKillerWinInet.IsChecked == true;
-            _settings.KillerModeWhitelist = _killerWhitelist.ToList();
-            _settings.Save();
+
+            var confirm = MessageBox.Show(
+                "Stop and unregister all RyanPrivacy-owned Windows services (RyanDpiEngine, ProxiFyreService, dnscrypt-proxy, RyanPrivacyVpn), release WinDivert handles, restore your original Windows DNS/DoH snapshot, and verify the install folder is unlocked?\n\nExternal tools (zapret, GoodbyeDPI, other VPNs) will NOT be touched.",
+                "Stop All RyanPrivacy Services & Clean Uninstall Prep",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question);
+
+            if (confirm != MessageBoxResult.Yes) return;
 
             SetBusy(true, showProgressCard: false);
             try
             {
-                var sweep = await _conflictKiller.SweepConflictsAsync(
-                    _settings,
-                    BuildKillerSelfContext(),
-                    forceEvenIfMasterDisabled: true);
-                ShowNotice(sweep.Summary, isSuccess: true);
+                if (_vpnController.IsTunRunning || _vpnController.IsVpnServiceRunning)
+                {
+                    await _vpnController.StopTunAsync();
+                }
+                if (_vpnController.IsSmartBridgeRunning)
+                {
+                    await _vpnController.StopSmartFirefoxBridgeAsync();
+                }
+
+                var res = await _engine.StopAllServicesAndPrepareUninstallAsync();
+                PageVpn.RefreshUiFromStore();
+                ShowNotice(res.Message, res.Success);
                 NavHome.IsChecked = true;
             }
             finally
             {
                 SetBusy(false);
                 await RefreshStatusAsync();
-                UpdateKillerModeUi(_conflictKiller.GetStatusSnapshot(_settings));
             }
-        }
-
-        private async void BtnKillerRestore_Click(object sender, RoutedEventArgs e)
-        {
-            await RestoreKillerToolsAsync();
-        }
-
-        private async Task RestoreKillerToolsAsync()
-        {
-            if (_isBusy) return;
-            SetBusy(true, showProgressCard: false);
-            try
-            {
-                var (ok, msg) = await _conflictKiller.RestoreSnapshotAsync(_settings);
-                ShowNotice(msg, ok);
-            }
-            finally
-            {
-                SetBusy(false);
-                await RefreshStatusAsync();
-                UpdateKillerModeUi(_conflictKiller.GetStatusSnapshot(_settings));
-            }
-        }
-
-        private void BtnKillerBreakdown_Click(object sender, RoutedEventArgs e) => ShowKillerBreakdownDialog();
-
-        private void ShowKillerBreakdownDialog()
-        {
-            var snap = _conflictKiller.GetStatusSnapshot(_settings);
-            var saved = _conflictKiller.LoadSavedSnapshot();
-            var sb = new System.Text.StringBuilder();
-            sb.AppendLine($"Status: {snap.BadgeText}");
-            sb.AppendLine($"Behavior: {(_settings.KillerModeBehavior == KillerModeBehavior.PauseAndAutoRestore ? "Pause & Auto-Restore" : "Hard Kill (Keep Dead)")}");
-            sb.AppendLine($"Categories: DPI={_settings.KillerModeKillDpi}, VPN/Proxy={_settings.KillerModeKillVpnProxy}, MeshVPN={_settings.KillerModeIncludeMeshVpns}, WinINET={_settings.KillerModeCleanStaleSystemProxy}");
-            sb.AppendLine();
-
-            if (snap.NeutralizedItems.Count > 0)
-            {
-                sb.AppendLine("Neutralized in this session:");
-                foreach (var item in snap.NeutralizedItems)
-                {
-                    sb.AppendLine($"• [{item.Kind}] {item.Name} ({item.Category}) — {item.Detail}");
-                }
-            }
-            else
-            {
-                sb.AppendLine("Neutralized in this session: None (0 active conflicts).");
-            }
-
-            if (saved != null && saved.HasAnyRestorableItem)
-            {
-                sb.AppendLine();
-                sb.AppendLine($"Saved Restore Snapshot ({saved.CapturedAtUtc.ToLocalTime():HH:mm:ss}):");
-                sb.AppendLine($"• Tasks: {saved.Tasks.Count} | Services: {saved.Services.Count} | Processes: {saved.Processes.Count} | WinINET Proxy Cleared: {saved.WinInetProxy?.Cleared == true}");
-            }
-
-            MessageBox.Show(sb.ToString().Trim(), "Killer Mode — Conflict Breakdown", MessageBoxButton.OK, MessageBoxImage.Information);
         }
 
         private async void BtnResetDns_Click(object sender, RoutedEventArgs e)
@@ -1923,32 +1625,6 @@ namespace RyanDPI
                 ShowNotice(
                     ok ? LocalizationService.T("Msg_DnsResetOk") : LocalizationService.T("Msg_DnsResetWarn"),
                     ok);
-                NavHome.IsChecked = true;
-            }
-            finally
-            {
-                SetBusy(false);
-                await RefreshStatusAsync();
-            }
-        }
-
-        private async void BtnCleanLegacy_Click(object sender, RoutedEventArgs e)
-        {
-            if (_isBusy) return;
-
-            var confirm = MessageBox.Show(
-                LocalizationService.T("Confirm_CleanLegacyBody"),
-                LocalizationService.T("Confirm_CleanLegacyTitle"),
-                MessageBoxButton.YesNo,
-                MessageBoxImage.Question);
-
-            if (confirm != MessageBoxResult.Yes) return;
-
-            SetBusy(true, showProgressCard: false);
-            try
-            {
-                var res = await _engine.CleanupLegacyServicesAsync(includeCurrentRyanDpi: false, includeExternalThirdParty: true);
-                ShowNotice(res.Message, res.Success);
                 NavHome.IsChecked = true;
             }
             finally

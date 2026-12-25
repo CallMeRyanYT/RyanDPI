@@ -113,7 +113,11 @@ import com.ryandpi.android.engine.VpnStatus
 import com.ryandpi.android.engine.VpnUiState
 import com.ryandpi.android.network.AndroidUpdateInfo
 import com.ryandpi.android.network.SelfTestItem
+import com.ryandpi.android.network.StrategyScanEntry
 import com.ryandpi.android.service.RyanDpiVpnService
+import com.ryandpi.android.vpn.ActiveTunnelEngineMode
+import com.ryandpi.android.vpn.AndroidVpnProfile
+import com.ryandpi.android.vpn.VpnProfileRepository
 import kotlinx.coroutines.delay
 import java.util.Locale
 
@@ -135,8 +139,22 @@ fun RyanDpiMainScreen(
     settingsDirtyWhileConnected: Boolean,
     installedApps: List<InstalledAppItem>,
     isBatteryUnrestricted: Boolean,
+    vpnProfileStore: VpnProfileRepository.ProfileStoreState = VpnProfileRepository.ProfileStoreState(),
+    testingVpnProfileIds: Set<String> = emptySet(),
+    isTestingAllVpnProfiles: Boolean = false,
+    strategyScanResults: List<StrategyScanEntry> = emptyList(),
+    isScanningStrategies: Boolean = false,
+    strategyScanStatus: String = "",
     onDismissUpdate: (AndroidUpdateInfo) -> Unit = {},
     onToggleConnection: () -> Unit,
+    onToggleVpnConnect: (String) -> Unit = {},
+    onSelectVpnProfile: (String) -> Unit = {},
+    onDeleteVpnProfile: (String) -> Unit = {},
+    onImportVpnFile: () -> Unit = {},
+    onImportPastedVpnConfig: (String, String) -> Unit = { _, _ -> },
+    onTestVpnProfile: (AndroidVpnProfile) -> Unit = {},
+    onTestAllVpnProfiles: () -> Unit = {},
+    onRunStrategyScan: () -> Unit = {},
     onReconnectApply: () -> Unit,
     onRunSelfTest: () -> Unit,
     onUpdateSettings: (RyanDpiSettings, Boolean) -> Unit,
@@ -175,10 +193,10 @@ fun RyanDpiMainScreen(
             onToggleTheme = onToggleTheme
         )
 
-        // 3-Tab Segmented Navigation Pill (RyanDPI | Settings | Diagnostics & Logs)
+        // 4-Tab Segmented Navigation Pill (RyanDPI | RyanVPN | Settings | Tools)
         SegmentedTabBar(
             selectedTab = selectedTab,
-            tabs = listOf("RyanDPI", s.tabSettings, s.tabTools),
+            tabs = listOf("RyanDPI", "RyanVPN", s.tabSettings, s.tabTools),
             onSelectTab = { selectedTab = it }
         )
 
@@ -191,15 +209,32 @@ fun RyanDpiMainScreen(
                     strings = s,
                     selfTestResults = selfTestResults,
                     isTesting = isTesting,
+                    strategyScanResults = strategyScanResults,
+                    isScanningStrategies = isScanningStrategies,
+                    strategyScanStatus = strategyScanStatus,
                     updateInfo = updateInfo,
                     updateDownloadPct = updateDownloadPct,
                     updateStatusMsg = updateStatusMsg,
                     onToggleConnection = onToggleConnection,
                     onRunSelfTest = onRunSelfTest,
+                    onRunStrategyScan = onRunStrategyScan,
                     onStartUpdateDownload = onStartUpdateDownload,
                     onDismissUpdate = onDismissUpdate
                 )
-                1 -> SettingsTab(
+                1 -> RyanVpnTab(
+                    profileStore = vpnProfileStore,
+                    vpnState = vpnState,
+                    testingProfileIds = testingVpnProfileIds,
+                    isTestingAll = isTestingAllVpnProfiles,
+                    onToggleVpnConnect = onToggleVpnConnect,
+                    onSelectProfile = onSelectVpnProfile,
+                    onDeleteProfile = onDeleteVpnProfile,
+                    onImportFileClick = onImportVpnFile,
+                    onImportPastedConfig = onImportPastedVpnConfig,
+                    onTestProfile = onTestVpnProfile,
+                    onTestAllProfiles = onTestAllVpnProfiles
+                )
+                2 -> SettingsTab(
                     settings = settings,
                     vpnState = vpnState,
                     strings = s,
@@ -454,17 +489,21 @@ private fun HomeTab(
     strings: AppStrings,
     selfTestResults: List<SelfTestItem>,
     isTesting: Boolean,
+    strategyScanResults: List<StrategyScanEntry>,
+    isScanningStrategies: Boolean,
+    strategyScanStatus: String,
     updateInfo: AndroidUpdateInfo?,
     updateDownloadPct: Int?,
     updateStatusMsg: String?,
     onToggleConnection: () -> Unit,
     onRunSelfTest: () -> Unit,
+    onRunStrategyScan: () -> Unit,
     onStartUpdateDownload: (AndroidUpdateInfo) -> Unit,
     onDismissUpdate: (AndroidUpdateInfo) -> Unit
 ) {
     val c = LocalRyanDpiColors.current
-    val isConnected = vpnState.status == VpnStatus.CONNECTED
-    val isConnecting = vpnState.status == VpnStatus.CONNECTING
+    val isConnected = vpnState.status == VpnStatus.CONNECTED && vpnState.activeEngineMode == ActiveTunnelEngineMode.DPI_BYPASS
+    val isConnecting = vpnState.status == VpnStatus.CONNECTING && vpnState.activeEngineMode == ActiveTunnelEngineMode.DPI_BYPASS
 
     Column(
         modifier = Modifier
@@ -772,6 +811,99 @@ private fun HomeTab(
                     fontSize = 10.5.sp,
                     textAlign = TextAlign.Center
                 )
+            }
+        }
+
+        // 1-Click Auto-Find Working Strategy Scanner Card (TR / RU TSPU / GLOBAL)
+        if (settings.region != RegionPreset.BRAZIL) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = c.bgCard,
+                border = BorderStroke(1.dp, c.borderSubtle)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Auto-Find Working Strategy (${when (settings.region) { RegionPreset.RUSSIA -> "RU / TSPU"; RegionPreset.TURKEY -> "TR"; else -> "GLOBAL" }})",
+                                color = c.textPrimary,
+                                fontSize = 14.5.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = if (settings.activeStrategyLabel.isNotBlank())
+                                    "Saved: ${settings.activeStrategyLabel}"
+                                else
+                                    "Tests real TLS to Discord / YouTube / blocked sites & auto-saves the fastest strategy.",
+                                color = c.textSecondary,
+                                fontSize = 11.5.sp,
+                                lineHeight = 15.sp
+                            )
+                        }
+                    }
+
+                    Button(
+                        onClick = onRunStrategyScan,
+                        enabled = !isScanningStrategies,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = c.accentRed, contentColor = c.onAccent),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (isScanningStrategies) {
+                            CircularProgressIndicator(
+                                color = c.onAccent,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(strategyScanStatus.ifBlank { "Scanning strategies..." }, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        } else {
+                            Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Auto-Find Working Strategy", fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    if (strategyScanResults.isNotEmpty()) {
+                        strategyScanResults.forEach { entry ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(c.bgCardAlt)
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(if (entry.passedCount >= 3) c.success else if (entry.passedCount > 0) c.warning else c.danger)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(entry.candidate.name, color = c.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(entry.detail, color = c.textSecondary, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = if (entry.passedCount > 0 && entry.avgLatencyMs > 0) "${entry.passedCount}/${entry.totalCount} • ${entry.avgLatencyMs}ms" else "${entry.passedCount}/${entry.totalCount}",
+                                    color = if (entry.passedCount >= 3) c.success else c.textMuted,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 

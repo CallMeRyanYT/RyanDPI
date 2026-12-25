@@ -126,14 +126,5 @@ namespace RyanDPI.Services
                 return new CommandResult(-1, string.Empty, ex.Message);
             }
         }
-
-        public static CommandResult RunPowerShell(string script, int timeoutMs = 45000)
-        {
-            var bytes = Encoding.Unicode.GetBytes(script);
-            var encoded = Convert.ToBase64String(bytes);
-            return RunArgs("powershell.exe",
-                new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded },
-                timeoutMs);
-        }
     }
 }

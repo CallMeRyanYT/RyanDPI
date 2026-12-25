@@ -1,8 +1,5 @@
 using System.Diagnostics;
 using System.IO;
-using System.Text;
-using System.Text.Json;
-using System.Text.Json.Serialization;
 using RyanDPI.Models;
 
 namespace RyanDPI.Services
@@ -24,6 +21,7 @@ namespace RyanDPI.Services
     public sealed class ExternalDpiConflictItem
     {
         public string Kind { get; init; } = string.Empty; // "Process", "Service", "Driver"
+        public string Category { get; init; } = string.Empty; // "DPI", "VPN"
         public string Name { get; init; } = string.Empty;
         public string Detail { get; init; } = string.Empty;
         public int? Pid { get; init; }
@@ -33,45 +31,21 @@ namespace RyanDPI.Services
     public sealed class ExternalDpiConflictReport
     {
         public bool HasConflicts => Items.Count > 0;
+        public bool HasExternalDpiConflicts => Items.Any(i => i.Category == "DPI");
+        public bool HasExternalVpnConflicts => Items.Any(i => i.Category == "VPN");
         public List<ExternalDpiConflictItem> Items { get; init; } = new();
-        public bool HasPausedExternalState { get; init; }
         public string SummaryTools { get; init; } = string.Empty;
         public string BannerMessage { get; init; } = string.Empty;
     }
 
-    public sealed class PausedExternalDpiState
-    {
-        [JsonPropertyName("pausedAtUtc")]
-        public DateTime PausedAtUtc { get; set; } = DateTime.UtcNow;
-
-        [JsonPropertyName("pausedServices")]
-        public List<string> PausedServices { get; set; } = new();
-
-        [JsonPropertyName("stoppedExecutables")]
-        public List<PausedProcessRecord> StoppedExecutables { get; set; } = new();
-    }
-
-    public sealed class PausedProcessRecord
-    {
-        [JsonPropertyName("name")]
-        public string Name { get; set; } = string.Empty;
-
-        [JsonPropertyName("executablePath")]
-        public string ExecutablePath { get; set; } = string.Empty;
-
-        [JsonPropertyName("workingDirectory")]
-        public string WorkingDirectory { get; set; } = string.Empty;
-    }
-
     /// <summary>
-    /// Detects conflicting external DPI bypass tools (zapret, winws, winws2, GoodbyeDPI, foreign ciadpi,
-    /// foreign WinDivert/WinDivert14 drivers) WITHOUT silently deleting or corrupting user installations.
-    /// Provides reversible temporary Pause / Resume and protects diagnostics from false positives.
+    /// Strictly READ-ONLY conflict inspector for RyanPrivacy.
+    /// Inspects running process names and Windows service states via native APIs ONLY — NEVER
+    /// terminates external processes, NEVER stops foreign services, NEVER touches scheduled tasks,
+    /// and NEVER modifies another app's files or proxy settings.
     /// </summary>
     public static class ExternalDpiConflictService
     {
-        private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
-
         public static readonly string[] ExternalDpiProcessNames =
         {
             "winws",
@@ -82,15 +56,51 @@ namespace RyanDPI.Services
             "spoofdpi"
         };
 
-        public static readonly string[] KnownExternalServiceNames =
+        public static readonly string[] ExternalVpnProcessNames =
+        {
+            "warp-svc",
+            "Cloudflare WARP",
+            "ProtonVPN",
+            "ProtonVPNService",
+            "AmneziaVPN",
+            "amneziawg",
+            "wireguard",
+            "openvpn",
+            "hiddify",
+            "HiddifyCli",
+            "nekoray",
+            "nekobox",
+            "nekobox_core",
+            "v2rayN",
+            "xray",
+            "mihomo",
+            "clash",
+            "sing-box"
+        };
+
+        public static readonly string[] KnownExternalDpiServicePrefixes =
         {
             "zapret",
-            "zapret1",
-            "zapret2",
-            "GoodbyeDPI",
-            "winws1",
-            "winws2",
-            "ByeDPI"
+            "winws",
+            "goodbyedpi",
+            "byedpi"
+        };
+
+        public static readonly string[] KnownExternalVpnServicePrefixes =
+        {
+            "CloudflareWARP",
+            "ProtonVPN",
+            "AmneziaVPN",
+            "AmneziaWG",
+            "WireGuardTunnel$",
+            "OpenVPNService",
+            "nordvpn-service",
+            "MullvadVPN",
+            "Surfshark",
+            "ExpressVPN",
+            "WindscribeService",
+            "AdGuardVPN",
+            "OutlineService"
         };
 
         public static readonly string[] WinDivertDriverNames =
@@ -99,49 +109,49 @@ namespace RyanDPI.Services
             "WinDivert14"
         };
 
-        public static string PausedStateFilePath =>
-            Path.Combine(RyanDpiSettings.RyanPrivacyDataDirectory, "runtime", "paused-external-dpi.json");
-
-        public static bool HasPausedExternalDpiState() => File.Exists(PausedStateFilePath);
-
         /// <summary>
-        /// Pure, unit-testable classifier that distinguishes RyanPrivacy's own staged engine processes/WinDivert
-        /// from foreign/external DPI tools like zapret, winws, winws2, GoodbyeDPI, and foreign ciadpi.
+        /// Pure, unit-testable read-only classifier that distinguishes RyanPrivacy's own staged engine
+        /// processes/WinDivert from external DPI bypass tools (zapret, winws, GoodbyeDPI, foreign ciadpi)
+        /// and external VPN clients (WARP, Proton, Amnezia, WireGuard, OpenVPN, Clash, Hiddify, etc.).
         /// </summary>
         public static ExternalDpiConflictReport ClassifyConflicts(
             IEnumerable<RunningProcessSnapshot> runningProcesses,
             IEnumerable<ServiceSnapshot> services,
             string ownEngineRootDir,
             bool ownWinWsEngineRunning,
-            int? ownWinWsPid = null,
-            bool hasPausedState = false)
+            int? ownWinWsPid = null)
         {
             var items = new List<ExternalDpiConflictItem>();
             var ownRootNorm = NormalizeDir(ownEngineRootDir);
             var appBaseNorm = NormalizeDir(AppDomain.CurrentDomain.BaseDirectory);
+            var ownDataNorm = NormalizeDir(RyanDpiSettings.RyanPrivacyDataDirectory);
+
+            bool IsOwnedByRyanPrivacy(string? exePath)
+            {
+                var norm = NormalizeDir(exePath);
+                if (string.IsNullOrEmpty(norm)) return false;
+                return (!string.IsNullOrEmpty(ownRootNorm) && norm.StartsWith(ownRootNorm, StringComparison.OrdinalIgnoreCase)) ||
+                       (!string.IsNullOrEmpty(appBaseNorm) && norm.StartsWith(appBaseNorm, StringComparison.OrdinalIgnoreCase)) ||
+                       (!string.IsNullOrEmpty(ownDataNorm) && norm.StartsWith(ownDataNorm, StringComparison.OrdinalIgnoreCase));
+            }
 
             foreach (var p in runningProcesses)
             {
                 if (string.IsNullOrWhiteSpace(p.ProcessName)) continue;
-                var procLower = p.ProcessName.Trim().ToLowerInvariant();
-                if (!ExternalDpiProcessNames.Contains(procLower, StringComparer.OrdinalIgnoreCase))
-                    continue;
+                var procTrim = p.ProcessName.Trim();
 
-                if (ownWinWsPid.HasValue && p.Pid == ownWinWsPid.Value)
-                    continue;
+                bool isDpi = ExternalDpiProcessNames.Contains(procTrim, StringComparer.OrdinalIgnoreCase);
+                bool isVpn = !isDpi && ExternalVpnProcessNames.Contains(procTrim, StringComparer.OrdinalIgnoreCase);
+                if (!isDpi && !isVpn) continue;
 
-                var exeNorm = NormalizeDir(p.ExecutablePath);
-                bool ownedByRyanPrivacy =
-                    (!string.IsNullOrEmpty(ownRootNorm) && exeNorm.StartsWith(ownRootNorm, StringComparison.OrdinalIgnoreCase)) ||
-                    (!string.IsNullOrEmpty(appBaseNorm) && exeNorm.StartsWith(appBaseNorm, StringComparison.OrdinalIgnoreCase));
-
-                if (ownedByRyanPrivacy)
-                    continue;
+                if (ownWinWsPid.HasValue && p.Pid == ownWinWsPid.Value) continue;
+                if (IsOwnedByRyanPrivacy(p.ExecutablePath)) continue;
 
                 items.Add(new ExternalDpiConflictItem
                 {
                     Kind = "Process",
-                    Name = $"{p.ProcessName}.exe",
+                    Category = isDpi ? "DPI" : "VPN",
+                    Name = $"{procTrim}.exe",
                     Pid = p.Pid,
                     ExecutablePath = p.ExecutablePath,
                     Detail = string.IsNullOrWhiteSpace(p.ExecutablePath)
@@ -160,21 +170,39 @@ namespace RyanDPI.Services
                 if (s.State != ComponentState.Running) continue;
                 if (string.IsNullOrWhiteSpace(s.ServiceName)) continue;
                 if (s.ServiceName.Equals(RyanDpiEngineService.EngineServiceName, StringComparison.OrdinalIgnoreCase) ||
-                    s.ServiceName.Equals(RyanDpiEngineService.RouterServiceName, StringComparison.OrdinalIgnoreCase))
+                    s.ServiceName.Equals(RyanDpiEngineService.RouterServiceName, StringComparison.OrdinalIgnoreCase) ||
+                    s.ServiceName.Equals(Vpn.RyanVpnController.VpnServiceName, StringComparison.OrdinalIgnoreCase) ||
+                    s.ServiceName.Equals(DnsService.DnsCryptServiceName, StringComparison.OrdinalIgnoreCase))
                     continue;
 
-                bool isZapretFamily = s.ServiceName.StartsWith("zapret", StringComparison.OrdinalIgnoreCase);
-                bool isKnownExternal = isZapretFamily ||
-                    KnownExternalServiceNames.Any(k => k.Equals(s.ServiceName, StringComparison.OrdinalIgnoreCase));
+                if (IsOwnedByRyanPrivacy(s.BinaryPath)) continue;
 
-                if (isKnownExternal)
+                bool isDpiSvc = KnownExternalDpiServicePrefixes.Any(prefix =>
+                    s.ServiceName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+                if (isDpiSvc)
                 {
                     items.Add(new ExternalDpiConflictItem
                     {
                         Kind = "Service",
+                        Category = "DPI",
                         Name = s.ServiceName,
                         ExecutablePath = s.BinaryPath,
                         Detail = $"Active Windows service ({s.ServiceName})"
+                    });
+                    continue;
+                }
+
+                bool isVpnSvc = KnownExternalVpnServicePrefixes.Any(prefix =>
+                    s.ServiceName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+                if (isVpnSvc)
+                {
+                    items.Add(new ExternalDpiConflictItem
+                    {
+                        Kind = "Service",
+                        Category = "VPN",
+                        Name = s.ServiceName,
+                        ExecutablePath = s.BinaryPath,
+                        Detail = $"Active VPN service ({s.ServiceName})"
                     });
                     continue;
                 }
@@ -185,6 +213,7 @@ namespace RyanDPI.Services
                     items.Add(new ExternalDpiConflictItem
                     {
                         Kind = "Driver",
+                        Category = "DPI",
                         Name = s.ServiceName,
                         Detail = $"Active kernel WinDivert driver ({s.ServiceName})"
                     });
@@ -197,165 +226,66 @@ namespace RyanDPI.Services
                 .ToList();
             var summaryTools = string.Join(", ", toolLabels);
             var banner = items.Count > 0
-                ? $"External DPI detected ({summaryTools}) — running two DPI bypasses together causes high ping (400+ ms) and invalidates diagnostics."
+                ? $"Another DPI/VPN tool is running ({summaryTools}). Close it manually for best ping and accurate diagnostics."
                 : string.Empty;
 
             return new ExternalDpiConflictReport
             {
                 Items = items,
-                HasPausedExternalState = hasPausedState,
                 SummaryTools = summaryTools,
                 BannerMessage = banner
             };
         }
 
+        /// <summary>
+        /// Strictly read-only live scan using native .NET Process APIs and native Win32 SCM enumeration.
+        /// Never spawns powershell.exe, sc.exe, or taskkill.exe, and never modifies any external process/service.
+        /// </summary>
         public static ExternalDpiConflictReport DetectConflicts(bool? ownWinWsRunningOverride = null)
         {
             bool ownWinWsRunning = ownWinWsRunningOverride ?? IsOwnWinWsServiceActive();
             var procs = SnapshotExternalProcesses();
-            var svcs = SnapshotExternalServices();
+            var svcs = SnapshotExternalServicesNative();
             return ClassifyConflicts(
                 procs,
                 svcs,
                 RyanDpiEngineService.EngineRootDir,
                 ownWinWsRunning,
-                ownWinWsPid: null,
-                hasPausedState: HasPausedExternalDpiState());
+                ownWinWsPid: null);
         }
 
         /// <summary>
-        /// Safely pauses active external DPI services/processes temporarily (NEVER deletes services or files!),
-        /// saving their state so the user can resume them cleanly later.
+        /// Checks read-only whether any foreign process (outside RyanPrivacy's directory) currently uses WinDivert
+        /// (such as user-installed zapret/winws/GoodbyeDPI), so RyanPrivacy never interferes with their handle.
         /// </summary>
-        public static async Task<(bool Success, string Message)> PauseExternalDpiTemporarilyAsync()
+        public static bool HasForeignWinDivertOwner()
         {
-            return await Task.Run(() =>
+            var ownRootNorm = NormalizeDir(RyanDpiEngineService.EngineRootDir);
+            var appBaseNorm = NormalizeDir(AppDomain.CurrentDomain.BaseDirectory);
+
+            foreach (var name in new[] { "winws", "winws2", "goodbyedpi" })
             {
                 try
                 {
-                    var report = DetectConflicts();
-                    if (!report.HasConflicts)
-                    {
-                        return (true, "No active external DPI tools detected.");
-                    }
-
-                    var state = new PausedExternalDpiState { PausedAtUtc = DateTime.UtcNow };
-                    var stoppedNames = new List<string>();
-
-                    // 1. Stop external DPI services cleanly (NEVER delete them!)
-                    foreach (var svc in report.Items.Where(i => i.Kind == "Service"))
-                    {
-                        LogService.Info($"[ExternalDPI] Temporarily stopping service '{svc.Name}' (preserving installation)...");
-                        ServiceControlHelper.StopService(svc.Name, 8000);
-                        state.PausedServices.Add(svc.Name);
-                        stoppedNames.Add(svc.Name);
-                    }
-
-                    // 2. Terminate standalone external DPI processes (non-service zapret/winws/goodbyedpi scripts)
-                    foreach (var procItem in report.Items.Where(i => i.Kind == "Process" && i.Pid.HasValue))
+                    foreach (var p in Process.GetProcessesByName(name))
                     {
                         try
                         {
-                            using var p = Process.GetProcessById(procItem.Pid!.Value);
-                            if (!p.HasExited)
-                            {
-                                string exePath = procItem.ExecutablePath;
-                                if (string.IsNullOrWhiteSpace(exePath))
-                                {
-                                    try { exePath = p.MainModule?.FileName ?? string.Empty; } catch { }
-                                }
-
-                                LogService.Info($"[ExternalDPI] Temporarily stopping external process {procItem.Name} (PID {procItem.Pid})...");
-                                p.Kill(entireProcessTree: true);
-                                p.WaitForExit(3000);
-
-                                if (!string.IsNullOrWhiteSpace(exePath) && File.Exists(exePath))
-                                {
-                                    state.StoppedExecutables.Add(new PausedProcessRecord
-                                    {
-                                        Name = procItem.Name,
-                                        ExecutablePath = exePath,
-                                        WorkingDirectory = Path.GetDirectoryName(exePath) ?? string.Empty
-                                    });
-                                }
-                                stoppedNames.Add(procItem.Name);
-                            }
+                            string path = string.Empty;
+                            try { path = p.MainModule?.FileName ?? string.Empty; } catch { }
+                            var norm = NormalizeDir(path);
+                            bool isOwn =
+                                (!string.IsNullOrEmpty(ownRootNorm) && norm.StartsWith(ownRootNorm, StringComparison.OrdinalIgnoreCase)) ||
+                                (!string.IsNullOrEmpty(appBaseNorm) && norm.StartsWith(appBaseNorm, StringComparison.OrdinalIgnoreCase));
+                            if (!isOwn) return true;
                         }
-                        catch (Exception ex)
-                        {
-                            LogService.Warn($"[ExternalDPI] Could not stop {procItem.Name}: {ex.Message}");
-                        }
+                        catch { }
+                        finally { try { p.Dispose(); } catch { } }
                     }
-
-                    // 3. Stop orphaned foreign WinDivert drivers if our own WinWS isn't running
-                    if (!IsOwnWinWsServiceActive())
-                    {
-                        foreach (var drv in report.Items.Where(i => i.Kind == "Driver"))
-                        {
-                            ServiceControlHelper.StopService(drv.Name, 5000);
-                        }
-                    }
-
-                    Directory.CreateDirectory(Path.GetDirectoryName(PausedStateFilePath)!);
-                    File.WriteAllText(
-                        PausedStateFilePath,
-                        JsonSerializer.Serialize(state, new JsonSerializerOptions { WriteIndented = true }),
-                        Utf8NoBom);
-
-                    var msg = stoppedNames.Count > 0
-                        ? $"Temporarily paused external DPI ({string.Join(", ", stoppedNames.Distinct(StringComparer.OrdinalIgnoreCase))}). Your installation was NOT deleted — click Resume External DPI anytime to restore it."
-                        : "Cleared active external WinDivert handles cleanly.";
-                    LogService.Info($"[ExternalDPI] {msg}");
-                    return (true, msg);
                 }
-                catch (Exception ex)
-                {
-                    LogService.Warn($"[ExternalDPI] Pause error: {ex.Message}");
-                    return (false, $"Could not pause external DPI: {ex.Message}");
-                }
-            });
-        }
-
-        public static async Task<(bool Success, string Message)> ResumePausedExternalDpiAsync()
-        {
-            return await Task.Run(() =>
-            {
-                try
-                {
-                    if (!File.Exists(PausedStateFilePath))
-                    {
-                        return (false, "No previously paused external DPI state found.");
-                    }
-
-                    var json = File.ReadAllText(PausedStateFilePath, Utf8NoBom);
-                    var state = JsonSerializer.Deserialize<PausedExternalDpiState>(json);
-                    var resumed = new List<string>();
-
-                    if (state != null)
-                    {
-                        foreach (var svc in state.PausedServices.Distinct(StringComparer.OrdinalIgnoreCase))
-                        {
-                            var res = CommandRunner.RunArgs("sc.exe", new[] { "start", svc }, 12000);
-                            if (res.ExitCode == 0 || res.CombinedOutput.Contains("1056"))
-                            {
-                                resumed.Add(svc);
-                            }
-                        }
-                    }
-
-                    try { File.Delete(PausedStateFilePath); } catch { }
-
-                    var note = resumed.Count > 0
-                        ? $"Resumed external DPI service(s): {string.Join(", ", resumed)}."
-                        : "Cleared paused external DPI state. If you ran zapret via a .bat/.cmd script, you can launch that script again now.";
-                    LogService.Info($"[ExternalDPI] {note}");
-                    return (true, note);
-                }
-                catch (Exception ex)
-                {
-                    return (false, $"Could not resume external DPI: {ex.Message}");
-                }
-            });
+                catch { }
+            }
+            return false;
         }
 
         private static bool IsOwnWinWsServiceActive()
@@ -364,8 +294,8 @@ namespace RyanDPI.Services
             {
                 if (ServiceControlHelper.QueryServiceState(RyanDpiEngineService.EngineServiceName) != ComponentState.Running)
                     return false;
-                var qc = CommandRunner.RunArgs("sc.exe", new[] { "qc", RyanDpiEngineService.EngineServiceName }, 5000);
-                return qc.StdOut.Contains("--service-winws", StringComparison.OrdinalIgnoreCase);
+                var binPath = ServiceControlHelper.QueryServiceBinaryPath(RyanDpiEngineService.EngineServiceName);
+                return binPath.Contains("--service-winws", StringComparison.OrdinalIgnoreCase);
             }
             catch
             {
@@ -376,7 +306,10 @@ namespace RyanDPI.Services
         private static List<RunningProcessSnapshot> SnapshotExternalProcesses()
         {
             var list = new List<RunningProcessSnapshot>();
-            foreach (var name in ExternalDpiProcessNames)
+            var namesToCheck = ExternalDpiProcessNames.Concat(ExternalVpnProcessNames)
+                .Distinct(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var name in namesToCheck)
             {
                 try
                 {
@@ -402,37 +335,29 @@ namespace RyanDPI.Services
             return list;
         }
 
-        private static List<ServiceSnapshot> SnapshotExternalServices()
+        private static List<ServiceSnapshot> SnapshotExternalServicesNative()
         {
             var list = new List<ServiceSnapshot>();
-            var checkedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            foreach (var name in KnownExternalServiceNames.Concat(WinDivertDriverNames))
+            // Native Win32 SCM enumeration (zero PowerShell / sc.exe spawns!)
+            foreach (var (svcName, state) in ServiceControlHelper.EnumerateRunningServicesAndDriversNative())
             {
-                checkedNames.Add(name);
-                var st = ServiceControlHelper.QueryServiceState(name);
-                if (st != ComponentState.NotInstalled)
-                {
-                    list.Add(new ServiceSnapshot { ServiceName = name, State = st });
-                }
-            }
+                if (!seen.Add(svcName)) continue;
+                bool relevant =
+                    KnownExternalDpiServicePrefixes.Any(p => svcName.StartsWith(p, StringComparison.OrdinalIgnoreCase)) ||
+                    KnownExternalVpnServicePrefixes.Any(p => svcName.StartsWith(p, StringComparison.OrdinalIgnoreCase)) ||
+                    WinDivertDriverNames.Any(d => svcName.Equals(d, StringComparison.OrdinalIgnoreCase));
+                if (!relevant) continue;
 
-            // Also scan SCM dynamically for any custom zapret* service name (e.g. zapret-discord-youtube)
-            try
-            {
-                var ps = CommandRunner.RunPowerShell(
-                    "Get-Service -Name 'zapret*','*winws*','*goodbyedpi*' -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Running' } | ForEach-Object { $_.Name }",
-                    6000);
-                foreach (var line in ps.StdOut.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                var binPath = ServiceControlHelper.QueryServiceBinaryPath(svcName);
+                list.Add(new ServiceSnapshot
                 {
-                    var svcName = line.Trim();
-                    if (!string.IsNullOrWhiteSpace(svcName) && checkedNames.Add(svcName))
-                    {
-                        list.Add(new ServiceSnapshot { ServiceName = svcName, State = ComponentState.Running });
-                    }
-                }
+                    ServiceName = svcName,
+                    State = state,
+                    BinaryPath = binPath
+                });
             }
-            catch { }
 
             return list;
         }

@@ -1,5 +1,6 @@
 package com.ryandpi.android.engine
 
+import com.ryandpi.android.vpn.ActiveTunnelEngineMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -29,7 +30,9 @@ data class VpnUiState(
     val errorMessage: String? = null,
     val vpnPssMb: Double = 0.0,
     val vpnRssMb: Double = 0.0,
-    val reconnectCount: Int = 0
+    val reconnectCount: Int = 0,
+    val activeEngineMode: ActiveTunnelEngineMode = ActiveTunnelEngineMode.DPI_BYPASS,
+    val activeVpnProfileName: String = ""
 )
 
 object VpnStateHolder {
@@ -44,11 +47,18 @@ object VpnStateHolder {
         _uiVisible.value = visible
     }
 
-    fun setConnecting(dnsMode: DnsMode, profile: BypassProfile) {
+    fun setConnecting(
+        dnsMode: DnsMode,
+        profile: BypassProfile,
+        engineMode: ActiveTunnelEngineMode = ActiveTunnelEngineMode.DPI_BYPASS,
+        vpnProfileName: String = ""
+    ) {
         _state.value = VpnUiState(
             status = VpnStatus.CONNECTING,
             activeDnsMode = dnsMode,
-            activeProfile = profile
+            activeProfile = profile,
+            activeEngineMode = engineMode,
+            activeVpnProfileName = vpnProfileName
         )
     }
 
@@ -58,7 +68,9 @@ object VpnStateHolder {
         networkLabel: String = "",
         reconnectCount: Int = 0,
         vpnPssMb: Double = 0.0,
-        vpnRssMb: Double = 0.0
+        vpnRssMb: Double = 0.0,
+        engineMode: ActiveTunnelEngineMode = ActiveTunnelEngineMode.DPI_BYPASS,
+        vpnProfileName: String = ""
     ) {
         _state.value = VpnUiState(
             status = VpnStatus.CONNECTED,
@@ -68,7 +80,9 @@ object VpnStateHolder {
             activeProfile = profile,
             reconnectCount = reconnectCount,
             vpnPssMb = vpnPssMb,
-            vpnRssMb = vpnRssMb
+            vpnRssMb = vpnRssMb,
+            activeEngineMode = engineMode,
+            activeVpnProfileName = vpnProfileName
         )
     }
 
@@ -76,10 +90,14 @@ object VpnStateHolder {
         _state.value = VpnUiState(status = VpnStatus.DISCONNECTED)
     }
 
-    fun setError(message: String) {
+    fun setError(
+        message: String,
+        engineMode: ActiveTunnelEngineMode = ActiveTunnelEngineMode.DPI_BYPASS
+    ) {
         _state.value = VpnUiState(
             status = VpnStatus.ERROR,
-            errorMessage = message
+            errorMessage = message,
+            activeEngineMode = engineMode
         )
     }
 

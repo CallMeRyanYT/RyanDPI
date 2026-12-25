@@ -84,8 +84,10 @@ object UpdateChecker {
     private const val PREFS_UPDATE = "ryanprivacy_updater"
     private const val KEY_DISMISSED_VERSION = "dismissed_update_version"
 
+    // Match SemVer x.y.z (plus real pre-release tags like -beta.1/-rc.1) without swallowing platform suffixes like -android or -arm64!
     private val ASSET_VERSION_REGEX = Regex(
-        """(?:^|[-_vV])(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?=\.apk$|[-_.])"""
+        """(?:^|[-_vV])(\d+\.\d+\.\d+(?:-(?:alpha|beta|rc|pre|dev|preview)[0-9A-Za-z.-]*)?)(?=\.apk$|[-_.])""",
+        RegexOption.IGNORE_CASE
     )
 
     private val TRUSTED_HOSTS = setOf(
@@ -114,6 +116,33 @@ object UpdateChecker {
             .edit()
             .putString(KEY_DISMISSED_VERSION, version.trim())
             .apply()
+    }
+
+    fun getInstalledVersionName(context: Context): String {
+        return runCatching {
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageInfo(context.packageName, 0)
+            }
+            info.versionName?.takeIf { it.isNotBlank() } ?: BuildConfig.VERSION_NAME
+        }.getOrDefault(BuildConfig.VERSION_NAME)
+    }
+
+    fun getInstalledVersionCode(context: Context): Long {
+        return runCatching {
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageInfo(context.packageName, 0)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode else {
+                @Suppress("DEPRECATION")
+                info.versionCode.toLong()
+            }
+        }.getOrDefault(BuildConfig.VERSION_CODE.toLong())
     }
 
     suspend fun checkForUpdate(
@@ -224,14 +253,14 @@ object UpdateChecker {
             }
 
             if (chosenUrl.isBlank()) {
+                // Graceful handling if a desktop-only release lacks an APK: never trigger false update prompts or errors
                 return AndroidUpdateInfo(
-                    success = false,
+                    success = true,
                     updateAvailable = false,
                     currentVersion = currentSemVer.toString(),
-                    latestVersion = tagSemVer.toString(),
+                    latestVersion = currentSemVer.toString(),
                     releaseName = releaseName,
-                    releaseUrl = releaseUrl,
-                    errorMessage = "No Android APK found in release $tagName."
+                    releaseUrl = releaseUrl
                 )
             }
 
@@ -407,13 +436,15 @@ object UpdateChecker {
                 info.versionCode.toLong()
             }
 
-            val isNewerBySemVer = isRemoteNewer(apkVerName, BuildConfig.VERSION_NAME)
-            val isNewerByCode = apkVerCode > BuildConfig.VERSION_CODE.toLong()
+            val installedVerName = getInstalledVersionName(context)
+            val installedVerCode = getInstalledVersionCode(context)
+            val isNewerBySemVer = isRemoteNewer(apkVerName, installedVerName)
+            val isNewerByCode = apkVerCode > installedVerCode
 
             if (!isNewerBySemVer && !isNewerByCode) {
                 return Result.failure(
                     IllegalStateException(
-                        "Downloaded APK (v$apkVerName / code $apkVerCode) is not newer than installed v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})."
+                        "Downloaded APK (v$apkVerName / code $apkVerCode) is not newer than installed v$installedVerName (code $installedVerCode)."
                     )
                 )
             }

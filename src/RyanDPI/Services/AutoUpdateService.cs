@@ -841,51 +841,82 @@ namespace RyanDPI.Services
         }
 
         /// <summary>
-        /// Spawns a detached, self-cleaning updater script that waits for the current RyanDPI.exe
-        /// process to exit, silently applies the Installer or Portable update, and relaunches the new version.
+        /// Launches the verified update natively WITHOUT spawning hidden powershell.exe -ExecutionPolicy Bypass:
+        ///   - Installer mode: runs the SHA-256 verified Inno Setup installer directly with /VERYSILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS.
+        ///   - Portable ZIP mode: copies the current .NET binary to a temp helper directory and runs native C# --apply-portable-update.
         /// </summary>
         public bool LaunchUpdaterAndPrepareExit(UpdateCheckResult update, string downloadedFilePath)
         {
             try
             {
-                var updateDir = Path.GetDirectoryName(downloadedFilePath)
-                                ?? Path.Combine(Path.GetTempPath(), "RyanDPI-Update");
-                var scriptPath = Path.Combine(updateDir, "apply_update.ps1");
                 var currentPid = Environment.ProcessId;
-                var currentExe = Environment.ProcessPath
-                                 ?? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "RyanPrivacy.exe");
                 var targetDir = NormalizeDirPath(AppDomain.CurrentDomain.BaseDirectory);
                 var newVersionStr = update.LatestVersion?.ToString() ?? update.LatestVersionTag.TrimStart('v', 'V');
-                var updaterLogPath = Path.Combine(LogService.LogsDirectory, "updater.log");
-
-                string scriptContent = update.InstallMode == UpdateInstallMode.Installer
-                    ? BuildInstallerUpdateScript(currentPid, downloadedFilePath, currentExe, newVersionStr, updateDir, updaterLogPath)
-                    : BuildPortableUpdateScript(currentPid, downloadedFilePath, targetDir, currentExe, newVersionStr, updateDir, updaterLogPath);
-
-                File.WriteAllText(scriptPath, scriptContent, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
 
                 // Release single-instance mutex BEFORE launching updater so Inno Setup AppMutex never blocks
                 App.ReleaseSingleInstanceMutex();
 
-                var psi = new ProcessStartInfo
+                if (update.InstallMode == UpdateInstallMode.Installer)
                 {
-                    FileName = "powershell.exe",
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    WindowStyle = ProcessWindowStyle.Hidden,
-                    WorkingDirectory = updateDir
-                };
-                foreach (var a in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", scriptPath })
-                    psi.ArgumentList.Add(a);
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = downloadedFilePath,
+                        UseShellExecute = true,
+                        WorkingDirectory = Path.GetDirectoryName(downloadedFilePath) ?? Path.GetTempPath()
+                    };
+                    foreach (var a in new[] { "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS", "/SP-" })
+                        psi.ArgumentList.Add(a);
 
-                var proc = Process.Start(psi);
-                if (proc == null)
+                    var proc = Process.Start(psi);
+                    if (proc == null)
+                    {
+                        LogService.Error("Failed to start verified Inno Setup installer.");
+                        return false;
+                    }
+                    LogService.Info($"Launched verified native installer directly for v{newVersionStr}. Exiting current instance...");
+                    return true;
+                }
+
+                // Portable ZIP mode: stage self-contained updater copy outside targetDir and invoke native C# --apply-portable-update
+                var helperDir = Path.Combine(Path.GetTempPath(), "RyanPrivacy-PortableUpdater-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(helperDir);
+                foreach (var name in new[] { "RyanPrivacy.exe", "RyanPrivacy.dll", "RyanPrivacy.deps.json", "RyanPrivacy.runtimeconfig.json" })
                 {
-                    LogService.Error("Failed to start detached updater process.");
+                    var src = Path.Combine(targetDir, name);
+                    if (File.Exists(src))
+                    {
+                        File.Copy(src, Path.Combine(helperDir, name), overwrite: true);
+                    }
+                }
+
+                var helperExe = Path.Combine(helperDir, "RyanPrivacy.exe");
+                if (!File.Exists(helperExe))
+                {
+                    LogService.Error("Could not stage native portable updater helper.");
                     return false;
                 }
 
-                LogService.Info($"Launched detached auto-updater ({update.InstallMode}) for v{newVersionStr}. Exiting current instance...");
+                var portPsi = new ProcessStartInfo
+                {
+                    FileName = helperExe,
+                    WorkingDirectory = helperDir,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                portPsi.ArgumentList.Add("--apply-portable-update");
+                portPsi.ArgumentList.Add(currentPid.ToString());
+                portPsi.ArgumentList.Add(downloadedFilePath);
+                portPsi.ArgumentList.Add(targetDir);
+                portPsi.ArgumentList.Add(newVersionStr);
+
+                var portProc = Process.Start(portPsi);
+                if (portProc == null)
+                {
+                    LogService.Error("Failed to start native portable updater helper.");
+                    return false;
+                }
+
+                LogService.Info($"Launched native C# portable updater for v{newVersionStr} (zero PowerShell). Exiting current instance...");
                 return true;
             }
             catch (Exception ex)
@@ -893,164 +924,6 @@ namespace RyanDPI.Services
                 LogService.Error($"Failed to launch auto-updater: {ex.Message}");
                 return false;
             }
-        }
-
-        private static string BuildInstallerUpdateScript(
-            int parentPid, string installerPath, string fallbackExe, string newVersion, string tempDir, string logPath)
-        {
-            return $@"
-$ErrorActionPreference = 'Continue'
-$logFile = '{EscapePsSingleQuoted(logPath)}'
-function Write-ULog($msg) {{
-    try {{
-        $dir = Split-Path -Parent $logFile
-        if (-not (Test-Path $dir)) {{ New-Item -ItemType Directory -Path $dir -Force | Out-Null }}
-        Add-Content -Path $logFile -Value ""[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $msg"" -Encoding UTF8
-    }} catch {{}}
-}}
-
-Write-ULog 'Auto-updater started (Installer mode -> v{EscapePsSingleQuoted(newVersion)}). Waiting for PID {parentPid} to exit...'
-try {{
-    $proc = Get-Process -Id {parentPid} -ErrorAction SilentlyContinue
-    if ($proc) {{ $proc.WaitForExit(15000) | Out-Null }}
-}} catch {{}}
-$vpnWasRunning = $false
-try {{
-    $vpnSvc = Get-Service -Name 'RyanPrivacyVpn' -ErrorAction SilentlyContinue
-    if ($vpnSvc -and $vpnSvc.Status -eq 'Running') {{
-        $vpnWasRunning = $true
-        Write-ULog 'Pausing 24/7 RyanPrivacyVpn service while updating binaries...'
-        Stop-Service -Name 'RyanPrivacyVpn' -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 900
-    }}
-}} catch {{}}
-Start-Sleep -Milliseconds 600
-
-$installer = '{EscapePsSingleQuoted(installerPath)}'
-$argsList = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /SP-'
-Write-ULog ""Running installer: $installer $argsList""
-
-$exitCode = -1
-try {{
-    $p = Start-Process -FilePath $installer -ArgumentList $argsList -Wait -PassThru
-    $exitCode = $p.ExitCode
-    Write-ULog ""Installer finished with exit code: $exitCode""
-}} catch {{
-    Write-ULog ""Installer launch exception: $($_.Exception.Message)""
-}}
-
-$launchExe = '{EscapePsSingleQuoted(fallbackExe)}'
-try {{
-    foreach ($regRoot in @('HKLM:\SOFTWARE\RyanPrivacy', 'HKLM:\SOFTWARE\RyanDPI')) {{
-        $regPath = (Get-ItemProperty -Path $regRoot -Name 'InstallPath' -ErrorAction SilentlyContinue).InstallPath
-        if ($regPath) {{
-            foreach ($exeName in @('RyanPrivacy.exe', 'RyanDPI.exe')) {{
-                $candidate = Join-Path $regPath $exeName
-                if (Test-Path $candidate) {{ $launchExe = $candidate; break }}
-            }}
-        }}
-    }}
-}} catch {{}}
-
-if ($vpnWasRunning) {{
-    try {{
-        Write-ULog 'Restarting 24/7 RyanPrivacyVpn service after update...'
-        Start-Service -Name 'RyanPrivacyVpn' -ErrorAction SilentlyContinue
-    }} catch {{}}
-}}
-if (Test-Path $launchExe) {{
-    try {{ Start-Process -FilePath 'ie4uinit.exe' -ArgumentList '-show' -WindowStyle Hidden -ErrorAction SilentlyContinue }} catch {{}}
-    if ($exitCode -eq 0) {{
-        Write-ULog ""Relaunching updated app: $launchExe --updated {EscapePsSingleQuoted(newVersion)}""
-        Start-Process -FilePath $launchExe -ArgumentList '--updated {EscapePsSingleQuoted(newVersion)}'
-    }} else {{
-        Write-ULog ""Installer did not succeed (exit=$exitCode); relaunching existing app.""
-        Start-Process -FilePath $launchExe -ArgumentList '--no-update-check'
-    }}
-}}
-
-Start-Sleep -Seconds 2
-try {{ Remove-Item -Path '{EscapePsSingleQuoted(tempDir)}' -Recurse -Force -ErrorAction SilentlyContinue }} catch {{}}
-";
-        }
-
-        private static string BuildPortableUpdateScript(
-            int parentPid, string zipPath, string targetDir, string fallbackExe, string newVersion, string tempDir, string logPath)
-        {
-            return $@"
-$ErrorActionPreference = 'Stop'
-$logFile = '{EscapePsSingleQuoted(logPath)}'
-function Write-ULog($msg) {{
-    try {{
-        $dir = Split-Path -Parent $logFile
-        if (-not (Test-Path $dir)) {{ New-Item -ItemType Directory -Path $dir -Force | Out-Null }}
-        Add-Content -Path $logFile -Value ""[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $msg"" -Encoding UTF8
-    }} catch {{}}
-}}
-
-Write-ULog 'Auto-updater started (Portable mode -> v{EscapePsSingleQuoted(newVersion)}). Waiting for PID {parentPid} to exit...'
-try {{
-    $proc = Get-Process -Id {parentPid} -ErrorAction SilentlyContinue
-    if ($proc) {{ $proc.WaitForExit(15000) | Out-Null }}
-}} catch {{}}
-$vpnWasRunning = $false
-try {{
-    $vpnSvc = Get-Service -Name 'RyanPrivacyVpn' -ErrorAction SilentlyContinue
-    if ($vpnSvc -and $vpnSvc.Status -eq 'Running') {{
-        $vpnWasRunning = $true
-        Write-ULog 'Pausing 24/7 RyanPrivacyVpn service while updating portable binaries...'
-        Stop-Service -Name 'RyanPrivacyVpn' -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 900
-    }}
-}} catch {{}}
-Start-Sleep -Milliseconds 700
-
-$updatedOk = $false
-$target = '{EscapePsSingleQuoted(targetDir)}'
-try {{
-    $extractDir = Join-Path '{EscapePsSingleQuoted(tempDir)}' 'extracted'
-    if (Test-Path $extractDir) {{ Remove-Item -Path $extractDir -Recurse -Force }}
-    Expand-Archive -Path '{EscapePsSingleQuoted(zipPath)}' -DestinationPath $extractDir -Force
-
-    $exeFound = Get-ChildItem -Path $extractDir -Filter 'RyanPrivacy.exe' -Recurse | Select-Object -First 1
-    if (-not $exeFound) {{ $exeFound = Get-ChildItem -Path $extractDir -Filter 'RyanDPI.exe' -Recurse | Select-Object -First 1 }}
-    if (-not $exeFound) {{ throw 'RyanPrivacy.exe not found inside portable archive.' }}
-
-    $srcRoot = $exeFound.Directory.FullName
-    Write-ULog ""Copying updated portable files from $srcRoot to $target""
-    Copy-Item -Path (Join-Path $srcRoot '*') -Destination $target -Recurse -Force
-    $updatedOk = $true
-    Write-ULog 'Portable files updated successfully.'
-}} catch {{
-    Write-ULog ""Portable update failed: $($_.Exception.Message)""
-}}
-
-if ($vpnWasRunning) {{
-    try {{
-        Write-ULog 'Restarting 24/7 RyanPrivacyVpn service after portable update...'
-        Start-Service -Name 'RyanPrivacyVpn' -ErrorAction SilentlyContinue
-    }} catch {{}}
-}}
-$launchExe = Join-Path $target 'RyanPrivacy.exe'
-if (-not (Test-Path $launchExe)) {{ $launchExe = Join-Path $target 'RyanDPI.exe' }}
-if (-not (Test-Path $launchExe)) {{ $launchExe = '{EscapePsSingleQuoted(fallbackExe)}' }}
-if (Test-Path $launchExe) {{
-    try {{ Start-Process -FilePath 'ie4uinit.exe' -ArgumentList '-show' -WindowStyle Hidden -ErrorAction SilentlyContinue }} catch {{}}
-    if ($updatedOk) {{
-        Start-Process -FilePath $launchExe -ArgumentList '--updated {EscapePsSingleQuoted(newVersion)}'
-    }} else {{
-        Start-Process -FilePath $launchExe -ArgumentList '--no-update-check'
-    }}
-}}
-
-Start-Sleep -Seconds 2
-try {{ Remove-Item -Path '{EscapePsSingleQuoted(tempDir)}' -Recurse -Force -ErrorAction SilentlyContinue }} catch {{}}
-";
-        }
-
-        private static string EscapePsSingleQuoted(string input)
-        {
-            return (input ?? string.Empty).Replace("'", "''");
         }
 
         private static string NormalizeDirPath(string path)

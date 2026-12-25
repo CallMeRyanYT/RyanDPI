@@ -74,8 +74,14 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            if (hasReleaseSigning) {
-                signingConfig = signingConfigs.getByName("release")
+            // Always produce a signed, directly installable Release APK:
+            // Uses dedicated release keystore from env vars / signing.properties when configured,
+            // falling back cleanly to the deterministic local Android keystore so users can install
+            // directly on-device without ADB (and never receive an unusable unsigned APK).
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
             }
         }
         debug {

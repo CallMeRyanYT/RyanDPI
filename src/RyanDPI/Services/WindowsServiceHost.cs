@@ -102,6 +102,23 @@ namespace RyanDPI.Services
         private static volatile bool _vpnPowerResumeRequested = false;
         private static long _lastVpnNetChangeTick = 0;
 
+        /// <summary>
+        /// Pure, unit-testable orphaned-service guard: if the main RyanPrivacy.exe binary (or staged engine
+        /// executable) has been deleted/quarantined from disk, the background service MUST exit cleanly
+        /// instead of looping forever or keeping WinDivert handles locked.
+        /// </summary>
+        public static bool ShouldExitBecauseHostBinaryMissing(string? hostExePath, string? workerExePath = null)
+        {
+            if (string.IsNullOrWhiteSpace(hostExePath) || !File.Exists(hostExePath))
+                return true;
+            if (!string.IsNullOrWhiteSpace(workerExePath) && !File.Exists(workerExePath))
+                return true;
+            return false;
+        }
+
+        private static bool IsOwnHostBinaryMissing(string? workerExePath = null) =>
+            ShouldExitBecauseHostBinaryMissing(Environment.ProcessPath, workerExePath);
+
         private const string CloudflareMasqueH2Ipv4 = "162.159.198.2";
         private const int CloudflareMasqueH2Port = 443;
 
@@ -250,6 +267,16 @@ namespace RyanDPI.Services
             };
             SetServiceStatus(_statusHandle, ref _status);
 
+            // Orphaned-service guard: refuse to start or hold WinDivert if RyanPrivacy.exe or winws.exe is missing
+            if (IsOwnHostBinaryMissing(_winwsExePath))
+            {
+                WriteUsqueLog("Host binary or winws.exe missing on startup — exiting cleanly without loading WinDivert.");
+                _status.dwCurrentState = SERVICE_STOPPED;
+                _status.dwWaitHint = 0;
+                SetServiceStatus(_statusHandle, ref _status);
+                return;
+            }
+
             var worker = new Thread(SuperviseWinWsLoop) { IsBackground = true };
             worker.Start();
 
@@ -265,8 +292,11 @@ namespace RyanDPI.Services
             _status.dwWaitHint = 4000;
             SetServiceStatus(_statusHandle, ref _status);
 
+            // Always close winws.exe FIRST so every WinDivert kernel handle is released BEFORE stopping WinDivert!
             KillChildProcess();
             worker.Join(3000);
+            Thread.Sleep(250);
+            ServiceControlHelper.ReleaseWinDivertDriverIfUnused(ownWinWsStopped: true);
 
             _status.dwCurrentState = SERVICE_STOPPED;
             _status.dwWaitHint = 0;
@@ -283,11 +313,11 @@ namespace RyanDPI.Services
             {
                 try
                 {
-                    if (!File.Exists(_winwsExePath))
+                    if (IsOwnHostBinaryMissing(_winwsExePath))
                     {
-                        WriteUsqueLog($"Missing winws.exe at {_winwsExePath}");
-                        StopEvent.Wait(5000);
-                        continue;
+                        WriteUsqueLog("Host RyanPrivacy.exe or winws.exe no longer exists on disk — stopping service cleanly and releasing WinDivert.");
+                        StopEvent.Set();
+                        break;
                     }
 
                     var argLines = File.Exists(_winwsArgsFilePath)
@@ -324,10 +354,16 @@ namespace RyanDPI.Services
                     while (!StopEvent.IsSet && proc != null && !proc.HasExited)
                     {
                         StopEvent.Wait(500);
+                        if (!StopEvent.IsSet && IsOwnHostBinaryMissing(_winwsExePath))
+                        {
+                            WriteUsqueLog("Host binary disappeared while winws.exe was active — terminating winws.exe cleanly to release WinDivert handle.");
+                            StopEvent.Set();
+                            break;
+                        }
                     }
                     if (!StopEvent.IsSet && proc != null)
                     {
-                        WriteUsqueLog($"[winws] exited with code {proc.ExitCode}; restarting in 2s...");
+                        WriteUsqueLog($"[winws] exited with code {proc.ExitCode}; checking host binary before retry...");
                     }
                 }
                 catch (Exception ex)
@@ -471,6 +507,12 @@ namespace RyanDPI.Services
 
             while (!StopEvent.IsSet)
             {
+                if (IsOwnHostBinaryMissing())
+                {
+                    WriteUsqueLog("[RyanVPN-24x7] Host binary missing on disk — stopping RyanVPN service cleanly.");
+                    StopEvent.Set();
+                    break;
+                }
                 var ctrl = _vpnServiceController;
                 if (ctrl == null) break;
 
@@ -762,11 +804,11 @@ namespace RyanDPI.Services
                 PsiphonConnectedEvent.Reset();
                 try
                 {
-                    if (!File.Exists(_psiphonExePath))
+                    if (IsOwnHostBinaryMissing(_psiphonExePath))
                     {
-                        WriteUsqueLog($"Missing Psiphon binary: {_psiphonExePath}");
-                        StopEvent.Wait(5000);
-                        continue;
+                        WriteUsqueLog("Host binary or Psiphon executable missing — stopping service cleanly.");
+                        StopEvent.Set();
+                        break;
                     }
 
                     var region = PsiphonNonBrRegions[regionIndex % PsiphonNonBrRegions.Length];
@@ -1064,10 +1106,11 @@ namespace RyanDPI.Services
             {
                 try
                 {
-                    if (!File.Exists(_usqueExePath))
+                    if (IsOwnHostBinaryMissing(_usqueExePath))
                     {
-                        StopEvent.Wait(5000);
-                        continue;
+                        WriteUsqueLog("Host binary or usque executable missing — stopping service cleanly.");
+                        StopEvent.Set();
+                        break;
                     }
 
                     if (!IsValidUsqueConfig(_usqueConfigPath))

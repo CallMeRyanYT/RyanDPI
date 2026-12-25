@@ -32,6 +32,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.ryandpi.android.engine.BypassProfile
 import com.ryandpi.android.engine.LogLevel
 import com.ryandpi.android.engine.LogRepository
 import com.ryandpi.android.engine.RyanDpiSettings
@@ -39,14 +40,19 @@ import com.ryandpi.android.engine.VpnProcessIpc
 import com.ryandpi.android.engine.VpnStateHolder
 import com.ryandpi.android.engine.VpnStatus
 import com.ryandpi.android.network.AndroidUpdateInfo
+import com.ryandpi.android.network.DpiStrategyScanner
 import com.ryandpi.android.network.SelfTestEngine
 import com.ryandpi.android.network.SelfTestItem
+import com.ryandpi.android.network.StrategyScanEntry
 import com.ryandpi.android.network.UpdateChecker
 import com.ryandpi.android.service.RyanDpiVpnService
 import com.ryandpi.android.ui.InstalledAppItem
 import com.ryandpi.android.ui.RyanDpiMainScreen
 import com.ryandpi.android.ui.RyanDpiTheme
 import com.ryandpi.android.ui.StringsRepository
+import com.ryandpi.android.vpn.ActiveTunnelEngineMode
+import com.ryandpi.android.vpn.VpnHealthTester
+import com.ryandpi.android.vpn.VpnProfileRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -57,15 +63,39 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_AUTO_CONNECT = "com.ryandpi.android.extra.AUTO_CONNECT"
     }
 
+    private var pendingVpnStartMode: ActiveTunnelEngineMode = ActiveTunnelEngineMode.DPI_BYPASS
+    private var pendingVpnProfileId: String = ""
+    private var onImportedFileCallback: ((String, String) -> Unit)? = null
+
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == RESULT_OK) {
-            RyanDpiVpnService.startService(this)
+            if (pendingVpnStartMode == ActiveTunnelEngineMode.RYAN_VPN) {
+                RyanDpiVpnService.startVpnService(this, pendingVpnProfileId)
+            } else {
+                RyanDpiVpnService.startDpiService(this)
+            }
         } else {
             val s = StringsRepository.forLanguage(RyanDpiSettings.load(this).language)
             LogRepository.warn(s.vpnPermissionDenied)
             Toast.makeText(this, s.vpnPermissionDenied, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private val vpnFilePickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                val displayName = queryUriFileName(uri) ?: "imported.conf"
+                val content = contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                if (content.isNotBlank()) {
+                    onImportedFileCallback?.invoke(displayName, content)
+                }
+            }.onFailure { err ->
+                Toast.makeText(this, "Could not read file: ${err.message}", Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -100,6 +130,26 @@ class MainActivity : ComponentActivity() {
             var installedApps by remember { mutableStateOf<List<InstalledAppItem>>(emptyList()) }
             var isBatteryUnrestricted by remember { mutableStateOf(checkBatteryUnrestricted()) }
             var uiProcessPssMb by remember { mutableStateOf(VpnProcessIpc.readCurrentProcessMemoryMb().pssMb) }
+            var vpnProfileStore by remember { mutableStateOf(VpnProfileRepository.load(this@MainActivity)) }
+            var testingVpnProfileIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+            var isTestingAllVpnProfiles by remember { mutableStateOf(false) }
+            var strategyScanResults by remember { mutableStateOf<List<StrategyScanEntry>>(emptyList()) }
+            var isScanningStrategies by remember { mutableStateOf(false) }
+            var strategyScanStatus by remember { mutableStateOf("") }
+
+            DisposableEffect(Unit) {
+                onImportedFileCallback = { fileName, content ->
+                    VpnProfileRepository.importRaw(this@MainActivity, content, fileName)
+                        .onSuccess { (updatedStore, prof) ->
+                            vpnProfileStore = updatedStore
+                            Toast.makeText(this@MainActivity, "Imported ${prof.displayName} [${prof.protocol.shortTag}]", Toast.LENGTH_SHORT).show()
+                        }
+                        .onFailure { err ->
+                            Toast.makeText(this@MainActivity, err.message ?: "Invalid VPN config", Toast.LENGTH_LONG).show()
+                        }
+                }
+                onDispose { onImportedFileCallback = null }
+            }
 
             val lifecycleOwner = LocalLifecycleOwner.current
             DisposableEffect(lifecycleOwner) {
@@ -175,11 +225,12 @@ class MainActivity : ComponentActivity() {
                 applySystemBars(settings.isDarkTheme)
             }
 
-            // Automatic startup GitHub release check (strict SemVer + asset version check + dismissed-version memory)
+            // Automatic startup GitHub release check (strict PackageManager SemVer + asset version check + dismissed-version memory)
             LaunchedEffect(Unit) {
                 if (settings.autoCheckUpdates) {
+                    val installedVer = UpdateChecker.getInstalledVersionName(this@MainActivity)
                     val dismissed = UpdateChecker.getDismissedVersion(this@MainActivity)
-                    val res = UpdateChecker.checkForUpdate(dismissedVersion = dismissed)
+                    val res = UpdateChecker.checkForUpdate(currentVersion = installedVer, dismissedVersion = dismissed)
                     if (res.success && res.updateAvailable) {
                         updateInfo = res
                         LogRepository.info("New Android update detected: v${res.latestVersion} (${res.assetName})")
@@ -200,20 +251,121 @@ class MainActivity : ComponentActivity() {
                     settingsDirtyWhileConnected = settingsDirtyWhileConnected,
                     installedApps = installedApps,
                     isBatteryUnrestricted = isBatteryUnrestricted,
+                    vpnProfileStore = vpnProfileStore,
+                    testingVpnProfileIds = testingVpnProfileIds,
+                    isTestingAllVpnProfiles = isTestingAllVpnProfiles,
+                    strategyScanResults = strategyScanResults,
+                    isScanningStrategies = isScanningStrategies,
+                    strategyScanStatus = strategyScanStatus,
                     onDismissUpdate = { info ->
                         UpdateChecker.setDismissedVersion(this@MainActivity, info.latestVersion)
                         updateInfo = null
                         updateStatusMsg = null
                     },
                     onToggleConnection = {
-                        when (vpnState.status) {
-                            VpnStatus.CONNECTED, VpnStatus.CONNECTING -> {
+                        when {
+                            (vpnState.status == VpnStatus.CONNECTED || vpnState.status == VpnStatus.CONNECTING) &&
+                                vpnState.activeEngineMode == ActiveTunnelEngineMode.DPI_BYPASS -> {
                                 settingsDirtyWhileConnected = false
                                 RyanDpiVpnService.stopService(this)
                             }
                             else -> {
                                 settingsDirtyWhileConnected = false
-                                requestConnect()
+                                requestConnect(ActiveTunnelEngineMode.DPI_BYPASS, "")
+                            }
+                        }
+                    },
+                    onToggleVpnConnect = { profileId ->
+                        when {
+                            (vpnState.status == VpnStatus.CONNECTED || vpnState.status == VpnStatus.CONNECTING) &&
+                                vpnState.activeEngineMode == ActiveTunnelEngineMode.RYAN_VPN -> {
+                                RyanDpiVpnService.stopService(this)
+                            }
+                            profileId.isNotBlank() -> {
+                                requestConnect(ActiveTunnelEngineMode.RYAN_VPN, profileId)
+                            }
+                        }
+                    },
+                    onSelectVpnProfile = { id ->
+                        vpnProfileStore = VpnProfileRepository.select(this@MainActivity, id)
+                    },
+                    onDeleteVpnProfile = { id ->
+                        vpnProfileStore = VpnProfileRepository.delete(this@MainActivity, id)
+                    },
+                    onImportVpnFile = {
+                        runCatching { vpnFilePickerLauncher.launch(arrayOf("*/*")) }
+                    },
+                    onImportPastedVpnConfig = { name, raw ->
+                        VpnProfileRepository.importRaw(this@MainActivity, raw, name)
+                            .onSuccess { (updatedStore, prof) ->
+                                vpnProfileStore = updatedStore
+                                Toast.makeText(this@MainActivity, "Imported ${prof.displayName} [${prof.protocol.shortTag}]", Toast.LENGTH_SHORT).show()
+                            }
+                            .onFailure { err ->
+                                Toast.makeText(this@MainActivity, err.message ?: "Invalid VPN config", Toast.LENGTH_LONG).show()
+                            }
+                    },
+                    onTestVpnProfile = { prof ->
+                        if (prof.id !in testingVpnProfileIds) {
+                            testingVpnProfileIds = testingVpnProfileIds + prof.id
+                            scope.launch {
+                                try {
+                                    val res = VpnHealthTester.testProfileRealHandshake(this@MainActivity, prof)
+                                    vpnProfileStore = VpnProfileRepository.updateHealth(this@MainActivity, res)
+                                } finally {
+                                    testingVpnProfileIds = testingVpnProfileIds - prof.id
+                                }
+                            }
+                        }
+                    },
+                    onTestAllVpnProfiles = {
+                        if (!isTestingAllVpnProfiles && vpnProfileStore.profiles.isNotEmpty()) {
+                            isTestingAllVpnProfiles = true
+                            scope.launch {
+                                try {
+                                    for (prof in vpnProfileStore.profiles) {
+                                        testingVpnProfileIds = testingVpnProfileIds + prof.id
+                                        val res = VpnHealthTester.testProfileRealHandshake(this@MainActivity, prof)
+                                        vpnProfileStore = VpnProfileRepository.updateHealth(this@MainActivity, res)
+                                        testingVpnProfileIds = testingVpnProfileIds - prof.id
+                                    }
+                                } finally {
+                                    isTestingAllVpnProfiles = false
+                                }
+                            }
+                        }
+                    },
+                    onRunStrategyScan = {
+                        if (!isScanningStrategies) {
+                            isScanningStrategies = true
+                            strategyScanResults = emptyList()
+                            strategyScanStatus = "Starting strategy scan..."
+                            scope.launch {
+                                try {
+                                    val report = DpiStrategyScanner.runAutoScan(this@MainActivity, settings) { msg ->
+                                        launch(Dispatchers.Main) { strategyScanStatus = msg }
+                                    }
+                                    strategyScanResults = report.entries
+                                    val winner = report.bestWinner
+                                    if (winner != null) {
+                                        val updated = settings.copy(
+                                            bypassProfile = BypassProfile.CUSTOM,
+                                            customStrategyArgs = winner.candidate.args,
+                                            activeStrategyLabel = "${winner.candidate.name} (${winner.avgLatencyMs}ms)"
+                                        )
+                                        settings = updated
+                                        RyanDpiSettings.save(this@MainActivity, updated)
+                                        if (vpnState.status == VpnStatus.CONNECTED && vpnState.activeEngineMode == ActiveTunnelEngineMode.DPI_BYPASS) {
+                                            RyanDpiVpnService.restartService(this@MainActivity)
+                                        }
+                                        Toast.makeText(this@MainActivity, "Selected fastest: ${winner.candidate.name} (${winner.avgLatencyMs}ms)", Toast.LENGTH_LONG).show()
+                                    } else {
+                                        Toast.makeText(this@MainActivity, "No strategy passed; try RyanVPN with AmneziaWG/VLESS/Hysteria2.", Toast.LENGTH_LONG).show()
+                                    }
+                                } finally {
+                                    isScanningStrategies = false
+                                    strategyScanStatus = ""
+                                }
                             }
                         }
                     },
@@ -259,7 +411,8 @@ class MainActivity : ComponentActivity() {
                         val strings = StringsRepository.forLanguage(settings.language)
                         scope.launch {
                             updateStatusMsg = "..."
-                            val res = UpdateChecker.checkForUpdate()
+                            val installedVer = UpdateChecker.getInstalledVersionName(this@MainActivity)
+                            val res = UpdateChecker.checkForUpdate(currentVersion = installedVer)
                             if (res.success && res.updateAvailable) {
                                 updateInfo = res
                                 updateStatusMsg = "${strings.updateAvailableTitle}: v${res.latestVersion}"
@@ -274,6 +427,13 @@ class MainActivity : ComponentActivity() {
                     },
                     onStartUpdateDownload = { info ->
                         if (updateDownloadPct == null) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+                                Toast.makeText(this@MainActivity, "Allow 'Install unknown apps' for RyanPrivacy, then tap Update again.", Toast.LENGTH_LONG).show()
+                                runCatching {
+                                    startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                                }
+                                return@RyanDpiMainScreen
+                            }
                             scope.launch {
                                 updateDownloadPct = 0
                                 val result = UpdateChecker.downloadAndVerifyApk(this@MainActivity, info) { pct ->
@@ -354,13 +514,30 @@ class MainActivity : ComponentActivity() {
         }.getOrDefault(false)
     }
 
-    private fun requestConnect() {
+    private fun requestConnect(
+        engineMode: ActiveTunnelEngineMode = ActiveTunnelEngineMode.DPI_BYPASS,
+        vpnProfileId: String = ""
+    ) {
+        pendingVpnStartMode = engineMode
+        pendingVpnProfileId = vpnProfileId
         val prepareIntent = VpnService.prepare(this)
         if (prepareIntent != null) {
             vpnPermissionLauncher.launch(prepareIntent)
         } else {
-            RyanDpiVpnService.startService(this)
+            if (engineMode == ActiveTunnelEngineMode.RYAN_VPN) {
+                RyanDpiVpnService.startVpnService(this, vpnProfileId)
+            } else {
+                RyanDpiVpnService.startDpiService(this)
+            }
         }
+    }
+
+    private fun queryUriFileName(uri: Uri): String? {
+        return runCatching {
+            contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull()
     }
 
     private fun requestNotificationPermissionIfNeeded() {

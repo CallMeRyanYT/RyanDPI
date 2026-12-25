@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Diagnostics.Eventing.Reader;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -61,26 +62,10 @@ namespace RyanDPI.Services
         public static string ActiveProxiFyreExe => Path.Combine(_activeProxiFyreDir, "ProxiFyre.exe");
         public static string ActiveProxiFyreConfig => Path.Combine(_activeProxiFyreDir, "app-config.json");
 
-        // RyanPrivacy's own legacy service name ONLY (safe to migrate/clean automatically)
+        // RyanPrivacy's own legacy service name ONLY (NEVER touch external third-party DPI/VPN services!)
         private static readonly string[] OwnLegacyServices =
         {
             "RyanDPI" // Previous v2.0.0 service name (migrated cleanly to RyanDpiEngine)
-        };
-
-        // External third-party DPI services — NEVER stopped or deleted automatically without explicit user action!
-        private static readonly string[] LegacyServices =
-        {
-            "RyanDPI",
-            "ByeDPI",
-            "GoodbyeDPI",
-            "zapret",
-            "winws1",
-            "winws2",
-            "WinDivert",
-            "WinDivert14",
-            "wiresock-client-service",
-            "WireSockAppService",
-            "WireSockConnectService"
         };
 
         private static readonly string[] ProxiFyreAllowedFiles =
@@ -96,7 +81,6 @@ namespace RyanDPI.Services
         };
 
         private readonly DnsService _dnsService;
-        public ConflictKillerService? ConflictKiller { get; set; }
 
         public RyanDpiEngineService()
         {
@@ -104,6 +88,19 @@ namespace RyanDPI.Services
         }
 
         public DnsService Dns => _dnsService;
+
+        private static string BuildNativeEngineBinPath(RyanDpiSettings settings)
+        {
+            if (settings.UsesKernelWinWsEngine)
+            {
+                return $"\"{EngineWinWsHostExe}\" --service-winws \"{EngineWinWsExe}\" \"{EngineWinWsArgsFile}\"";
+            }
+            if (settings.UsesBuiltInUsqueService)
+            {
+                return $"\"{EnginePsiphonHostExe}\" --service-psiphon \"{EnginePsiphonExe}\" \"{EnginePsiphonUsqueExe}\" \"{EnginePsiphonDir}\" {RyanDpiSettings.UsqueSocksPort}";
+            }
+            return $"\"{EngineCiadpiExe}\" {settings.BuildCiadpiArguments()}";
+        }
 
         public async Task<RyanDpiStatus> GetStatusAsync()
         {
@@ -117,12 +114,12 @@ namespace RyanDPI.Services
                 bool isKernelWinWs = false;
                 if (engineState != ComponentState.NotInstalled)
                 {
-                    var qc = CommandRunner.RunArgs("sc.exe", new[] { "qc", EngineServiceName }, 5000);
-                    isKernelWinWs = qc.StdOut.Contains("--service-winws", StringComparison.OrdinalIgnoreCase);
+                    var binPath = ServiceControlHelper.QueryServiceBinaryPath(EngineServiceName);
+                    isKernelWinWs = binPath.Contains("--service-winws", StringComparison.OrdinalIgnoreCase);
                 }
 
                 var legacyFound = new List<string>();
-                foreach (var svc in LegacyServices)
+                foreach (var svc in OwnLegacyServices)
                 {
                     if (ServiceControlHelper.QueryServiceState(svc) != ComponentState.NotInstalled)
                     {
@@ -165,29 +162,22 @@ namespace RyanDPI.Services
 
                 LogService.Info("=== Starting RyanDPI Full System Installation ===");
 
-                // Killer Mode 3-Stage Sweep (if enabled): cleanly pause/stop conflicting DPI & VPN tools FIRST!
-                if (settings.KillerModeEnabled && ConflictKiller != null)
-                {
-                    var sweep = await ConflictKiller.SweepConflictsAsync(settings);
-                    LogService.Info($"[Install] {sweep.Summary}");
-                }
-
-                // Phase 4 External DPI Conflict Check: NEVER silently delete user's zapret/GoodbyeDPI!
+                // Strictly read-only conflict notice (NEVER stops or kills external processes/services!)
                 var conflict = ExternalDpiConflictService.DetectConflicts(ownWinWsRunningOverride: false);
                 if (conflict.HasConflicts)
                 {
-                    LogService.Warn($"[ExternalDPI] {conflict.BannerMessage}");
-                    if (settings.UsesKernelWinWsEngine)
+                    LogService.Warn($"[ExternalDPI Notice] {conflict.BannerMessage}");
+                    if (settings.UsesKernelWinWsEngine && conflict.HasExternalDpiConflicts)
                     {
                         return new OperationResult
                         {
                             Success = false,
-                            Message = conflict.BannerMessage + " Click 'Pause External DPI (Temporary)' first."
+                            Message = conflict.BannerMessage
                         };
                     }
                 }
 
-                // Step 1: Clean up ONLY RyanPrivacy's own prior services (never touch user's zapret / GoodbyeDPI!)
+                // Step 1: Clean up ONLY RyanPrivacy's own prior services
                 progress?.Report(new InstallProgressUpdate
                 {
                     StepIndex = 1,
@@ -195,7 +185,7 @@ namespace RyanDPI.Services
                     Title = LocalizationService.T("Step1_Title"),
                     Detail = LocalizationService.T("Step1_Detail")
                 });
-                await CleanupLegacyServicesAsync(includeCurrentRyanDpi: true, includeExternalThirdParty: false);
+                await CleanupOwnServicesAsync(includeCurrentRyanDpi: true);
 
                 // Step 2: Prerequisites (Kernel WinWS skips NDISRD/ProxiFyre completely; ByeDPI/Brazil need NDISRD + VC++)
                 progress?.Report(new InstallProgressUpdate
@@ -273,13 +263,12 @@ namespace RyanDPI.Services
 
                 if (!settings.UsesKernelWinWsEngine)
                 {
-                    var routerStarted = await InstallAndStartRouterServiceAsync();
+                    var routerStarted = await InstallAndStartRouterServiceAsync(settings);
                     if (!routerStarted)
                     {
                         if (ndisNeedsReboot)
                         {
-                            await ConfigureNetworkWatchTaskAsync(settings);
-                            LogService.Warn("ProxiFyreService is installed and will activate automatically after reboot once NDISRD initializes.");
+                            LogService.Warn("ProxiFyreService is installed and will activate after reboot once NDISRD initializes.");
                             return new OperationResult
                             {
                                 Success = true,
@@ -303,7 +292,8 @@ namespace RyanDPI.Services
                     ServiceControlHelper.StopService(RouterServiceName);
                 }
 
-                await ConfigureNetworkWatchTaskAsync(settings);
+                // Ensure any old RyanDpiNetworkWatch scheduled task from previous versions is removed cleanly
+                RemoveNetworkWatchTask();
 
                 LogService.Info("=== RyanDPI installed and running smoothly across all applications ===");
                 return new OperationResult
@@ -332,13 +322,6 @@ namespace RyanDPI.Services
                 {
                     LogService.Info("Starting RyanDPI services...");
 
-                    // Killer Mode 3-Stage Sweep (if enabled): clear conflicting DPI/VPN tools before starting!
-                    if (settings.KillerModeEnabled && ConflictKiller != null)
-                    {
-                        var sweep = await ConflictKiller.SweepConflictsAsync(settings);
-                        LogService.Info($"[Start] {sweep.Summary}");
-                    }
-
                     // Re-apply non-destructive DNS protection on resume (preserves Windows 11 Secure DNS when enabled!)
                     if (settings.DnsMode != DnsProtectionMode.KeepSystemDns)
                     {
@@ -350,12 +333,12 @@ namespace RyanDPI.Services
                     if (settings.UsesKernelWinWsEngine)
                     {
                         var conflict = ExternalDpiConflictService.DetectConflicts(ownWinWsRunningOverride: false);
-                        if (conflict.HasConflicts)
+                        if (conflict.HasExternalDpiConflicts)
                         {
                             return new OperationResult
                             {
                                 Success = false,
-                                Message = conflict.BannerMessage + " Click 'Pause External DPI (Temporary)' first."
+                                Message = conflict.BannerMessage
                             };
                         }
 
@@ -373,10 +356,10 @@ namespace RyanDPI.Services
                         }
                         else if (ServiceControlHelper.QueryServiceState(EngineServiceName) != ComponentState.Running)
                         {
-                            var wsStart = CommandRunner.RunArgs("sc.exe", new[] { "start", EngineServiceName }, 15000);
-                            if (wsStart.ExitCode != 0)
-                                LogService.Warn($"{EngineServiceName} (WinWS) start exit {wsStart.ExitCode}: {CollapseWhitespace(wsStart.CombinedOutput)}");
-                            if (!await WaitForServiceRunningAsync(EngineServiceName, 8000))
+                            var (wsOk, wsErr) = ServiceControlHelper.StartService(EngineServiceName, 10000);
+                            if (!wsOk)
+                                LogService.Warn($"{EngineServiceName} (WinWS) native start err={wsErr}");
+                            if (!wsOk && !await WaitForServiceRunningAsync(EngineServiceName, 6000))
                                 return new OperationResult { Success = false, Message = LocalizationService.T("Msg_StartEngineFail") };
                         }
 
@@ -588,6 +571,9 @@ namespace RyanDPI.Services
                     // Always stop router BEFORE stopping local SOCKS engine to prevent transient connection errors
                     ServiceControlHelper.StopService(RouterServiceName);
                     ServiceControlHelper.StopService(EngineServiceName);
+                    KillEngineProcesses(includeDnsCrypt: false);
+                    Thread.Sleep(250);
+                    ServiceControlHelper.ReleaseWinDivertDriverIfUnused(ownWinWsStopped: true);
                     RemoveQuicBlockRule();
 
                     // Phase 3 Non-Destructive DNS Restore: if RyanPrivacy applied managed DNS from a snapshot,
@@ -651,11 +637,17 @@ namespace RyanDPI.Services
 
                     await StageEngineAndConfigAsync(settings);
 
-                    var binPath = settings.UsesKernelWinWsEngine
-                        ? RyanDpiSettings.BuildWinWsScBinPathValue(EngineWinWsHostExe, EngineWinWsExe, EngineWinWsArgsFile)
+                    var nativeBinPath = BuildNativeEngineBinPath(settings);
+                    var displayName = settings.UsesKernelWinWsEngine
+                        ? "RyanDPI Russia TSPU Engine (Kernel WinWS)"
                         : settings.UsesBuiltInUsqueService
-                            ? RyanDpiSettings.BuildPsiphonScBinPathValue(EnginePsiphonHostExe, EnginePsiphonExe, EnginePsiphonUsqueExe, EnginePsiphonDir)
-                            : settings.BuildScBinPathValue(EngineCiadpiExe);
+                            ? "RyanDPI Geo-Unblock Engine (US MASQUE)"
+                            : "RyanDPI Engine";
+                    var description = settings.UsesKernelWinWsEngine
+                        ? "RyanDPI kernel-level Russia TSPU bypass engine (Screen Share Safe + Harmony Mode)."
+                        : settings.UsesBuiltInUsqueService
+                            ? "RyanDPI Discord-only zero-game-lag US TCP+UDP Geo-Unblock split-tunnel engine."
+                            : "RyanDPI local full-speed DPI bypass engine.";
 
                     if (ServiceControlHelper.QueryServiceState(EngineServiceName) == ComponentState.NotInstalled)
                     {
@@ -664,13 +656,15 @@ namespace RyanDPI.Services
                     }
                     else
                     {
-                        var cfgRes = CommandRunner.Run("sc.exe", $"config {EngineServiceName} binPath= \"{binPath}\"", 15000);
-                        LogService.Info($"Updated RyanDPI service parameters for {settings.Region} (WinWS={settings.UsesKernelWinWsEngine}, exit code {cfgRes.ExitCode}).");
+                        var (okCfg, errCfg) = ServiceControlHelper.CreateOrUpdateServiceNative(
+                            EngineServiceName, displayName, description, nativeBinPath,
+                            autoStart: settings.StartWithWindows);
+                        LogService.Info($"Updated RyanDPI service natively for {settings.Region} (WinWS={settings.UsesKernelWinWsEngine}, autoStart={settings.StartWithWindows}, ok={okCfg}, err={errCfg}).");
                     }
 
                     if (!settings.UsesKernelWinWsEngine)
                     {
-                        EnsureProxiFyreServiceConfigured();
+                        EnsureProxiFyreServiceConfigured(settings.StartWithWindows);
                     }
                 });
 
@@ -687,9 +681,9 @@ namespace RyanDPI.Services
                     await _dnsService.ApplyDnsModeDetailedAsync(settings.DnsMode, bundledDnsDir, settings.PreserveExistingSecureDns);
                 }
 
-                // Refresh firewall rules & network-switch watcher (e.g. if DNS mode changed)
+                // Refresh firewall rules natively (zero scheduled tasks!)
                 await ConfigureFirewallRulesAsync(settings);
-                await ConfigureNetworkWatchTaskAsync(settings);
+                RemoveNetworkWatchTask();
 
                 // Restart engine & router cleanly
                 return await StartAsync(settings);
@@ -746,14 +740,14 @@ namespace RyanDPI.Services
                 }
 
                 await ConfigureFirewallRulesAsync(settings);
-                await ConfigureNetworkWatchTaskAsync(settings);
+                RemoveNetworkWatchTask();
 
                 if (hasOldV200Service || status.EngineState == ComponentState.NotInstalled || (!settings.UsesKernelWinWsEngine && status.RouterState == ComponentState.NotInstalled))
                 {
                     var engineOk = await InstallAndStartEngineServiceAsync(settings);
                     var routerOk = settings.UsesKernelWinWsEngine
                         ? engineOk
-                        : (engineOk && await InstallAndStartRouterServiceAsync());
+                        : (engineOk && await InstallAndStartRouterServiceAsync(settings));
                     if (!wasRunning)
                     {
                         await StopAsync();
@@ -769,15 +763,18 @@ namespace RyanDPI.Services
 
                 await Task.Run(() =>
                 {
-                    var binPath = settings.UsesKernelWinWsEngine
-                        ? RyanDpiSettings.BuildWinWsScBinPathValue(EngineWinWsHostExe, EngineWinWsExe, EngineWinWsArgsFile)
+                    var nativeBinPath = BuildNativeEngineBinPath(settings);
+                    var displayName = settings.UsesKernelWinWsEngine
+                        ? "RyanDPI Russia TSPU Engine (Kernel WinWS)"
                         : settings.UsesBuiltInUsqueService
-                            ? RyanDpiSettings.BuildPsiphonScBinPathValue(EnginePsiphonHostExe, EnginePsiphonExe, EnginePsiphonUsqueExe, EnginePsiphonDir)
-                            : settings.BuildScBinPathValue(EngineCiadpiExe);
-                    CommandRunner.Run("sc.exe", $"config {EngineServiceName} binPath= \"{binPath}\"", 15000);
+                            ? "RyanDPI Geo-Unblock Engine (US MASQUE)"
+                            : "RyanDPI Engine";
+                    ServiceControlHelper.CreateOrUpdateServiceNative(
+                        EngineServiceName, displayName, "RyanDPI local DPI bypass engine.", nativeBinPath,
+                        autoStart: settings.StartWithWindows);
                     if (!settings.UsesKernelWinWsEngine)
                     {
-                        EnsureProxiFyreServiceConfigured();
+                        EnsureProxiFyreServiceConfigured(settings.StartWithWindows);
                     }
                 });
 
@@ -795,15 +792,16 @@ namespace RyanDPI.Services
             }
         }
 
-        public async Task<OperationResult> CleanupLegacyServicesAsync(bool includeCurrentRyanDpi = false, bool includeExternalThirdParty = false)
+        /// <summary>
+        /// Stops and removes ONLY RyanPrivacy's OWN Windows services (never touches external third-party tools!).
+        /// </summary>
+        public async Task<OperationResult> CleanupOwnServicesAsync(bool includeCurrentRyanDpi = false)
         {
             return await Task.Run(() =>
             {
                 try
                 {
-                    LogService.Info(includeExternalThirdParty
-                        ? "Cleaning up legacy third-party DPI / tunneling services (explicit user action)..."
-                        : "Stopping RyanPrivacy's own services cleanly (external zapret/GoodbyeDPI preserved)...");
+                    LogService.Info("Stopping & unregistering RyanPrivacy's own services cleanly (external tools untouched)...");
 
                     if (includeCurrentRyanDpi)
                     {
@@ -812,22 +810,15 @@ namespace RyanDPI.Services
                         ServiceControlHelper.StopAndDeleteService(EngineServiceName);
                     }
 
-                    var targetList = includeExternalThirdParty ? LegacyServices : OwnLegacyServices;
                     int removedCount = 0;
-                    foreach (var svc in targetList)
+                    foreach (var svc in OwnLegacyServices)
                     {
                         if (ServiceControlHelper.QueryServiceState(svc) != ComponentState.NotInstalled)
                         {
-                            LogService.Info($"Removing service: {svc}");
+                            LogService.Info($"Removing own legacy service: {svc}");
                             ServiceControlHelper.StopAndDeleteService(svc);
                             removedCount++;
                         }
-                    }
-
-                    if (includeExternalThirdParty)
-                    {
-                        CommandRunner.RunArgs("schtasks.exe", new[] { "/delete", "/tn", "WireSockRefresh", "/f" }, 10000);
-                        CleanupLegacyDiscordDrover();
                     }
 
                     var msg = removedCount > 0
@@ -837,10 +828,115 @@ namespace RyanDPI.Services
                 }
                 catch (Exception ex)
                 {
-                    LogService.Warn($"Legacy cleanup warning: {ex.Message}");
+                    LogService.Warn($"Own service cleanup warning: {ex.Message}");
                     return new OperationResult { Success = false, Message = ex.Message };
                 }
             });
+        }
+
+        /// <summary>
+        /// Clean "Stop All RyanPrivacy Services & Clean Uninstall Prep" flow:
+        ///   1. Stops & unregisters ONLY RyanPrivacy-owned services (RyanPrivacyVpn, ProxiFyreService, RyanDpiEngine, RyanDPI, dnscrypt-proxy).
+        ///   2. Removes any legacy RyanDpiNetworkWatch task natively via COM.
+        ///   3. Waits for all RyanPrivacy-owned child processes inside our directories to exit so every handle closes cleanly.
+        ///   4. Unloads WinDivert cleanly ONLY if no external tool (zapret/GoodbyeDPI) holds an active handle.
+        ///   5. Removes RyanPrivacy Windows Firewall rules via native COM (and clears Kill Switch if stuck).
+        ///   6. Restores original Windows DNS + Secure DNS (DoH) snapshot.
+        ///   7. Verifies the install/engine folder is unlocked without requiring a reboot.
+        /// </summary>
+        public async Task<OperationResult> StopAllServicesAndPrepareUninstallAsync()
+        {
+            try
+            {
+                LogService.Info("=== Running Stop All RyanPrivacy Services & Clean Uninstall Prep ===");
+
+                await Task.Run(() =>
+                {
+                    RemoveNetworkWatchTask();
+                    foreach (var ownSvc in new[]
+                    {
+                        RyanVpnController.VpnServiceName,
+                        RouterServiceName,
+                        EngineServiceName,
+                        "RyanDPI",
+                        DnsService.DnsCryptServiceName
+                    })
+                    {
+                        if (ServiceControlHelper.QueryServiceState(ownSvc) != ComponentState.NotInstalled)
+                        {
+                            LogService.Info($"[UninstallPrep] Stopping & deleting own service '{ownSvc}'...");
+                            ServiceControlHelper.StopAndDeleteService(ownSvc, 8000);
+                        }
+                    }
+
+                    KillEngineProcesses(includeDnsCrypt: true);
+                    Thread.Sleep(350);
+                    ServiceControlHelper.ReleaseWinDivertDriverIfUnused(ownWinWsStopped: true);
+
+                    RemoveFirewallRules();
+                    // Also clear RyanVPN firewall rules & Kill Switch policy natively via COM
+                    foreach (var vpnRule in new[]
+                    {
+                        "RyanPrivacy sing-box Engine",
+                        "RyanPrivacy VM LAN Proxy Share",
+                        "RyanPrivacy VPN KillSwitch Allow SingBox",
+                        "RyanPrivacy VPN KillSwitch Allow LAN",
+                        "RyanPrivacy VPN KillSwitch Allow LAN In",
+                        "RyanPrivacy VPN KillSwitch Allow TUN",
+                        "RyanPrivacy VPN KillSwitch Allow DHCP",
+                        "RyanPrivacy VPN KillSwitch Allow DHCP In",
+                        "RyanPrivacy VPN KillSwitch Allow WG"
+                    })
+                    {
+                        WindowsFirewallHelper.DeleteRuleByName(vpnRule);
+                    }
+                    if (WindowsFirewallHelper.IsAnyProfileDefaultOutboundBlocked())
+                    {
+                        WindowsFirewallHelper.SetDefaultOutboundBlocked(false);
+                    }
+                });
+
+                var (dnsOk, dnsReport) = await _dnsService.RestoreOriginalDnsSnapshotAsync(removeDnsCryptService: true);
+
+                // Verify engine & install directories are unlocked (no lingering child processes holding file handles)
+                bool folderUnlocked = await Task.Run(() => VerifyOwnEngineFoldersUnlocked(out var lockedBy));
+                var summary = folderUnlocked
+                    ? $"All RyanPrivacy services stopped & unregistered, WinDivert handles released, original Windows DNS/DoH restored ({(dnsOk ? "OK" : "check log")}), and install folder verified UNLOCKED (no reboot needed)."
+                    : $"Services stopped & unregistered and DNS/DoH restored, but a file handle inside {EngineRootDir} is still busy. Close RyanPrivacy and retry.";
+                LogService.Info($"[UninstallPrep] {summary} | DNS: {dnsReport.Replace('\n', ' ')}");
+                return new OperationResult { Success = true, Message = summary };
+            }
+            catch (Exception ex)
+            {
+                LogService.Error($"Uninstall prep failed: {ex.Message}");
+                return new OperationResult { Success = false, Message = $"Uninstall prep error: {ex.Message}" };
+            }
+        }
+
+        private static bool VerifyOwnEngineFoldersUnlocked(out string? lockedFile)
+        {
+            lockedFile = null;
+            foreach (var dir in new[] { EngineRootDir, FallbackProxiFyreRoot })
+            {
+                if (!Directory.Exists(dir)) continue;
+                try
+                {
+                    foreach (var file in Directory.GetFiles(dir, "*.exe", SearchOption.AllDirectories))
+                    {
+                        try
+                        {
+                            using var fs = new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                        }
+                        catch
+                        {
+                            lockedFile = file;
+                            return false;
+                        }
+                    }
+                }
+                catch { }
+            }
+            return true;
         }
 
         public async Task<OperationResult> UninstallAllAsync(bool resetDns = true)
@@ -849,16 +945,11 @@ namespace RyanDPI.Services
             {
                 LogService.Info("=== Uninstalling RyanDPI completely ===");
 
-                await CleanupLegacyServicesAsync(includeCurrentRyanDpi: true, includeExternalThirdParty: false);
-                await Task.Run(RemoveFirewallRules);
-
-                if (resetDns)
+                await StopAllServicesAndPrepareUninstallAsync();
+                if (!resetDns)
                 {
-                    await _dnsService.RestoreOriginalDnsSnapshotAsync(removeDnsCryptService: true);
+                    // Already restored above when resetDns=true; no extra work needed
                 }
-
-                // Kill any lingering engine processes before deleting folder
-                await Task.Run(() => KillEngineProcesses(includeDnsCrypt: true));
 
                 await Task.Delay(500);
 
@@ -898,33 +989,16 @@ namespace RyanDPI.Services
             var settings = activeSettings ?? RyanDpiSettings.Load();
             var results = new List<SelfTestCheckResult>();
 
-            // Killer Mode Pre-Check: clear conflicting DPI/VPN tools BEFORE running diagnostics so results are 100% real!
-            if (settings.KillerModeEnabled && ConflictKiller != null)
-            {
-                var sweep = await ConflictKiller.SweepConflictsAsync(settings);
-                results.Add(new SelfTestCheckResult
-                {
-                    Name = "Killer Mode Pre-Check",
-                    Passed = true,
-                    StateOverride = SelfTestState.Passed,
-                    StatusLabel = sweep.NeutralizedCount > 0 ? $"Cleared {sweep.NeutralizedCount}" : "Clean",
-                    LatencyMs = 0,
-                    Summary = sweep.NeutralizedCount > 0
-                        ? $"Cleared {sweep.NeutralizedCount} conflict(s) before test ({string.Join(", ", sweep.Neutralized.Select(n => n.Name).Distinct(StringComparer.OrdinalIgnoreCase))}) — 100% real diagnostics"
-                        : "Killer Mode armed — 0 conflicting DPI/VPN tools active (100% real diagnostics)"
-                });
-            }
-
-            // Phase 4 External DPI Conflict Guard: NEVER pretend RyanDPI passed when zapret/GoodbyeDPI/winws is active!
+            // Strictly read-only conflict notice: inform user if external DPI/VPN tools may affect test results
             var extConflict = ExternalDpiConflictService.DetectConflicts();
             if (extConflict.HasConflicts)
             {
                 results.Add(new SelfTestCheckResult
                 {
-                    Name = "External DPI Conflict (Invalidates Test)",
+                    Name = "External DPI/VPN Conflict (Read-Only Notice)",
                     Passed = false,
                     StateOverride = SelfTestState.Warning,
-                    StatusLabel = "Conflict",
+                    StatusLabel = "Notice",
                     LatencyMs = 0,
                     Summary = extConflict.BannerMessage
                 });
@@ -935,8 +1009,8 @@ namespace RyanDPI.Services
             var routerSvcRunning = await Task.Run(() => ServiceControlHelper.QueryServiceState(RouterServiceName) == ComponentState.Running);
             bool isKernelWinWs = settings.UsesKernelWinWsEngine && await Task.Run(() =>
             {
-                var qc = CommandRunner.RunArgs("sc.exe", new[] { "qc", EngineServiceName }, 5000);
-                return qc.StdOut.Contains("--service-winws", StringComparison.OrdinalIgnoreCase);
+                var bp = ServiceControlHelper.QueryServiceBinaryPath(EngineServiceName);
+                return bp.Contains("--service-winws", StringComparison.OrdinalIgnoreCase);
             });
 
             int probePort = settings.ActiveLocalEnginePort;
@@ -1559,51 +1633,42 @@ namespace RyanDPI.Services
             try
             {
                 var dir = Path.GetDirectoryName(proxiFyreExePath);
-                if (string.IsNullOrWhiteSpace(dir)) return (false, false, "Invalid path");
-                var cfgDll = Path.Combine(dir, "ProxiFyre.Configuration.dll");
-                if (!File.Exists(cfgDll) || !File.Exists(proxiFyreExePath))
+                if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir) || !File.Exists(proxiFyreExePath))
                 {
                     return (false, false, "ProxiFyre files missing");
                 }
 
-                // Invoke ProxiFyre's exact ServiceInstallLocationPolicy.IsProtected inside PowerShell 5.1 (.NET Framework 4.x)
-                var dllEsc = cfgDll.Replace("'", "''");
-                var exeEsc = proxiFyreExePath.Replace("'", "''");
-                var ps = $@"
-try {{
-    Add-Type -Path '{dllEsc}' -ErrorAction Stop
-    $reason = $null
-    $ok = [ProxiFyre.Configuration.ServiceInstallLocationPolicy]::IsProtected('{exeEsc}', [ref]$reason)
-    Write-Output ""POLICY_OK=$ok""
-    Write-Output ""POLICY_REASON=$reason""
-}} catch {{
-    Write-Output ""POLICY_ERR=$($_.Exception.Message)""
-}}
-";
-                var res = CommandRunner.RunPowerShell(ps, 8000);
-                bool? ok = null;
-                string reason = string.Empty;
-                foreach (var line in res.StdOut.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                // Pure native .NET ACL inspection along the directory ancestor chain (replaces PowerShell + Add-Type!)
+                var nonAdminSids = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
                 {
-                    if (line.StartsWith("POLICY_OK=", StringComparison.OrdinalIgnoreCase))
+                    "S-1-5-11",    // Authenticated Users
+                    "S-1-5-32-545", // BUILTIN\Users
+                    "S-1-1-0"      // Everyone
+                };
+                const FileSystemRights dangerousRights =
+                    FileSystemRights.WriteData | FileSystemRights.AppendData |
+                    FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles |
+                    FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
+
+                var current = new DirectoryInfo(dir);
+                while (current != null)
+                {
+                    var acl = current.GetAccessControl();
+                    foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, true, typeof(SecurityIdentifier)))
                     {
-                        ok = line[10..].Trim().Equals("True", StringComparison.OrdinalIgnoreCase);
+                        if (rule.AccessControlType != AccessControlType.Allow) continue;
+                        if ((rule.PropagationFlags & PropagationFlags.InheritOnly) != 0) continue;
+                        if (rule.IdentityReference is SecurityIdentifier sid &&
+                            nonAdminSids.Contains(sid.Value) &&
+                            (rule.FileSystemRights & dangerousRights) != 0)
+                        {
+                            return (true, false, $"'{current.FullName}' grants write, delete, or permission-control access to '{sid.Value}'.");
+                        }
                     }
-                    else if (line.StartsWith("POLICY_REASON=", StringComparison.OrdinalIgnoreCase))
-                    {
-                        reason = line[14..].Trim();
-                    }
-                    else if (line.StartsWith("POLICY_ERR=", StringComparison.OrdinalIgnoreCase))
-                    {
-                        reason = line[11..].Trim();
-                    }
+                    current = current.Parent;
                 }
 
-                if (ok.HasValue)
-                {
-                    return (true, ok.Value, reason);
-                }
-                return (false, false, CollapseWhitespace(res.CombinedOutput));
+                return (true, true, string.Empty);
             }
             catch (Exception ex)
             {
@@ -1732,7 +1797,7 @@ try {{
             }
         }
 
-        private static bool EnsureProxiFyreServiceConfigured()
+        private static bool EnsureProxiFyreServiceConfigured(bool autoStart = false)
         {
             if (ServiceControlHelper.QueryServiceState(RouterServiceName) == ComponentState.NotInstalled)
             {
@@ -1743,23 +1808,26 @@ try {{
             if (_activeProxiFyreDir.Equals(EngineProxiFyreDir, StringComparison.OrdinalIgnoreCase) &&
                 File.Exists(FallbackProxiFyreExe))
             {
-                var qc = CommandRunner.Run("sc.exe", $"qc {RouterServiceName}", 8000);
-                if (qc.StdOut.Contains(FallbackProxiFyreDir, StringComparison.OrdinalIgnoreCase))
+                var currentBin = ServiceControlHelper.QueryServiceBinaryPath(RouterServiceName);
+                if (currentBin.Contains(FallbackProxiFyreDir, StringComparison.OrdinalIgnoreCase))
                 {
                     _activeProxiFyreDir = FallbackProxiFyreDir;
                 }
             }
 
-            var cfgRes = CommandRunner.Run(
-                "sc.exe",
-                $"config {RouterServiceName} binPath= \"\\\"{ActiveProxiFyreExe}\\\"\" start= delayed-auto depend= {NdisDriverServiceName}/{EngineServiceName} DisplayName= \"RyanDPI Router (ProxiFyre)\"",
-                15000);
-            if (cfgRes.ExitCode != 0)
+            var (ok, err) = ServiceControlHelper.CreateOrUpdateServiceNative(
+                RouterServiceName,
+                displayName: "RyanDPI Router (ProxiFyre)",
+                description: "RyanDPI system-wide transparent application router.",
+                binPath: $"\"{ActiveProxiFyreExe}\"",
+                autoStart: autoStart,
+                delayedAutoStart: autoStart,
+                dependencies: new[] { NdisDriverServiceName, EngineServiceName });
+            if (!ok)
             {
-                LogService.Warn($"Could not update {RouterServiceName} service config (exit {cfgRes.ExitCode}): {CollapseWhitespace(cfgRes.CombinedOutput)}");
+                LogService.Warn($"Could not update {RouterServiceName} service config natively (Win32 error {err}).");
             }
-            CommandRunner.Run("sc.exe", $"failure {RouterServiceName} reset= 86400 actions= restart/3000/restart/5000/restart/10000", 10000);
-            return cfgRes.ExitCode == 0;
+            return ok;
         }
 
         private const string TrustedInstallerSid = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
@@ -2020,31 +2088,42 @@ try {{
                     LogService.Warn($"[ProxiFyre log] Logs folder {pfLogsDir} does not exist (ProxiFyre exited before NLog init).");
                 }
 
-                // Capture recent System / Application Event Log errors mentioning ProxiFyre, NDISRD, socksify, or .NET crash
-                const string evScript = @"
-$since = (Get-Date).AddMinutes(-3)
-$evts = @()
-foreach ($ln in @('System', 'Application')) {
-    try {
-        $evts += Get-WinEvent -FilterHashtable @{ LogName = $ln; Level = 1,2,3; StartTime = $since } -MaxEvents 25 -ErrorAction SilentlyContinue
-    } catch {}
-}
-$evts | Where-Object {
-    $_.Message -match 'ProxiFyre|NDISRD|RyanDpi|socksify|VCRUNTIME|MSVCP140' -or
-    $_.ProviderName -match 'ProxiFyre|\.NET Runtime|Application Error'
-} | Sort-Object TimeCreated -Descending | Select-Object -First 4 | ForEach-Object {
-    $msg = ($_.Message -replace '\r?\n', ' ') -replace '\s+', ' '
-    if ($msg.Length -gt 240) { $msg = $msg.Substring(0, 240) + '...' }
-    ""[$($_.LogName)/$($_.ProviderName) #$($_.Id)] $msg""
-}
-";
-                var evRes = CommandRunner.RunPowerShell(evScript, 6000);
-                if (!string.IsNullOrWhiteSpace(evRes.StdOut))
+                // Capture recent System / Application Event Log errors natively via EventLogReader (zero PowerShell!)
+                var cutoff = DateTime.UtcNow.AddMinutes(-3);
+                var recentMatches = new List<(DateTime Time, string Line)>();
+                foreach (var logName in new[] { "System", "Application" })
                 {
-                    foreach (var line in evRes.StdOut.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                    try
                     {
-                        LogService.Warn($"[EventLog] {line.Trim()}");
+                        var xpath = "*[System[(Level=1 or Level=2 or Level=3) and TimeCreated[timediff(@SystemTime) <= 180000]]]";
+                        var query = new EventLogQuery(logName, PathType.LogName, xpath) { ReverseDirection = true };
+                        using var reader = new EventLogReader(query);
+                        int scanned = 0;
+                        while (scanned++ < 25)
+                        {
+                            using var rec = reader.ReadEvent();
+                            if (rec == null) break;
+                            var msg = CollapseWhitespace(rec.FormatDescription() ?? string.Empty);
+                            var prov = rec.ProviderName ?? string.Empty;
+                            bool match =
+                                msg.Contains("ProxiFyre", StringComparison.OrdinalIgnoreCase) ||
+                                msg.Contains("NDISRD", StringComparison.OrdinalIgnoreCase) ||
+                                msg.Contains("RyanDpi", StringComparison.OrdinalIgnoreCase) ||
+                                msg.Contains("socksify", StringComparison.OrdinalIgnoreCase) ||
+                                msg.Contains("VCRUNTIME", StringComparison.OrdinalIgnoreCase) ||
+                                prov.Contains("ProxiFyre", StringComparison.OrdinalIgnoreCase) ||
+                                prov.Contains(".NET Runtime", StringComparison.OrdinalIgnoreCase) ||
+                                prov.Contains("Application Error", StringComparison.OrdinalIgnoreCase);
+                            if (!match) continue;
+                            if (msg.Length > 240) msg = msg[..240] + "...";
+                            recentMatches.Add((rec.TimeCreated ?? cutoff, $"[{logName}/{prov} #{rec.Id}] {msg}"));
+                        }
                     }
+                    catch { }
+                }
+                foreach (var item in recentMatches.OrderByDescending(x => x.Time).Take(4))
+                {
+                    LogService.Warn($"[EventLog] {item.Line}");
                 }
             }
             catch (Exception ex)
@@ -2552,24 +2631,25 @@ $evts | Where-Object {
                     description = "RyanDPI local full-speed DPI bypass engine.";
                 }
 
-                LogService.Info($"Registering {EngineServiceName} service ({settings.Region})...");
-                var createRes = await CreateServiceWithRetryAsync(
+                var nativeBinPath = BuildNativeEngineBinPath(settings);
+                LogService.Info($"Registering {EngineServiceName} service natively ({settings.Region}, start={(settings.StartWithWindows ? "AUTO" : "DEMAND")})...");
+                var (created, createErr) = ServiceControlHelper.CreateOrUpdateServiceNative(
                     EngineServiceName,
-                    $"create {EngineServiceName} binPath= \"{binPath}\" start= auto type= own DisplayName= \"{displayName}\"");
+                    displayName: displayName,
+                    description: description,
+                    binPath: nativeBinPath,
+                    autoStart: settings.StartWithWindows);
 
-                if (createRes.ExitCode != 0)
+                if (!created)
                 {
-                    LogService.Error($"Failed to create {EngineServiceName} service: {createRes.CombinedOutput}");
+                    LogService.Error($"Failed to register {EngineServiceName} service natively (Win32 error {createErr}).");
                     return false;
                 }
 
-                CommandRunner.Run("sc.exe", $"description {EngineServiceName} \"{description}\"", 10000);
-                CommandRunner.Run("sc.exe", $"failure {EngineServiceName} reset= 86400 actions= restart/3000/restart/5000/restart/10000", 10000);
+                var (startedOk, startErr) = ServiceControlHelper.StartService(EngineServiceName, 12000);
+                LogService.Info($"{EngineServiceName} native start ok={startedOk}, err={startErr}");
 
-                var startRes = CommandRunner.RunArgs("sc.exe", new[] { "start", EngineServiceName }, 15000);
-                LogService.Info($"{EngineServiceName} start exit code: {startRes.ExitCode}");
-
-                var svcRunning = await WaitForServiceRunningAsync(EngineServiceName, 8000);
+                var svcRunning = startedOk || await WaitForServiceRunningAsync(EngineServiceName, 8000);
                 if (settings.UsesKernelWinWsEngine)
                 {
                     LogService.Info($"Russia Kernel WinWS engine running={svcRunning}");
@@ -2591,34 +2671,38 @@ $evts | Where-Object {
             });
         }
 
-        private async Task<bool> InstallAndStartRouterServiceAsync()
+        private async Task<bool> InstallAndStartRouterServiceAsync(RyanDpiSettings? settings = null)
         {
             return await Task.Run(async () =>
             {
                 ServiceControlHelper.StopAndDeleteService(RouterServiceName);
+                bool autoStart = settings?.StartWithWindows ?? RyanDpiSettings.Load().StartWithWindows;
 
-                LogService.Info($"Registering {RouterServiceName} (delayed-auto, bin={ActiveProxiFyreExe}, depends on NDISRD + {EngineServiceName})...");
-                var createRes = await CreateServiceWithRetryAsync(
+                LogService.Info($"Registering {RouterServiceName} natively (start={(autoStart ? "DELAYED-AUTO" : "DEMAND")}, bin={ActiveProxiFyreExe}, depends on NDISRD + {EngineServiceName})...");
+                var (created, createErr) = ServiceControlHelper.CreateOrUpdateServiceNative(
                     RouterServiceName,
-                    $"create {RouterServiceName} binPath= \"\\\"{ActiveProxiFyreExe}\\\"\" start= delayed-auto depend= {NdisDriverServiceName}/{EngineServiceName} DisplayName= \"RyanDPI Router (ProxiFyre)\"");
+                    displayName: "RyanDPI Router (ProxiFyre)",
+                    description: "RyanDPI system-wide transparent application router.",
+                    binPath: $"\"{ActiveProxiFyreExe}\"",
+                    autoStart: autoStart,
+                    delayedAutoStart: autoStart,
+                    dependencies: new[] { NdisDriverServiceName, EngineServiceName });
 
-                if (createRes.ExitCode != 0)
+                if (!created)
                 {
-                    LogService.Error($"Failed to create {RouterServiceName}: {createRes.CombinedOutput}");
+                    LogService.Error($"Failed to create {RouterServiceName} natively (Win32 error {createErr}).");
                     return false;
                 }
 
-                CommandRunner.Run("sc.exe", $"description {RouterServiceName} \"RyanDPI system-wide transparent application router.\"", 10000);
-                CommandRunner.Run("sc.exe", $"failure {RouterServiceName} reset= 86400 actions= restart/3000/restart/5000/restart/10000", 10000);
+                var (startedOk, startErr) = ServiceControlHelper.StartService(RouterServiceName, 16000);
+                LogService.Info($"{RouterServiceName} native start ok={startedOk}, err={startErr}");
 
-                var startRes = CommandRunner.Run("sc.exe", $"start {RouterServiceName}", 20000);
-                LogService.Info($"{RouterServiceName} start exit code: {startRes.ExitCode}");
-
-                var running = await WaitForServiceRunningAsync(RouterServiceName, 6000);
+                var running = startedOk || await WaitForServiceRunningAsync(RouterServiceName, 6000);
                 if (!running)
                 {
-                    LogService.Error($"{RouterServiceName} failed to reach RUNNING state: {CollapseWhitespace(startRes.CombinedOutput)}");
-                    LogProxiFyreFailureDiagnostics(startRes);
+                    var diagRes = new CommandResult(startErr, string.Empty, $"Win32 error {startErr}");
+                    LogService.Error($"{RouterServiceName} failed to reach RUNNING state (Win32 error {startErr}).");
+                    LogProxiFyreFailureDiagnostics(diagRes);
                 }
                 return running;
             });
@@ -2716,10 +2800,7 @@ $evts | Where-Object {
         private static void ApplyQuicFallbackRule(RyanDpiSettings? settings)
         {
             RemoveQuicBlockRule();
-            // In Global / Russia / Turkey DPI modes (never Brazil, where usque uses WARP MASQUE over UDP/443!),
-            // force browsers from ISP-throttled HTTP/3 QUIC to TCP/443 HTTP/2 routed cleanly through ciadpi.
-            // Phase 5 Discord Screen Share Safe Mode: scope the QUIC UDP/443 block strictly to installed browsers
-            // so Discord / Discord Phoenix TURN-over-UDP-443 media fallback and WireGuard are NEVER blocked!
+            // Native COM Windows Firewall rules (ZERO netsh.exe spawns!)
             if (settings != null && settings.Region != RegionPreset.Brazil)
             {
                 if (settings.DiscordScreenShareSafeMode)
@@ -2728,28 +2809,30 @@ $evts | Where-Object {
                     int added = 0;
                     foreach (var browserExe in browsers)
                     {
-                        var r = CommandRunner.Run("netsh.exe",
-                            $"advfirewall firewall add rule name=\"{QuicBlockRuleName}\" dir=out action=block protocol=UDP remoteport=443 program=\"{browserExe}\" profile=any enable=yes",
-                            10000);
-                        if (r.ExitCode == 0) added++;
+                        if (WindowsFirewallHelper.AddOrReplaceRule(
+                            QuicBlockRuleName, outbound: true, allow: false,
+                            protocol: WindowsFirewallHelper.ProtoUdp,
+                            programPath: browserExe, remotePorts: "443",
+                            deleteExistingFirst: false))
+                        {
+                            added++;
+                        }
                     }
-                    LogService.Info($"Enabled browser-scoped QUIC (UDP/443) → TCP/443 fallback on {added} browser(s) (Discord & WireGuard UDP untouched).");
+                    LogService.Info($"Enabled browser-scoped QUIC (UDP/443) → TCP/443 fallback natively on {added} browser(s) (Discord & WireGuard UDP untouched).");
                 }
                 else
                 {
-                    var q = CommandRunner.Run("netsh.exe",
-                        $"advfirewall firewall add rule name=\"{QuicBlockRuleName}\" dir=out action=block protocol=UDP remoteport=443 profile=any enable=yes",
-                        10000);
-                    if (q.ExitCode == 0)
+                    if (WindowsFirewallHelper.AddOrReplaceRule(
+                        QuicBlockRuleName, outbound: true, allow: false,
+                        protocol: WindowsFirewallHelper.ProtoUdp, remotePorts: "443"))
                     {
-                        LogService.Info("Enabled global QUIC (UDP/443) → TCP/443 HTTP/2 fallback rule.");
+                        LogService.Info("Enabled global QUIC (UDP/443) → TCP/443 HTTP/2 fallback rule natively.");
                     }
                 }
             }
 
-            // Phase 3 VM / VPN Harmony Mode: dynamically allow UDP 51820 + any user WireGuard profile endpoint ports
-            // read at runtime from %APPDATA%\RyanPrivacy\profiles\ (NEVER hardcoded in repo!).
-            CommandRunner.Run("netsh.exe", $"advfirewall firewall delete rule name=\"{VmHarmonyWgRuleName}\"", 8000);
+            // Phase 3 VM / VPN Harmony Mode: allow UDP 51820 + local user WireGuard profile ports via native COM
+            WindowsFirewallHelper.DeleteRuleByName(VmHarmonyWgRuleName);
             if (settings == null || settings.VmVpnHarmonyMode)
             {
                 var ports = new HashSet<int> { 51820 };
@@ -2759,17 +2842,17 @@ $evts | Where-Object {
                     if (port > 0 && port <= 65535) ports.Add(port);
                 }
                 var portCsv = string.Join(",", ports.OrderBy(p => p));
-                CommandRunner.Run("netsh.exe",
-                    $"advfirewall firewall add rule name=\"{VmHarmonyWgRuleName}\" dir=out action=allow protocol=UDP remoteport={portCsv} profile=any enable=yes",
-                    10000);
-                LogService.Info($"VM/VPN Harmony Mode active: WireGuard UDP port(s) [{portCsv}] & hypervisor/bridge traffic excluded from DPI interference.");
+                WindowsFirewallHelper.AddOrReplaceRule(
+                    VmHarmonyWgRuleName, outbound: true, allow: true,
+                    protocol: WindowsFirewallHelper.ProtoUdp, remotePorts: portCsv);
+                LogService.Info($"VM/VPN Harmony Mode active (native COM): WireGuard UDP port(s) [{portCsv}] excluded from DPI interference.");
             }
         }
 
         private static void RemoveQuicBlockRule()
         {
-            CommandRunner.Run("netsh.exe", $"advfirewall firewall delete rule name=\"{QuicBlockRuleName}\"", 8000);
-            CommandRunner.Run("netsh.exe", $"advfirewall firewall delete rule name=\"{VmHarmonyWgRuleName}\"", 8000);
+            WindowsFirewallHelper.DeleteRuleByName(QuicBlockRuleName);
+            WindowsFirewallHelper.DeleteRuleByName(VmHarmonyWgRuleName);
         }
 
         private static async Task ConfigureFirewallRulesAsync(RyanDpiSettings? settings = null)
@@ -2795,23 +2878,13 @@ $evts | Where-Object {
                 foreach (var (name, prog) in rules)
                 {
                     if (!File.Exists(prog)) continue;
-                    // Add explicit TCP + UDP rules across all profiles (Domain, Private, Public)
-                    // so Windows Firewall never drops packets redirected to ProxiFyre's local listener.
-                    var tcpIn = CommandRunner.Run("netsh.exe",
-                        $"advfirewall firewall add rule name=\"{name} TCP-In\" dir=in action=allow protocol=TCP profile=any program=\"{prog}\" enable=yes", 10000);
-                    var udpIn = CommandRunner.Run("netsh.exe",
-                        $"advfirewall firewall add rule name=\"{name} UDP-In\" dir=in action=allow protocol=UDP profile=any program=\"{prog}\" enable=yes", 10000);
-                    var anyOut = CommandRunner.Run("netsh.exe",
-                        $"advfirewall firewall add rule name=\"{name} Out\" dir=out action=allow profile=any program=\"{prog}\" enable=yes", 10000);
-
-                    if (tcpIn.ExitCode != 0 || udpIn.ExitCode != 0 || anyOut.ExitCode != 0)
-                    {
-                        LogService.Warn($"Firewall rule warning for {name}: tcpIn={tcpIn.ExitCode}, udpIn={udpIn.ExitCode}, out={anyOut.ExitCode}");
-                    }
+                    WindowsFirewallHelper.AddOrReplaceRule($"{name} TCP-In", outbound: false, allow: true, protocol: WindowsFirewallHelper.ProtoTcp, programPath: prog);
+                    WindowsFirewallHelper.AddOrReplaceRule($"{name} UDP-In", outbound: false, allow: true, protocol: WindowsFirewallHelper.ProtoUdp, programPath: prog);
+                    WindowsFirewallHelper.AddOrReplaceRule($"{name} Out", outbound: true, allow: true, protocol: WindowsFirewallHelper.ProtoAny, programPath: prog);
                 }
 
                 ApplyQuicFallbackRule(settings);
-                LogService.Info("Windows Firewall allow rules configured (TCP/UDP, all profiles).");
+                LogService.Info("Windows Firewall allow rules configured via native COM API (zero netsh.exe spawns).");
             });
         }
 
@@ -2830,274 +2903,24 @@ $evts | Where-Object {
                 "RyanDPI Router TCP-In", "RyanDPI Router UDP-In", "RyanDPI Router In", "RyanDPI Router Out",
                 "RyanDPI Encrypted DNS TCP-In", "RyanDPI Encrypted DNS UDP-In", "RyanDPI Encrypted DNS In", "RyanDPI Encrypted DNS Out",
                 QuicBlockRuleName,
+                VmHarmonyWgRuleName,
                 "ProxiFyre Inbound", "ProxiFyre Outbound",
                 "ByeDPI ciadpi Inbound", "ByeDPI ciadpi Outbound"
             };
 
             foreach (var name in names)
             {
-                CommandRunner.Run("netsh.exe", $"advfirewall firewall delete rule name=\"{name}\"", 8000);
+                WindowsFirewallHelper.DeleteRuleByName(name);
             }
-        }
-
-        /// <summary>
-        /// Registers a zero-CPU, event-triggered Windows Scheduled Task (Event 10000: Network Connected)
-        /// so switching between Ethernet, Wi-Fi, USB tethering, or booting on Wi-Fi automatically
-        /// rebinds ProxiFyreService, refreshes DNS, and clears stale per-ISP cache without needing Repair.
-        /// </summary>
-        private static async Task ConfigureNetworkWatchTaskAsync(RyanDpiSettings settings)
-        {
-            await Task.Run(() =>
-            {
-                try
-                {
-                    Directory.CreateDirectory(EngineRootDir);
-
-                    var scriptContent = BuildNetworkWatchScript(
-                        settings.DnsMode,
-                        preserveExistingSecureDns: settings.PreserveExistingSecureDns,
-                        isKernelWinWs: settings.UsesKernelWinWsEngine);
-                    File.WriteAllText(EngineNetworkWatchScript, scriptContent, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
-
-                    // Record current active route signature so switching networks later is detected accurately
-                    var captureSigScript = $@"
-$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1
-if ($r) {{
-    $ip = (Get-NetIPAddress -InterfaceIndex $r.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress
-    ""$($r.InterfaceIndex)|$ip|$($r.NextHop)"" | Set-Content -Path '{EngineLastNetworkStateFile.Replace("'", "''")}' -Encoding UTF8 -Force
-}}
-";
-                    CommandRunner.RunPowerShell(captureSigScript, 10000);
-
-                    var xmlContent = BuildNetworkWatchTaskXml(EngineNetworkWatchScript);
-                    var xmlTempPath = Path.Combine(Path.GetTempPath(), $"ryandpi_netwatch_{Environment.ProcessId}.xml");
-                    File.WriteAllText(xmlTempPath, xmlContent, Encoding.Unicode);
-
-                    try
-                    {
-                        var res = CommandRunner.RunArgs("schtasks.exe", new[] { "/Create", "/TN", NetworkWatchTaskName, "/XML", xmlTempPath, "/F" }, 15000);
-                        if (res.ExitCode == 0)
-                        {
-                            LogService.Info("Configured automatic Wi-Fi / network-switch self-healing task (RyanDpiNetworkWatch).");
-                        }
-                        else
-                        {
-                            LogService.Warn($"Could not register {NetworkWatchTaskName} scheduled task (exit {res.ExitCode}): {res.CombinedOutput}");
-                        }
-                    }
-                    finally
-                    {
-                        try { if (File.Exists(xmlTempPath)) File.Delete(xmlTempPath); } catch { }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    LogService.Warn($"Network watcher setup warning: {ex.Message}");
-                }
-            });
         }
 
         private static void RemoveNetworkWatchTask()
         {
-            CommandRunner.RunArgs("schtasks.exe", new[] { "/Delete", "/TN", NetworkWatchTaskName, "/F" }, 10000);
+            NativeTaskSchedulerCleanup.DeleteOwnLegacyTask(NetworkWatchTaskName);
             try
             {
                 if (File.Exists(EngineNetworkWatchScript)) File.Delete(EngineNetworkWatchScript);
                 if (File.Exists(EngineLastNetworkStateFile)) File.Delete(EngineLastNetworkStateFile);
-            }
-            catch
-            {
-                // Non-fatal
-            }
-        }
-
-        public static string BuildNetworkWatchScript(
-            DnsProtectionMode dnsMode,
-            bool preserveExistingSecureDns = true,
-            bool isKernelWinWs = false)
-        {
-            var stateFileEsc = EngineLastNetworkStateFile.Replace("'", "''");
-            var dnsModeName = dnsMode.ToString();
-            var preserveFlag = preserveExistingSecureDns ? "$true" : "$false";
-            var winwsFlag = isKernelWinWs ? "$true" : "$false";
-
-            return $@"# RyanDPI Automatic Wi-Fi / Network-Switch Self-Healing Helper
-$ErrorActionPreference = 'SilentlyContinue'
-
-# Respect Pause: do nothing if RyanDpiEngine is not running
-$engineSvc = Get-Service -Name '{EngineServiceName}' -ErrorAction SilentlyContinue
-if (-not $engineSvc -or $engineSvc.Status -ne 'Running') {{ exit 0 }}
-
-# Find active IPv4 default gateway route (ignore virtual/VPN-only noise when no real internet route exists)
-$routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric
-$route = $null
-$adapter = $null
-foreach ($cand in $routes) {{
-    $a = Get-NetAdapter -InterfaceIndex $cand.InterfaceIndex -ErrorAction SilentlyContinue
-    if ($a -and $a.Status -eq 'Up' -and
-        $a.InterfaceDescription -notlike '*Virtual*' -and
-        $a.InterfaceDescription -notlike '*Hyper-V*' -and
-        $a.InterfaceDescription -notlike '*WSL*' -and
-        $a.Name -notlike '*vEthernet*' -and
-        $a.InterfaceDescription -notlike '*TAP*' -and
-        $a.InterfaceDescription -notlike '*TUN*' -and
-        $a.InterfaceDescription -notlike '*VPN*' -and
-        $a.InterfaceDescription -notlike '*Tailscale*' -and
-        $a.InterfaceDescription -notlike '*Bluetooth*') {{
-        $route = $cand
-        $adapter = $a
-        break
-    }}
-}}
-if (-not $route -or -not $adapter) {{ exit 0 }}
-
-$ipv4 = (Get-NetIPAddress -InterfaceIndex $route.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress
-if ([string]::IsNullOrWhiteSpace($ipv4) -or $ipv4.StartsWith('169.254.')) {{ exit 0 }}
-
-$currentSig = ""$($route.InterfaceIndex)|$ipv4|$($route.NextHop)""
-$stateFile = '{stateFileEsc}'
-$lastSig = if (Test-Path $stateFile) {{ (Get-Content -Path $stateFile -TotalCount 1 -ErrorAction SilentlyContinue).Trim() }} else {{ '' }}
-
-$routerSvc = Get-Service -Name '{RouterServiceName}' -ErrorAction SilentlyContinue
-$dnsSvc = Get-Service -Name '{DnsService.DnsCryptServiceName}' -ErrorAction SilentlyContinue
-$dnsMode = '{dnsModeName}'
-$preserveUserDoh = {preserveFlag}
-$isKernelWinWs = {winwsFlag}
-
-# Never overwrite user's Windows 11 Secure DNS (DoH) when Preserve Existing Secure DNS is ON!
-$adapterHasUserDoh = $false
-if ($preserveUserDoh) {{
-    $dohRoot = 'HKLM:\System\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters\' + $adapter.InterfaceGuid + '\DohInterfaceSettings'
-    if (Test-Path $dohRoot) {{
-        $subKeys = Get-ChildItem -Path $dohRoot -Recurse -ErrorAction SilentlyContinue
-        if ($subKeys -and $subKeys.Count -gt 0) {{ $adapterHasUserDoh = $true }}
-    }}
-}}
-
-$networkChanged = ($currentSig -ne $lastSig)
-$routerStopped = (-not $isKernelWinWs -and $routerSvc -and $routerSvc.Status -ne 'Running')
-$dnsStopped = ($dnsMode -eq 'EncryptedDnsProxy' -and -not $adapterHasUserDoh -and $dnsSvc -and $dnsSvc.Status -ne 'Running')
-
-$dnsNeedsApply = $false
-if ($dnsMode -eq 'EncryptedDnsProxy' -and -not $adapterHasUserDoh) {{
-    $curDns = (Get-DnsClientServerAddress -InterfaceIndex $adapter.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses
-    if (-not $curDns -or $curDns[0] -ne '127.0.0.1') {{ $dnsNeedsApply = $true }}
-}}
-
-if (-not $networkChanged -and -not $routerStopped -and -not $dnsStopped -and -not $dnsNeedsApply) {{
-    exit 0
-}}
-
-Set-Content -Path $stateFile -Value $currentSig -Encoding UTF8 -Force
-
-if ($dnsMode -eq 'EncryptedDnsProxy' -and -not $adapterHasUserDoh) {{
-    if ($dnsStopped) {{
-        Start-Service -Name '{DnsService.DnsCryptServiceName}' -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 600
-    }}
-    if ($dnsNeedsApply -or $networkChanged) {{
-        Set-DnsClientServerAddress -InterfaceIndex $adapter.InterfaceIndex -ServerAddresses @('127.0.0.1', '::1') -ErrorAction SilentlyContinue
-        Clear-DnsClientCache -ErrorAction SilentlyContinue
-        ipconfig /flushdns | Out-Null
-    }}
-}} elseif ($dnsMode -eq 'WindowsNativeDoH' -and -not $adapterHasUserDoh -and $networkChanged) {{
-    Set-DnsClientServerAddress -InterfaceIndex $adapter.InterfaceIndex -ServerAddresses @('8.8.8.8', '9.9.9.9', '2001:4860:4860::8888', '2620:fe::9') -ErrorAction SilentlyContinue
-    Clear-DnsClientCache -ErrorAction SilentlyContinue
-    ipconfig /flushdns | Out-Null
-}}
-
-# Re-check RyanDpiEngine wasn't paused while we were checking
-$engineSvc = Get-Service -Name '{EngineServiceName}' -ErrorAction SilentlyContinue
-if (-not $engineSvc -or $engineSvc.Status -ne 'Running') {{ exit 0 }}
-
-if ($networkChanged) {{
-    if ($isKernelWinWs) {{
-        Restart-Service -Name '{EngineServiceName}' -Force -ErrorAction SilentlyContinue
-    }} else {{
-        Stop-Service -Name '{RouterServiceName}' -Force -ErrorAction SilentlyContinue
-        Restart-Service -Name '{EngineServiceName}' -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 1200
-        Start-Service -Name '{RouterServiceName}' -ErrorAction SilentlyContinue
-    }}
-}} elseif ($routerStopped) {{
-    Start-Service -Name '{RouterServiceName}' -ErrorAction SilentlyContinue
-}}
-";
-        }
-
-        public static string BuildNetworkWatchTaskXml(string scriptPath)
-        {
-            var escapedArgs = SecurityElement.Escape(
-                $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptPath}\"");
-
-            return $@"<?xml version=""1.0"" encoding=""UTF-16""?>
-<Task version=""1.2"" xmlns=""http://schemas.microsoft.com/windows/2004/02/mit/task"">
-  <RegistrationInfo>
-    <Description>Automatically rebinds RyanDPI router and encrypted DNS when switching between Ethernet, Wi-Fi, or waking from sleep.</Description>
-    <Author>RyanDPI</Author>
-  </RegistrationInfo>
-  <Triggers>
-    <EventTrigger>
-      <Enabled>true</Enabled>
-      <Delay>PT3S</Delay>
-      <Subscription>&lt;QueryList&gt;&lt;Query Id=&quot;0&quot; Path=&quot;Microsoft-Windows-NetworkProfile/Operational&quot;&gt;&lt;Select Path=&quot;Microsoft-Windows-NetworkProfile/Operational&quot;&gt;*[System[(EventID=10000)]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
-    </EventTrigger>
-  </Triggers>
-  <Principals>
-    <Principal id=""Author"">
-      <UserId>S-1-5-18</UserId>
-      <RunLevel>HighestAvailable</RunLevel>
-    </Principal>
-  </Principals>
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <AllowHardTerminate>true</AllowHardTerminate>
-    <StartWhenAvailable>false</StartWhenAvailable>
-    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
-    <IdleSettings>
-      <StopOnIdleEnd>false</StopOnIdleEnd>
-      <RestartOnIdle>false</RestartOnIdle>
-    </IdleSettings>
-    <AllowStartOnDemand>true</AllowStartOnDemand>
-    <Enabled>true</Enabled>
-    <Hidden>true</Hidden>
-    <RunOnlyIfIdle>false</RunOnlyIfIdle>
-    <WakeToRun>false</WakeToRun>
-    <ExecutionTimeLimit>PT1M</ExecutionTimeLimit>
-    <Priority>7</Priority>
-  </Settings>
-  <Actions Context=""Author"">
-    <Exec>
-      <Command>powershell.exe</Command>
-      <Arguments>{escapedArgs}</Arguments>
-    </Exec>
-  </Actions>
-</Task>";
-        }
-
-        private static void CleanupLegacyDiscordDrover()
-        {
-            try
-            {
-                var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-                var discordDir = Path.Combine(localAppData, "Discord");
-                if (!Directory.Exists(discordDir)) return;
-
-                foreach (var appDir in Directory.GetDirectories(discordDir, "app-*"))
-                {
-                    var droverIni = Path.Combine(appDir, "drover.ini");
-                    var versionDll = Path.Combine(appDir, "version.dll");
-                    if (!File.Exists(droverIni)) continue;
-
-                    LogService.Info($"Found legacy drover files in {appDir}; cleaning up...");
-                    try { File.Delete(droverIni); } catch { }
-                    if (File.Exists(versionDll))
-                    {
-                        try { File.Delete(versionDll); } catch { }
-                    }
-                }
             }
             catch
             {
@@ -3150,93 +2973,6 @@ if ($networkChanged) {{
                 catch { }
             }
             return false;
-        }
-
-        /// <summary>
-        /// Cleanly restarts Discord / Discord Phoenix as a normal (non-elevated) user process via explorer.exe
-        /// so Discord clears any cached Brazil Geo-IP (`2026-08-video-guard`) experiment flag in RAM
-        /// and immediately unlocks Video & Screen Share through the active US Geo-Tunnel.
-        /// </summary>
-        public static bool RestartDiscordCleanly()
-        {
-            try
-            {
-                string? detectedExe = null;
-                foreach (var name in DiscordCompatibilityService.CanonicalDiscordProcessNames)
-                {
-                    foreach (var p in Process.GetProcessesByName(name))
-                    {
-                        try
-                        {
-                            if (detectedExe == null)
-                            {
-                                var modPath = p.MainModule?.FileName;
-                                if (!string.IsNullOrWhiteSpace(modPath) && File.Exists(modPath))
-                                {
-                                    detectedExe = modPath;
-                                }
-                            }
-                            p.Kill();
-                            p.WaitForExit(3000);
-                        }
-                        catch { }
-                        finally { try { p.Dispose(); } catch { } }
-                    }
-                }
-
-                Thread.Sleep(700);
-
-                // Prefer the user's Start Menu Discord shortcut (launches non-elevated via Explorer cleanly!)
-                var startMenuLnk = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                    @"Microsoft\Windows\Start Menu\Programs\Discord Inc\Discord.lnk");
-
-                string? launchTarget = null;
-                if (File.Exists(startMenuLnk) &&
-                    (detectedExe == null || detectedExe.Contains(@"\Discord\", StringComparison.OrdinalIgnoreCase)))
-                {
-                    launchTarget = startMenuLnk;
-                }
-                else if (!string.IsNullOrWhiteSpace(detectedExe) && File.Exists(detectedExe))
-                {
-                    launchTarget = detectedExe;
-                }
-                else
-                {
-                    var localDiscord = Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                        "Discord");
-                    if (Directory.Exists(localDiscord))
-                    {
-                        var newestApp = Directory.GetDirectories(localDiscord, "app-*")
-                            .OrderByDescending(d => d, StringComparer.OrdinalIgnoreCase)
-                            .Select(d => Path.Combine(d, "Discord.exe"))
-                            .FirstOrDefault(File.Exists);
-                        launchTarget = newestApp;
-                    }
-                }
-
-                if (string.IsNullOrWhiteSpace(launchTarget))
-                {
-                    LogService.Info("Closed running Discord processes; please reopen Discord to apply the US Geo-Tunnel.");
-                    return true;
-                }
-
-                // Launch via explorer.exe so Windows spawns Discord with standard non-elevated user permissions
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = "explorer.exe",
-                    Arguments = $"\"{launchTarget}\"",
-                    UseShellExecute = true
-                });
-                LogService.Info($"Restarted Discord cleanly via explorer.exe ({launchTarget}) to clear cached Brazil video-guard state.");
-                return true;
-            }
-            catch (Exception ex)
-            {
-                LogService.Warn($"Could not automatically relaunch Discord: {ex.Message}");
-                return false;
-            }
         }
 
         private static async Task<bool> WaitForUsqueTunnelReadyAsync(int bridgePort, int maxWaitMs)

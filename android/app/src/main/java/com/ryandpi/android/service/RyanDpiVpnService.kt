@@ -39,6 +39,10 @@ import com.ryandpi.android.engine.UsqueProcessManager
 import com.ryandpi.android.engine.VpnProcessIpc
 import com.ryandpi.android.engine.VpnStateHolder
 import com.ryandpi.android.engine.VpnStatus
+import com.ryandpi.android.vpn.ActiveTunnelEngineMode
+import com.ryandpi.android.vpn.AndroidVpnProfile
+import com.ryandpi.android.vpn.SingBoxProcessManager
+import com.ryandpi.android.vpn.VpnProfileRepository
 import hev.htproxy.TProxyService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -59,8 +63,11 @@ class RyanDpiVpnService : VpnService() {
 
     companion object {
         const val ACTION_START = "com.ryandpi.android.action.START"
+        const val ACTION_START_DPI = "com.ryandpi.android.action.START_DPI"
+        const val ACTION_START_VPN = "com.ryandpi.android.action.START_VPN"
         const val ACTION_STOP = "com.ryandpi.android.action.STOP"
         const val ACTION_RESTART = "com.ryandpi.android.action.RESTART"
+        const val EXTRA_VPN_PROFILE_ID = "com.ryandpi.android.extra.VPN_PROFILE_ID"
 
         private const val NOTIFICATION_CHANNEL_ID = "ryandpi_vpn_tunnel"
         private const val NOTIFICATION_ID = 1080
@@ -86,6 +93,27 @@ class RyanDpiVpnService : VpnService() {
         fun startService(context: Context) {
             RyanDpiSettings.setUserWantsConnected(context, true)
             val intent = Intent(context, RyanDpiVpnService::class.java).setAction(ACTION_START)
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun startDpiService(context: Context) {
+            val cur = RyanDpiSettings.load(context)
+            RyanDpiSettings.save(context, cur.copy(activeEngineMode = ActiveTunnelEngineMode.DPI_BYPASS))
+            RyanDpiSettings.setUserWantsConnected(context, true)
+            val intent = Intent(context, RyanDpiVpnService::class.java).setAction(ACTION_START_DPI)
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun startVpnService(context: Context, profileId: String) {
+            if (profileId.isNotBlank()) {
+                VpnProfileRepository.select(context, profileId)
+            }
+            val cur = RyanDpiSettings.load(context)
+            RyanDpiSettings.save(context, cur.copy(activeEngineMode = ActiveTunnelEngineMode.RYAN_VPN))
+            RyanDpiSettings.setUserWantsConnected(context, true)
+            val intent = Intent(context, RyanDpiVpnService::class.java)
+                .setAction(ACTION_START_VPN)
+                .putExtra(EXTRA_VPN_PROFILE_ID, profileId)
             ContextCompat.startForegroundService(context, intent)
         }
 
@@ -127,6 +155,8 @@ class RyanDpiVpnService : VpnService() {
 
     private var ciadpiManager: CiadpiProcessManager? = null
     private var usqueManager: UsqueProcessManager? = null
+    private var singBoxManager: SingBoxProcessManager? = null
+    private var activeVpnProfile: AndroidVpnProfile? = null
     private var socksGateway: RyanDpiSocksGateway? = null
     private var dohResolver: DohDnsResolver? = null
     private var tunInterface: ParcelFileDescriptor? = null
@@ -214,6 +244,30 @@ class RyanDpiVpnService : VpnService() {
                     startTunnel()
                 }
             }
+            ACTION_START_DPI -> {
+                val cur = RyanDpiSettings.load(this)
+                RyanDpiSettings.save(this, cur.copy(activeEngineMode = ActiveTunnelEngineMode.DPI_BYPASS))
+                RyanDpiSettings.setUserWantsConnected(this, true)
+                promoteToForeground(connecting = true)
+                serviceScope.launch {
+                    stopTunnel(stopSelfService = false)
+                    delay(120)
+                    startTunnel()
+                }
+            }
+            ACTION_START_VPN -> {
+                val pid = intent.getStringExtra(EXTRA_VPN_PROFILE_ID).orEmpty()
+                if (pid.isNotBlank()) VpnProfileRepository.select(this, pid)
+                val cur = RyanDpiSettings.load(this)
+                RyanDpiSettings.save(this, cur.copy(activeEngineMode = ActiveTunnelEngineMode.RYAN_VPN))
+                RyanDpiSettings.setUserWantsConnected(this, true)
+                promoteToForeground(connecting = true)
+                serviceScope.launch {
+                    stopTunnel(stopSelfService = false)
+                    delay(120)
+                    startTunnel()
+                }
+            }
             ACTION_START, SERVICE_INTERFACE, null -> {
                 RyanDpiSettings.setUserWantsConnected(this, true)
                 promoteToForeground(connecting = true)
@@ -289,12 +343,12 @@ class RyanDpiVpnService : VpnService() {
         }
     }
 
-    private fun failStartupAndStop(err: String) {
+    private fun failStartupAndStop(err: String, engineMode: ActiveTunnelEngineMode = ActiveTunnelEngineMode.DPI_BYPASS) {
         // Clear userWantsConnected on fatal config/binary/permission error so Permanent Always-On never loops
         RyanDpiSettings.setUserWantsConnected(this, false)
         LogRepository.error(err)
         stopTunnelLocked()
-        VpnStateHolder.setError(err)
+        VpnStateHolder.setError(err, engineMode = engineMode)
         VpnProcessIpc.writeAndBroadcastState(this, VpnStateHolder.state.value, broadcastNow = true)
         refreshQuickTile()
         stopForegroundCompat()
@@ -310,7 +364,19 @@ class RyanDpiVpnService : VpnService() {
 
             val settings = RyanDpiSettings.load(this)
             activeSettings = settings
-            VpnStateHolder.setConnecting(settings.dnsMode, settings.bypassProfile)
+            val isRyanVpn = settings.activeEngineMode == ActiveTunnelEngineMode.RYAN_VPN
+            val selectedVpnProfile = if (isRyanVpn) {
+                val store = VpnProfileRepository.load(this)
+                store.profiles.firstOrNull { it.id == store.selectedProfileId } ?: store.profiles.firstOrNull()
+            } else null
+            activeVpnProfile = selectedVpnProfile
+
+            VpnStateHolder.setConnecting(
+                settings.dnsMode,
+                settings.bypassProfile,
+                engineMode = settings.activeEngineMode,
+                vpnProfileName = selectedVpnProfile?.displayName.orEmpty()
+            )
             VpnProcessIpc.writeAndBroadcastState(this, VpnStateHolder.state.value, broadcastNow = true)
             refreshQuickTile()
 
@@ -319,7 +385,32 @@ class RyanDpiVpnService : VpnService() {
             var socksUser: String? = null
             var socksPass: String? = null
 
-            if (settings.region == RegionPreset.BRAZIL) {
+            if (isRyanVpn) {
+                if (selectedVpnProfile == null) {
+                    failStartupAndStop(
+                        "No RyanVPN profile selected. Import a WireGuard/AmneziaWG .conf, vless://, or hysteria2:// profile first.",
+                        engineMode = ActiveTunnelEngineMode.RYAN_VPN
+                    )
+                    return
+                }
+                val sbMgr = SingBoxProcessManager(this)
+                val sbRes = sbMgr.start(
+                    selectedVpnProfile,
+                    RyanDpiSettings.SINGBOX_SOCKS_PORT
+                ) {
+                    handleChildProcessCrash("sing-box")
+                }
+                if (sbRes.isFailure) {
+                    failStartupAndStop(
+                        sbRes.exceptionOrNull()?.message ?: "Failed to start RyanVPN sing-box engine.",
+                        engineMode = ActiveTunnelEngineMode.RYAN_VPN
+                    )
+                    return
+                }
+                singBoxManager = sbMgr
+                socksHost = "127.0.0.1"
+                socksPort = RyanDpiSettings.SINGBOX_SOCKS_PORT
+            } else if (settings.region == RegionPreset.BRAZIL) {
                 if (settings.brazilTunnel == BrazilTunnelMode.CUSTOM_SOCKS5) {
                     val parsed = RyanDpiSettings.parseSocksEndpoint(settings.customSocksEndpoint)
                     if (parsed == null) {
@@ -412,21 +503,25 @@ class RyanDpiVpnService : VpnService() {
                 netLabel,
                 reconnectCount = reconnectCount,
                 vpnPssMb = mem.pssMb,
-                vpnRssMb = mem.rssMb
+                vpnRssMb = mem.rssMb,
+                engineMode = settings.activeEngineMode,
+                vpnProfileName = selectedVpnProfile?.let { "${it.flagEmoji} ${it.displayName} [${it.protocol.shortTag}]" }.orEmpty()
             )
             VpnProcessIpc.writeAndBroadcastState(this, VpnStateHolder.state.value, broadcastNow = true)
             promoteToForeground(connecting = false, settings = settings)
             refreshQuickTile()
             registerNetworkWatcher()
 
-            val modeLabel = if (settings.region == RegionPreset.BRAZIL) {
-                "Brazil Discord-Only Split-Tunnel ($socksHost:$socksPort — Games 0ms Direct)"
-            } else if (settings.splitTunnelMode == SplitTunnelMode.ONLY_SELECTED && settings.selectedOnlyPackages.isNotEmpty()) {
-                "${settings.region.name} Only-Selected (${settings.selectedOnlyPackages.size} apps)"
-            } else {
-                "${settings.region.name} DPI Bypass (${settings.bypassProfile.name})"
+            val modeLabel = when {
+                isRyanVpn && selectedVpnProfile != null ->
+                    "RyanVPN [${selectedVpnProfile.protocol.shortTag}] ${selectedVpnProfile.displayName} (sing-box MTU=1280)"
+                settings.region == RegionPreset.BRAZIL ->
+                    "Brazil Discord-Only Split-Tunnel ($socksHost:$socksPort — Games 0ms Direct)"
+                settings.splitTunnelMode == SplitTunnelMode.ONLY_SELECTED && settings.selectedOnlyPackages.isNotEmpty() ->
+                    "${settings.region.name} Only-Selected (${settings.selectedOnlyPackages.size} apps)"
+                else -> "${settings.region.name} DPI Bypass (${settings.bypassProfile.name})"
             }
-            LogRepository.info("RyanDPI active! Mode: $modeLabel${if (settings.permanentAlwaysOn) " [Permanent Always-On]" else ""}")
+            LogRepository.info("RyanPrivacy active! Mode: $modeLabel${if (settings.permanentAlwaysOn) " [Permanent Always-On]" else ""}")
 
             startScreenAwareStatsLoop()
         }
@@ -464,16 +559,26 @@ class RyanDpiVpnService : VpnService() {
                 val settings = activeSettings ?: RyanDpiSettings.load(this@RyanDpiVpnService)
                 synchronized(lifecycleLock) {
                     if (VpnStateHolder.state.value.status != VpnStatus.CONNECTED) return@synchronized
-                    val ok = if (engineName == "WARP MASQUE") {
-                        val uMgr = usqueManager ?: return@synchronized
-                        uMgr.start(RyanDpiSettings.USQUE_SOCKS_PORT) {
-                            handleChildProcessCrash("WARP MASQUE")
-                        }.isSuccess
-                    } else {
-                        val cMgr = ciadpiManager ?: return@synchronized
-                        cMgr.start(settings, settings.activeCiadpiPort()) {
-                            handleChildProcessCrash("ciadpi")
-                        }.isSuccess
+                    val ok = when (engineName) {
+                        "sing-box" -> {
+                            val sbMgr = singBoxManager ?: return@synchronized
+                            val prof = activeVpnProfile ?: return@synchronized
+                            sbMgr.start(prof, RyanDpiSettings.SINGBOX_SOCKS_PORT) {
+                                handleChildProcessCrash("sing-box")
+                            }.isSuccess
+                        }
+                        "WARP MASQUE" -> {
+                            val uMgr = usqueManager ?: return@synchronized
+                            uMgr.start(RyanDpiSettings.USQUE_SOCKS_PORT) {
+                                handleChildProcessCrash("WARP MASQUE")
+                            }.isSuccess
+                        }
+                        else -> {
+                            val cMgr = ciadpiManager ?: return@synchronized
+                            cMgr.start(settings, settings.activeCiadpiPort()) {
+                                handleChildProcessCrash("ciadpi")
+                            }.isSuccess
+                        }
                     }
                     if (!ok && !settings.permanentAlwaysOn) {
                         LogRepository.error("$engineName automatic recovery failed. Disconnecting cleanly.")
@@ -570,19 +675,22 @@ class RyanDpiVpnService : VpnService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
+        val isRyanVpn = settings.activeEngineMode == ActiveTunnelEngineMode.RYAN_VPN
+        val effectiveMtu = if (isRyanVpn) RyanDpiSettings.VPN_TUN_MTU else RyanDpiSettings.TUN_MTU
+
         val builder = Builder()
             .setSession("RyanPrivacy")
             .setConfigureIntent(openAppIntent)
-            .setMtu(RyanDpiSettings.TUN_MTU)
+            .setMtu(effectiveMtu)
             .addAddress(RyanDpiSettings.VIRTUAL_TUN_IPV4, 32)
             .addRoute("0.0.0.0", 0)
 
-        if (settings.ipv6Enabled && settings.region != RegionPreset.BRAZIL) {
+        if (settings.ipv6Enabled && !isRyanVpn && settings.region != RegionPreset.BRAZIL) {
             builder.addAddress(RyanDpiSettings.VIRTUAL_TUN_IPV6, 128)
             builder.addRoute("::", 0)
         }
 
-        if (settings.region == RegionPreset.BRAZIL) {
+        if (isRyanVpn || settings.region == RegionPreset.BRAZIL) {
             builder.addDnsServer("1.1.1.1")
             builder.addDnsServer("8.8.8.8")
         } else if (settings.dnsMode == DnsMode.ENCRYPTED_DOH) {
@@ -597,7 +705,7 @@ class RyanDpiVpnService : VpnService() {
             builder.setMetered(false)
         }
 
-        if (settings.region == RegionPreset.BRAZIL) {
+        if (!isRyanVpn && settings.region == RegionPreset.BRAZIL) {
             // Brazil ANPD Mode: ONLY route Discord (+ optional browsers) through the Geo-Unblock tunnel!
             val targets = mutableListOf<String>()
             targets.addAll(DISCORD_PACKAGES)
@@ -665,7 +773,9 @@ class RyanDpiVpnService : VpnService() {
         socksUser: String?,
         socksPass: String?
     ): String {
-        val ipv6Line = if (settings.ipv6Enabled && settings.region != RegionPreset.BRAZIL) {
+        val isRyanVpn = settings.activeEngineMode == ActiveTunnelEngineMode.RYAN_VPN
+        val effectiveMtu = if (isRyanVpn) RyanDpiSettings.VPN_TUN_MTU else RyanDpiSettings.TUN_MTU
+        val ipv6Line = if (settings.ipv6Enabled && !isRyanVpn && settings.region != RegionPreset.BRAZIL) {
             "  ipv6: '${RyanDpiSettings.VIRTUAL_TUN_IPV6}'\n"
         } else {
             ""
@@ -677,7 +787,7 @@ class RyanDpiVpnService : VpnService() {
         return buildString {
             append("tunnel:\n")
             append("  name: tun0\n")
-            append("  mtu: ${RyanDpiSettings.TUN_MTU}\n")
+            append("  mtu: $effectiveMtu\n")
             append("  multi-queue: false\n")
             append("  ipv4: ${RyanDpiSettings.VIRTUAL_TUN_IPV4}\n")
             append(ipv6Line)
@@ -839,6 +949,10 @@ class RyanDpiVpnService : VpnService() {
 
         runCatching { usqueManager?.stop() }
         usqueManager = null
+
+        runCatching { singBoxManager?.stop() }
+        singBoxManager = null
+        activeVpnProfile = null
     }
 
     private fun ensureNotificationChannel() {
@@ -892,8 +1006,11 @@ class RyanDpiVpnService : VpnService() {
     ): Notification {
         val cfg = settings ?: RyanDpiSettings.load(this)
         val lang = cfg.language
-        val isBrazil = cfg.region == RegionPreset.BRAZIL
-        val regionTag = when (cfg.region) {
+        val isRyanVpn = cfg.activeEngineMode == ActiveTunnelEngineMode.RYAN_VPN
+        val isBrazil = !isRyanVpn && cfg.region == RegionPreset.BRAZIL
+        val regionTag = if (isRyanVpn) {
+            activeVpnProfile?.protocol?.shortTag ?: "VPN"
+        } else when (cfg.region) {
             RegionPreset.TURKEY -> "TR"
             RegionPreset.RUSSIA -> "RU"
             RegionPreset.BRAZIL -> "BR"
@@ -913,6 +1030,8 @@ class RyanDpiVpnService : VpnService() {
             }
             cfg.showLiveTrafficNotification ->
                 "RyanPrivacy [$regionTag]  ↓ ${formatSpeed(rxSpeed)}  ↑ ${formatSpeed(txSpeed)}"
+            isRyanVpn ->
+                "RyanVPN [$regionTag] — ${activeVpnProfile?.displayName ?: "Connected"}"
             isBrazil -> when (lang) {
                 "pt" -> "RyanPrivacy Brasil — Só Discord (0 ms Jogos)"
                 "tr" -> "RyanPrivacy Brezilya — Sadece Discord"
@@ -943,6 +1062,7 @@ class RyanDpiVpnService : VpnService() {
                     else -> "$totalPart • Zero-Lag DPI"
                 }
             }
+            isRyanVpn -> "sing-box Full Tunnel (MTU 1280) • ${activeVpnProfile?.endpointDisplay ?: "Encrypted"}"
             isBrazil -> "Discord Screen Share Split-Tunnel • Games 100% Direct"
             cfg.dnsMode == DnsMode.ENCRYPTED_DOH -> "Encrypted DoH DNS • Native Full Speed"
             else -> "Direct Native Engine • Native Full Speed"

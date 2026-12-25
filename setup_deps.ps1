@@ -113,3 +113,56 @@ if ((Test-Path $winwsExe) -and -not $Force) {
     }
     Write-Host "[OK] Installed winws bundle to $winwsDir" -ForegroundColor Green
 }
+
+# Official SagerNet/sing-box Android arm64-v8a binary (for Android RyanVPN WireGuard/AmneziaWG/VLESS/Hysteria2)
+$androidSingBoxDir = Join-Path $repoRoot "android\app\src\main\jniLibs\arm64-v8a"
+$androidSingBoxSo = Join-Path $androidSingBoxDir "libsingbox.so"
+if ((Test-Path $androidSingBoxSo) -and -not $Force) {
+    $szMb = [math]::Round((Get-Item $androidSingBoxSo).Length / 1MB, 2)
+    Write-Host "[OK] Android arm64-v8a libsingbox.so already present ($szMb MB)." -ForegroundColor Green
+} else {
+    New-Item -ItemType Directory -Path $androidSingBoxDir -Force | Out-Null
+    $andAsset = "sing-box-$SingBoxVersion-android-arm64.tar.gz"
+    $andUrl = "https://github.com/SagerNet/sing-box/releases/download/v$SingBoxVersion/$andAsset"
+    $andSha = $null
+    try {
+        $headers = @{ "User-Agent" = "RyanPrivacy-SetupDeps/4.4.0"; "Accept" = "application/vnd.github+json" }
+        $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v$SingBoxVersion" -Headers $headers -TimeoutSec 20
+        $asset = $rel.assets | Where-Object { $_.name -eq $andAsset } | Select-Object -First 1
+        if ($asset) {
+            $andUrl = $asset.browser_download_url
+            if ($asset.digest -and $asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
+                $andSha = $Matches[1].ToLowerInvariant()
+            }
+        }
+    } catch {
+        Write-Warning "GitHub API lookup for Android sing-box failed; falling back to direct release URL."
+    }
+
+    $tmpAnd = Join-Path ([System.IO.Path]::GetTempPath()) ("ryanprivacy-and-sb-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $tmpAnd -Force | Out-Null
+    try {
+        $tgzPath = Join-Path $tmpAnd $andAsset
+        Write-Host "[INFO] Downloading official Android sing-box arm64 ($andUrl)..." -ForegroundColor Cyan
+        Invoke-WebRequest -Uri $andUrl -OutFile $tgzPath -UseBasicParsing -TimeoutSec 180
+
+        $actualSha = (Get-FileHash -Path $tgzPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($andSha -and $actualSha -ne $andSha) {
+            throw "Android sing-box SHA-256 mismatch! Expected $andSha, got $actualSha"
+        }
+        Write-Host "[OK] Android sing-box SHA-256 verified: $actualSha" -ForegroundColor Green
+
+        $extractAnd = Join-Path $tmpAnd "extracted"
+        New-Item -ItemType Directory -Path $extractAnd -Force | Out-Null
+        tar.exe -xzf $tgzPath -C $extractAnd
+        if ($LASTEXITCODE -ne 0) { throw "Failed to extract $andAsset (exit $LASTEXITCODE)" }
+
+        $bin = Get-ChildItem -Path $extractAnd -Filter "sing-box" -Recurse -File | Select-Object -First 1
+        if (-not $bin) { throw "sing-box ELF binary not found inside $andAsset" }
+        Copy-Item -Path $bin.FullName -Destination $androidSingBoxSo -Force
+        $szMb = [math]::Round((Get-Item $androidSingBoxSo).Length / 1MB, 2)
+        Write-Host "[OK] Installed Android arm64-v8a libsingbox.so ($szMb MB)" -ForegroundColor Green
+    } finally {
+        if (Test-Path $tmpAnd) { Remove-Item -Path $tmpAnd -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
