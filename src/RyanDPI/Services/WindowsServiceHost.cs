@@ -230,8 +230,10 @@ namespace RyanDPI.Services
         {
             _winwsExePath = winwsExePath;
             _winwsArgsFilePath = argsFilePath;
-            var workDir = Path.GetDirectoryName(winwsExePath) ?? AppDomain.CurrentDomain.BaseDirectory;
-            _usqueLogPath = Path.Combine(workDir, "winws.log");
+            var logDir = Path.GetDirectoryName(argsFilePath);
+            if (string.IsNullOrWhiteSpace(logDir))
+                logDir = RyanDpiEngineService.RuntimeDataDir;
+            _usqueLogPath = Path.Combine(logDir, "winws.log");
 
             _serviceMainRef = WinWsServiceMain;
             var table = new[]

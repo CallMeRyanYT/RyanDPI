@@ -31,7 +31,7 @@ namespace RyanDPI
                 else
                 {
                     usqueExe = RyanDpiEngineService.EnginePsiphonUsqueExe;
-                    dataDir = args.Length >= 3 ? args[2] : RyanDpiEngineService.EnginePsiphonDir;
+                    dataDir = args.Length >= 3 ? args[2] : RyanDpiEngineService.EnginePsiphonDataDir;
                     port = (args.Length >= 4 && int.TryParse(args[3], out var p4)) ? p4 : RyanDpiSettings.UsqueSocksPort;
                 }
                 return WindowsServiceHost.RunPsiphonService(psiphonExe, usqueExe, dataDir, port);
@@ -71,13 +71,6 @@ namespace RyanDPI
                 var res = engine.StopAllServicesAndPrepareUninstallAsync().GetAwaiter().GetResult();
                 LogService.Info($"[CLI UninstallPrep] ok={res.Success}: {res.Message}");
                 return res.Success ? 0 : 1;
-            }
-
-            // Pure native C# portable ZIP self-updater (eliminates hidden powershell.exe -ExecutionPolicy Bypass!)
-            if (args.Length >= 5 && args[0].Equals("--apply-portable-update", StringComparison.OrdinalIgnoreCase))
-            {
-                int parentPid = int.TryParse(args[1], out var p) ? p : 0;
-                return RunNativePortableUpdate(parentPid, args[2], args[3], args[4]);
             }
 
             // Headless 24/7 Always-On RyanVPN Windows Service (Session 0 LocalSystem — survives GUI close, lock, sleep & reboot)
@@ -209,70 +202,6 @@ namespace RyanDPI
                 {
                     try { System.IO.File.WriteAllLines(reportPath, lines, System.Text.Encoding.UTF8); } catch { }
                 }
-                return 1;
-            }
-        }
-
-        private static int RunNativePortableUpdate(int parentPid, string zipPath, string targetDir, string newVersion)
-        {
-            LogService.Initialize();
-            try
-            {
-                if (parentPid > 0)
-                {
-                    try
-                    {
-                        using var parent = Process.GetProcessById(parentPid);
-                        parent.WaitForExit(15000);
-                    }
-                    catch { }
-                }
-
-                bool vpnWasRunning = ServiceControlHelper.QueryServiceState(Vpn.RyanVpnController.VpnServiceName) == ComponentState.Running;
-                if (vpnWasRunning)
-                {
-                    ServiceControlHelper.StopService(Vpn.RyanVpnController.VpnServiceName, 8000);
-                }
-
-                Thread.Sleep(600);
-                var stageDir = Path.Combine(Path.GetTempPath(), "RyanPrivacy-PortableStage-" + Guid.NewGuid().ToString("N"));
-                Directory.CreateDirectory(stageDir);
-                try
-                {
-                    ZipFile.ExtractToDirectory(zipPath, stageDir, overwriteFiles: true);
-                    foreach (var srcFile in Directory.GetFiles(stageDir, "*", SearchOption.AllDirectories))
-                    {
-                        var rel = Path.GetRelativePath(stageDir, srcFile);
-                        var dstFile = Path.Combine(targetDir, rel);
-                        var dstParent = Path.GetDirectoryName(dstFile);
-                        if (!string.IsNullOrEmpty(dstParent)) Directory.CreateDirectory(dstParent);
-                        File.Copy(srcFile, dstFile, overwrite: true);
-                    }
-                }
-                finally
-                {
-                    try { Directory.Delete(stageDir, recursive: true); } catch { }
-                    try { if (File.Exists(zipPath)) File.Delete(zipPath); } catch { }
-                }
-
-                if (vpnWasRunning)
-                {
-                    ServiceControlHelper.StartService(Vpn.RyanVpnController.VpnServiceName, 10000);
-                }
-
-                var launchExe = Path.Combine(targetDir, "RyanPrivacy.exe");
-                if (File.Exists(launchExe))
-                {
-                    var psi = new ProcessStartInfo { FileName = launchExe, WorkingDirectory = targetDir, UseShellExecute = true };
-                    psi.ArgumentList.Add("--updated");
-                    psi.ArgumentList.Add(newVersion);
-                    Process.Start(psi);
-                }
-                return 0;
-            }
-            catch (Exception ex)
-            {
-                LogService.Error($"[NativePortableUpdate] Failed: {ex.Message}");
                 return 1;
             }
         }

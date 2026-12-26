@@ -148,7 +148,9 @@ namespace RyanDPI.Services
                 }
 
                 var defaultInstallDir = NormalizeDirPath(RyanDpiEngineService.InstallRootDir);
-                if (baseDir.Equals(defaultInstallDir, StringComparison.OrdinalIgnoreCase))
+                var legacyInstallDir = NormalizeDirPath(RyanDpiEngineService.LegacyInstallRootDir);
+                if (baseDir.Equals(defaultInstallDir, StringComparison.OrdinalIgnoreCase) ||
+                    baseDir.Equals(legacyInstallDir, StringComparison.OrdinalIgnoreCase))
                 {
                     return UpdateInstallMode.Installer;
                 }
@@ -841,15 +843,14 @@ namespace RyanDPI.Services
         }
 
         /// <summary>
-        /// Launches the verified update natively WITHOUT spawning hidden powershell.exe -ExecutionPolicy Bypass:
+        /// Launches the verified update cleanly WITHOUT PowerShell AND WITHOUT copying the running EXE into %TEMP%:
         ///   - Installer mode: runs the SHA-256 verified Inno Setup installer directly with /VERYSILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS.
-        ///   - Portable ZIP mode: copies the current .NET binary to a temp helper directory and runs native C# --apply-portable-update.
+        ///   - Portable ZIP mode: extracts the SHA-256 verified ZIP into a sibling versioned folder (RyanPrivacy-vX.Y.Z) and launches it directly.
         /// </summary>
         public bool LaunchUpdaterAndPrepareExit(UpdateCheckResult update, string downloadedFilePath)
         {
             try
             {
-                var currentPid = Environment.ProcessId;
                 var targetDir = NormalizeDirPath(AppDomain.CurrentDomain.BaseDirectory);
                 var newVersionStr = update.LatestVersion?.ToString() ?? update.LatestVersionTag.TrimStart('v', 'V');
 
@@ -877,46 +878,38 @@ namespace RyanDPI.Services
                     return true;
                 }
 
-                // Portable ZIP mode: stage self-contained updater copy outside targetDir and invoke native C# --apply-portable-update
-                var helperDir = Path.Combine(Path.GetTempPath(), "RyanPrivacy-PortableUpdater-" + Guid.NewGuid().ToString("N"));
-                Directory.CreateDirectory(helperDir);
-                foreach (var name in new[] { "RyanPrivacy.exe", "RyanPrivacy.dll", "RyanPrivacy.deps.json", "RyanPrivacy.runtimeconfig.json" })
-                {
-                    var src = Path.Combine(targetDir, name);
-                    if (File.Exists(src))
-                    {
-                        File.Copy(src, Path.Combine(helperDir, name), overwrite: true);
-                    }
-                }
+                // Portable ZIP mode: extract directly to a clean sibling RyanPrivacy-v<ver> folder (ZERO self-copy to %TEMP%!)
+                var parentDir = Directory.GetParent(targetDir)?.FullName
+                    ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+                var extractDir = Path.Combine(parentDir, $"RyanPrivacy-v{newVersionStr}");
+                Directory.CreateDirectory(extractDir);
+                System.IO.Compression.ZipFile.ExtractToDirectory(downloadedFilePath, extractDir, overwriteFiles: true);
+                TryDelete(downloadedFilePath);
 
-                var helperExe = Path.Combine(helperDir, "RyanPrivacy.exe");
-                if (!File.Exists(helperExe))
+                var newExe = Path.Combine(extractDir, "RyanPrivacy.exe");
+                if (!File.Exists(newExe))
                 {
-                    LogService.Error("Could not stage native portable updater helper.");
+                    LogService.Error($"Extracted portable update missing RyanPrivacy.exe in {extractDir}.");
                     return false;
                 }
 
                 var portPsi = new ProcessStartInfo
                 {
-                    FileName = helperExe,
-                    WorkingDirectory = helperDir,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
+                    FileName = newExe,
+                    WorkingDirectory = extractDir,
+                    UseShellExecute = true
                 };
-                portPsi.ArgumentList.Add("--apply-portable-update");
-                portPsi.ArgumentList.Add(currentPid.ToString());
-                portPsi.ArgumentList.Add(downloadedFilePath);
-                portPsi.ArgumentList.Add(targetDir);
+                portPsi.ArgumentList.Add("--updated");
                 portPsi.ArgumentList.Add(newVersionStr);
 
                 var portProc = Process.Start(portPsi);
                 if (portProc == null)
                 {
-                    LogService.Error("Failed to start native portable updater helper.");
+                    LogService.Error("Failed to launch extracted portable RyanPrivacy update.");
                     return false;
                 }
 
-                LogService.Info($"Launched native C# portable updater for v{newVersionStr} (zero PowerShell). Exiting current instance...");
+                LogService.Info($"Extracted & launched verified portable v{newVersionStr} in {extractDir} (zero self-copy). Exiting current instance...");
                 return true;
             }
             catch (Exception ex)

@@ -102,24 +102,34 @@ try {
         Remove-Item -Path $staleWinX64 -Recurse -Force
     }
 
-    # 1. Windows Single-Pass Build + xUnit Tests
+    # 1. Windows Unit Tests + Self-Contained .NET 8.0 Publish (zero separate .NET install needed!)
     $swBuild = [System.Diagnostics.Stopwatch]::StartNew()
-    if ($SkipTests) {
-        dotnet build src\RyanDPI\RyanDPI.csproj -c Release --nologo
-        if ($LASTEXITCODE -ne 0) { throw "dotnet build failed ($LASTEXITCODE)" }
-    } else {
+    if (-not $SkipTests) {
         dotnet test tests\RyanPrivacy.Tests\RyanPrivacy.Tests.csproj -c Release --nologo
         if ($LASTEXITCODE -ne 0) { throw "dotnet test failed ($LASTEXITCODE)" }
     }
-    $swBuild.Stop()
-    Write-Host ("[OK] Windows Build & Test finished in {0:F1}s" -f $swBuild.Elapsed.TotalSeconds) -ForegroundColor Green
 
-    $exeVer = (Get-Item (Join-Path $relDir 'RyanPrivacy.exe')).VersionInfo.FileVersion
-    Write-Host "[OK] RyanPrivacy.exe FileVersion = $exeVer"
-
-    # 2. Parallel Windows Packaging (Native tar.exe Portable ZIP + 8-thread Inno Setup EXE)
-    $swPack = [System.Diagnostics.Stopwatch]::StartNew()
     $distDir = Join-Path $repoRoot 'dist'
+    $stageDir = Join-Path $distDir 'stage-win-x64'
+    if (Test-Path $stageDir) { Remove-Item -Path $stageDir -Recurse -Force }
+    New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+
+    # Folder self-contained publish (NOT PublishSingleFile=true so official Microsoft-signed .NET 8 DLLs
+    # live directly beside RyanPrivacy.exe without any %TEMP% single-file extractor AV heuristic!)
+    dotnet publish src\RyanDPI\RyanDPI.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -p:PublishReadyToRun=false -o $stageDir --nologo
+    if ($LASTEXITCODE -ne 0) { throw "dotnet publish (self-contained win-x64) failed ($LASTEXITCODE)" }
+    $swBuild.Stop()
+
+    $stagedExe = Join-Path $stageDir 'RyanPrivacy.exe'
+    $stagedCoreClr = Join-Path $stageDir 'coreclr.dll'
+    if (-not (Test-Path $stagedCoreClr)) {
+        throw "Self-contained .NET 8.0 verification failed: coreclr.dll missing in $stageDir"
+    }
+    $exeVer = (Get-Item $stagedExe).VersionInfo.FileVersion
+    Write-Host ("[OK] Windows Tests + Self-Contained .NET 8.0 Publish in {0:F1}s | FileVersion={1} | coreclr.dll=VERIFIED" -f $swBuild.Elapsed.TotalSeconds, $exeVer) -ForegroundColor Green
+
+    # 2. Parallel Windows Packaging (Native tar.exe Self-Contained Portable ZIP + 8-thread Inno Setup EXE)
+    $swPack = [System.Diagnostics.Stopwatch]::StartNew()
     New-Item -ItemType Directory -Path $distDir -Force | Out-Null
 
     $zipPath = Join-Path $distDir "RyanPrivacy-Portable-Windows-$Version.zip"
@@ -131,17 +141,8 @@ try {
     if (-not (Test-Path $iscc)) { $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' }
     if (-not (Test-Path $iscc)) { throw "Inno Setup 6 ISCC.exe not found." }
 
-    $portableItems = @(
-        'RyanPrivacy.exe',
-        'RyanPrivacy.dll',
-        'RyanPrivacy.deps.json',
-        'RyanPrivacy.runtimeconfig.json',
-        'res',
-        'Prerequisites'
-    ) | Where-Object { Test-Path (Join-Path $relDir $_) }
-
     $issPath = Join-Path $repoRoot 'src\RyanDPI-Setup.iss'
-    $tarArgStr = "-a -c -f `"$zipPath`" -C `"$relDir`" " + (($portableItems | ForEach-Object { "`"$_`"" }) -join ' ')
+    $tarArgStr = "-a -c -f `"$zipPath`" -C `"$stageDir`" ."
     $issArgStr = "/Q `"/DMyAppVersion=$Version`" `"$issPath`""
 
     $zipProc = Start-NativeAsync -FilePath 'tar.exe' -Arguments $tarArgStr
@@ -152,12 +153,15 @@ try {
     if ($zipProc.ExitCode -ne 0) { throw "tar.exe portable zip failed (exit $($zipProc.ExitCode))" }
     if ($issProc.ExitCode -ne 0) { throw "ISCC.exe setup compile failed (exit $($issProc.ExitCode))" }
 
+    # Clean up temporary stage-win-x64 folder after packaging
+    Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+
     $swPack.Stop()
     $tarSecs = [math]::Round(($zipProc.ExitTime - $zipProc.StartTime).TotalSeconds, 1)
     $issSecs = [math]::Round(($issProc.ExitTime - $issProc.StartTime).TotalSeconds, 1)
     $setupMb = [math]::Round((Get-Item $setupPath).Length / 1MB, 2)
     $zipMb = [math]::Round((Get-Item $zipPath).Length / 1MB, 2)
-    Write-Host ("[OK] Windows parallel packaging in {0:F1}s (tar={1}s, ISCC={2}s) | Setup={3} MB | Portable={4} MB" -f $swPack.Elapsed.TotalSeconds, $tarSecs, $issSecs, $setupMb, $zipMb) -ForegroundColor Green
+    Write-Host ("[OK] Windows self-contained packaging in {0:F1}s (tar={1}s, ISCC={2}s) | Setup={3} MB | Portable={4} MB" -f $swPack.Elapsed.TotalSeconds, $tarSecs, $issSecs, $setupMb, $zipMb) -ForegroundColor Green
 
     # 3. Android Unit Tests + Signed Release APK Build
     $builtApk = $false

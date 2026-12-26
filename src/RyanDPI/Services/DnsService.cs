@@ -809,76 +809,56 @@ namespace RyanDPI.Services
         {
             try
             {
-                var targetExe = Path.Combine(_engineDnsCryptDir, "dnscrypt-proxy.exe");
-                var targetToml = Path.Combine(_engineDnsCryptDir, "dnscrypt-proxy.toml");
+                // Run bundled dnscrypt-proxy.exe directly IN-PLACE from {app}\res\dnscrypt-proxy\
+                // (ZERO runtime File.Copy of .exe files and ZERO -service install child spawns!)
+                if (!Directory.Exists(bundledSourceDir))
+                {
+                    LogService.Error($"Bundled dnscrypt-proxy directory missing: {bundledSourceDir}");
+                    return false;
+                }
 
+                var targetExe = Path.Combine(bundledSourceDir, "dnscrypt-proxy.exe");
+                var targetToml = Path.Combine(bundledSourceDir, "dnscrypt-proxy.toml");
+                if (!File.Exists(targetExe) || !File.Exists(targetToml))
+                {
+                    LogService.Error($"Bundled dnscrypt-proxy files missing in: {bundledSourceDir}");
+                    return false;
+                }
+
+                var desiredBinPath = $"\"{targetExe}\" -config \"{targetToml}\"";
                 var currentState = GetDnsCryptState();
-                var needsServiceRegistration = currentState == ComponentState.NotInstalled;
+                var needsServiceUpdate = currentState == ComponentState.NotInstalled;
 
-                if (!needsServiceRegistration)
+                if (!needsServiceUpdate)
                 {
                     var binPath = ServiceControlHelper.QueryServiceBinaryPath(DnsCryptServiceName);
-                    if (!binPath.Contains(_engineDnsCryptDir, StringComparison.OrdinalIgnoreCase))
+                    if (!binPath.Equals(desiredBinPath, StringComparison.OrdinalIgnoreCase))
                     {
-                        LogService.Info("Existing dnscrypt-proxy service points to another folder. Migrating cleanly to RyanDPI engine...");
-                        ServiceControlHelper.StopAndDeleteService(DnsCryptServiceName);
-                        needsServiceRegistration = true;
-                        currentState = ComponentState.NotInstalled;
+                        LogService.Info("Updating existing dnscrypt-proxy service cleanly to in-place bundled binary...");
+                        if (currentState == ComponentState.Running)
+                        {
+                            ServiceControlHelper.StopService(DnsCryptServiceName);
+                            await Task.Delay(300);
+                        }
+                        needsServiceUpdate = true;
                     }
                 }
 
-                var bundledToml = Path.Combine(bundledSourceDir, "dnscrypt-proxy.toml");
-                bool configUpdated = File.Exists(bundledToml) && File.Exists(targetToml) &&
-                    !File.ReadAllBytes(bundledToml).SequenceEqual(File.ReadAllBytes(targetToml));
-
-                if (needsServiceRegistration || !File.Exists(targetExe) || !File.Exists(targetToml) || configUpdated)
+                if (needsServiceUpdate)
                 {
-                    if (configUpdated)
-                    {
-                        LogService.Info("Detected updated low-latency dnscrypt-proxy.toml; refreshing DNS proxy configuration...");
-                    }
-                    if (currentState == ComponentState.Running)
-                    {
-                        ServiceControlHelper.StopService(DnsCryptServiceName);
-                        await Task.Delay(300);
-                    }
-
-                    if (!Directory.Exists(bundledSourceDir))
-                    {
-                        LogService.Error($"Bundled dnscrypt-proxy directory missing: {bundledSourceDir}");
-                        return false;
-                    }
-
-                    Directory.CreateDirectory(_engineDnsCryptDir);
-                    foreach (var file in Directory.GetFiles(bundledSourceDir))
-                    {
-                        var dest = Path.Combine(_engineDnsCryptDir, Path.GetFileName(file));
-                        File.Copy(file, dest, overwrite: true);
-                    }
-
-                    if (!File.Exists(targetExe))
-                    {
-                        LogService.Error("Failed to copy dnscrypt-proxy.exe to engine directory.");
-                        return false;
-                    }
-                }
-
-                if (needsServiceRegistration || GetDnsCryptState() == ComponentState.NotInstalled)
-                {
-                    var installRes = CommandRunner.RunArgs(targetExe, new[] { "-service", "install" }, 20000, _engineDnsCryptDir);
-                    LogService.Info($"dnscrypt-proxy service install exit code: {installRes.ExitCode}");
-
-                    if (GetDnsCryptState() == ComponentState.NotInstalled)
-                    {
-                        LogService.Error($"dnscrypt-proxy service registration failed: {installRes.CombinedOutput}");
-                        return false;
-                    }
-
                     bool autoStart = RyanDpiSettings.Load().StartWithWindows;
-                    ServiceControlHelper.UpdateServiceStartTypeAndClearRecovery(
+                    var (created, err) = ServiceControlHelper.CreateOrUpdateServiceNative(
                         DnsCryptServiceName,
-                        autoStart: autoStart,
-                        description: "RyanPrivacy encrypted DNS resolver (DNSCrypt-Proxy)");
+                        displayName: "RyanPrivacy Encrypted DNS (DNSCrypt-Proxy)",
+                        description: "RyanPrivacy encrypted DNS resolver (DNSCrypt-Proxy)",
+                        binPath: desiredBinPath,
+                        autoStart: autoStart);
+                    LogService.Info($"dnscrypt-proxy native service config ok={created}, err={err}");
+                    if (!created)
+                    {
+                        LogService.Error($"dnscrypt-proxy native service registration failed (Win32 error {err}).");
+                        return false;
+                    }
                 }
 
                 if (GetDnsCryptState() != ComponentState.Running)

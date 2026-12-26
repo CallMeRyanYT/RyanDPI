@@ -182,10 +182,12 @@
                     BorderBrush="{DynamicResource BorderSubtleBrush}"
                     BorderThickness="1"
                     CornerRadius="12">
-                <UniformGrid Columns="4">
+                <UniformGrid Columns="5">
                     <RadioButton x:Name="NavHome" Content="RyanDPI" Style="{StaticResource NavTabStyle}"
                                  GroupName="MainNav" IsChecked="True" Checked="Nav_Checked"/>
                     <RadioButton x:Name="NavVpn" Content="RyanVPN" Style="{StaticResource NavTabStyle}"
+                                 GroupName="MainNav" Checked="Nav_Checked"/>
+                    <RadioButton x:Name="NavMonitor" Content="Monitor" Style="{StaticResource NavTabStyle}"
                                  GroupName="MainNav" Checked="Nav_Checked"/>
                     <RadioButton x:Name="NavSettings" Content="Settings" Style="{StaticResource NavTabStyle}"
                                  GroupName="MainNav" Checked="Nav_Checked"/>
@@ -609,6 +611,177 @@
 
             <!-- ==================== PAGE 1B: RYANVPN ==================== -->
             <views:RyanVpnView x:Name="PageVpn" Grid.Row="2" Visibility="Collapsed"/>
+
+            <!-- ==================== PAGE 1C: MONITOR (ACTIVE & DETECTED TOOLS) ==================== -->
+            <ScrollViewer x:Name="PageMonitor" Grid.Row="2" Visibility="Collapsed"
+                          VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled"
+                          Padding="18,0,18,18">
+                <StackPanel>
+                    <!-- Card 1: RyanPrivacy Own Components (Never Flagged as External Conflicts) -->
+                    <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,14">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                                    <TextBlock Text="RyanPrivacy Modules &amp; Tunnels"
+                                               FontFamily="{StaticResource FontBold}"
+                                               FontSize="14.5"
+                                               Foreground="{DynamicResource TextPrimaryBrush}"/>
+                                    <TextBlock Text="Live active status of RyanDPI &amp; RyanVPN (including Proton VPN .conf profiles managed by RyanVPN). Never flagged as conflicts."
+                                               FontSize="11.5"
+                                               TextWrapping="Wrap"
+                                               Foreground="{DynamicResource TextSecondaryBrush}"
+                                               Margin="0,2,0,0"/>
+                                </StackPanel>
+                                <Button Grid.Column="1"
+                                        x:Name="BtnRefreshMonitor"
+                                        Content="Refresh Scan"
+                                        Style="{StaticResource SecondaryButtonStyle}"
+                                        Height="32" Padding="12,0" FontSize="11.5"
+                                        VerticalAlignment="Center"
+                                        Click="BtnRefreshMonitor_Click"/>
+                            </Grid>
+
+                            <ItemsControl x:Name="ListOwnMonitorItems">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Background="{DynamicResource BgCardAltBrush}"
+                                                BorderBrush="{DynamicResource BorderSubtleBrush}"
+                                                BorderThickness="1"
+                                                CornerRadius="9"
+                                                Padding="12,9"
+                                                Margin="0,0,0,7">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Border Grid.Column="0" Width="8" Height="8" CornerRadius="4"
+                                                        Background="{Binding StatusBrush}"
+                                                        VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,10,0">
+                                                    <TextBlock Text="{Binding Name}" FontSize="12.5" FontWeight="SemiBold"
+                                                               TextWrapping="Wrap"
+                                                               Foreground="{DynamicResource TextPrimaryBrush}"/>
+                                                    <TextBlock Text="{Binding Detail}" FontSize="11"
+                                                               TextWrapping="Wrap"
+                                                               Foreground="{DynamicResource TextSecondaryBrush}"/>
+                                                </StackPanel>
+                                                <Border Grid.Column="2"
+                                                        Background="{Binding BadgeBgBrush}"
+                                                        BorderBrush="{Binding StatusBrush}"
+                                                        BorderThickness="1"
+                                                        CornerRadius="6"
+                                                        Padding="8,3"
+                                                        VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding StateLabel}"
+                                                               FontSize="10.5" FontWeight="Bold"
+                                                               Foreground="{Binding StatusBrush}"/>
+                                                </Border>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Card 2: Detected Third-Party DPI & VPN Tools (Read-Only Presence List) -->
+                    <Border Style="{StaticResource CardBorderStyle}">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                                    <TextBlock Text="Detected Third-Party DPI &amp; VPN Tools"
+                                               FontFamily="{StaticResource FontBold}"
+                                               FontSize="14.5"
+                                               Foreground="{DynamicResource TextPrimaryBrush}"/>
+                                    <TextBlock x:Name="TxtExternalToolsSummary"
+                                               Text="Scanning for third-party DPI bypasses and VPN clients (read-only)..."
+                                               FontSize="11.5"
+                                               TextWrapping="Wrap"
+                                               Foreground="{DynamicResource TextSecondaryBrush}"
+                                               Margin="0,2,0,0"/>
+                                </StackPanel>
+                            </Grid>
+
+                            <ItemsControl x:Name="ListExternalTools">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Background="{DynamicResource BgCardAltBrush}"
+                                                BorderBrush="{DynamicResource BorderSubtleBrush}"
+                                                BorderThickness="1"
+                                                CornerRadius="9"
+                                                Padding="12,9"
+                                                Margin="0,0,0,7">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Border Grid.Column="0" Width="8" Height="8" CornerRadius="4"
+                                                        Background="{Binding StatusBrush}"
+                                                        VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,10,0">
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <TextBlock Text="{Binding Name}" FontSize="12.5" FontWeight="SemiBold"
+                                                                   Foreground="{DynamicResource TextPrimaryBrush}"/>
+                                                        <TextBlock Text="{Binding CategoryTag}" FontSize="10.5" FontWeight="SemiBold"
+                                                                   Foreground="{DynamicResource TextMutedBrush}"
+                                                                   Margin="7,1,0,0" VerticalAlignment="Center"/>
+                                                    </StackPanel>
+                                                    <TextBlock Text="{Binding Detail}" FontSize="11"
+                                                               TextWrapping="Wrap"
+                                                               Foreground="{DynamicResource TextSecondaryBrush}"
+                                                               Margin="0,2,0,0"/>
+                                                </StackPanel>
+                                                <Border Grid.Column="2"
+                                                        Background="{Binding BadgeBgBrush}"
+                                                        BorderBrush="{Binding StatusBrush}"
+                                                        BorderThickness="1"
+                                                        CornerRadius="6"
+                                                        Padding="8,3"
+                                                        VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding StateLabel}"
+                                                               FontSize="10.5" FontWeight="Bold"
+                                                               Foreground="{Binding StatusBrush}"/>
+                                                </Border>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+
+                            <Border x:Name="PanelNoExternalTools"
+                                    Visibility="Collapsed"
+                                    Background="{DynamicResource BgCardAltBrush}"
+                                    BorderBrush="{DynamicResource BorderSubtleBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="9"
+                                    Padding="12,10">
+                                <StackPanel Orientation="Horizontal">
+                                    <Border Width="8" Height="8" CornerRadius="4"
+                                            Background="{DynamicResource SuccessBrush}"
+                                            VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                    <TextBlock Text="No third-party DPI or VPN tools detected on this PC."
+                                               FontSize="12"
+                                               Foreground="{DynamicResource TextSecondaryBrush}"
+                                               VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
 
             <!-- ==================== PAGE 2: SETTINGS ==================== -->
             <Grid x:Name="PageSettings" Grid.Row="2" Visibility="Collapsed">

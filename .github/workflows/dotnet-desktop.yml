@@ -36,20 +36,25 @@ jobs:
           if ($bad) { throw "ERROR: secret/config file tracked in git: $bad" }
           Write-Host "Security check passed: zero .conf or keystore files tracked."
 
-      - name: Package Windows Portable ZIP & Setup EXE
+      - name: Publish Self-Contained .NET 8.0 & Package Windows Portable ZIP + Setup EXE
         shell: pwsh
         run: |
           $ver = (Get-Content VERSION -Raw).Trim()
-          New-Item -ItemType Directory -Path dist -Force | Out-Null
-          $relDir = "src\RyanDPI\bin\Release\net8.0-windows"
+          $stageDir = "dist\stage-win-x64"
+          if (Test-Path $stageDir) { Remove-Item -Path $stageDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+          dotnet publish src\RyanDPI\RyanDPI.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -p:PublishReadyToRun=false -o $stageDir --nologo
+          if ($LASTEXITCODE -ne 0) { throw "Self-contained publish failed" }
+          if (-not (Test-Path "$stageDir\coreclr.dll")) { throw "coreclr.dll missing in self-contained publish" }
           $zipPath = "dist\RyanPrivacy-Portable-Windows-$ver.zip"
-          tar.exe -a -c -f $zipPath -C $relDir RyanPrivacy.exe RyanPrivacy.dll RyanPrivacy.deps.json RyanPrivacy.runtimeconfig.json res Prerequisites
+          tar.exe -a -c -f $zipPath -C $stageDir .
           if ($LASTEXITCODE -ne 0) { throw "Portable ZIP creation failed" }
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (Test-Path $iscc) {
             & $iscc /Q "/DMyAppVersion=$ver" "src\RyanDPI-Setup.iss"
             if ($LASTEXITCODE -ne 0) { throw "ISCC setup build failed" }
           }
+          Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue
 
       - name: Upload Windows Artifacts
         uses: actions/upload-artifact@v4

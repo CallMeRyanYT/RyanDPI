@@ -27,40 +27,187 @@ namespace RyanDPI.Services
         public const string NetworkWatchTaskName = "RyanDpiNetworkWatch";
 
         public static readonly string InstallRootDir =
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "RyanPrivacy");
+        public static readonly string LegacyInstallRootDir =
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "RyanDPI");
 
-        public static readonly string EngineRootDir = Path.Combine(InstallRootDir, "engine");
-        public static readonly string EngineByeDpiDir = Path.Combine(EngineRootDir, "byedpi");
-        public static readonly string EngineProxiFyreDir = Path.Combine(EngineRootDir, "proxifyre");
-        public static readonly string FallbackProxiFyreRoot =
+        // Runtime config/state/log directory ONLY — NEVER copy .exe/.dll/.sys binaries at runtime!
+        public static readonly string RuntimeDataDir =
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "RyanPrivacy", "runtime");
+        public static readonly string EngineRootDir = RuntimeDataDir;
+        public static readonly string LegacyEngineRootDir = Path.Combine(LegacyInstallRootDir, "engine");
+        public static readonly string LegacyFallbackProxiFyreRoot =
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "RyanDPI");
-        public static readonly string FallbackProxiFyreDir = Path.Combine(FallbackProxiFyreRoot, "proxifyre");
-        public static readonly string FallbackProxiFyreExe = Path.Combine(FallbackProxiFyreDir, "ProxiFyre.exe");
-        public static readonly string EngineDnsCryptDir = Path.Combine(EngineRootDir, "dnscrypt");
-        public static readonly string EngineUsqueDir = Path.Combine(EngineRootDir, "usque");
-        public static readonly string EnginePsiphonDir = Path.Combine(EngineRootDir, "psiphon");
-        public static readonly string EngineWinWsDir = Path.Combine(EngineRootDir, "winws");
 
-        public static readonly string EngineCiadpiExe = Path.Combine(EngineByeDpiDir, "ciadpi.exe");
-        public static readonly string EngineProxiFyreExe = Path.Combine(EngineProxiFyreDir, "ProxiFyre.exe");
-        public static readonly string EngineProxiFyreConfig = Path.Combine(EngineProxiFyreDir, "app-config.json");
-        public static readonly string EngineDnsCryptExe = Path.Combine(EngineDnsCryptDir, "dnscrypt-proxy.exe");
-        public static readonly string EngineUsqueExe = Path.Combine(EngineUsqueDir, "usque.exe");
-        public static readonly string EngineUsqueConfig = Path.Combine(EngineUsqueDir, "config.json");
-        public static readonly string EngineServiceHostExe = Path.Combine(EngineUsqueDir, "RyanPrivacy.exe");
-        public static readonly string EnginePsiphonExe = Path.Combine(EnginePsiphonDir, "psiphon-tunnel-core.exe");
-        public static readonly string EnginePsiphonUsqueExe = Path.Combine(EnginePsiphonDir, "usque.exe");
-        public static readonly string EnginePsiphonHostExe = Path.Combine(EnginePsiphonDir, "RyanPrivacy.exe");
-        public static readonly string EngineWinWsExe = Path.Combine(EngineWinWsDir, "winws.exe");
-        public static readonly string EngineWinWsHostExe = Path.Combine(EngineWinWsDir, "RyanPrivacy.exe");
-        public static readonly string EngineWinWsArgsFile = Path.Combine(EngineWinWsDir, "winws-args.txt");
-        public static readonly string EngineNetworkWatchScript = Path.Combine(EngineRootDir, "network-watch.ps1");
-        public static readonly string EngineLastNetworkStateFile = Path.Combine(EngineRootDir, "last_net.txt");
+        public static string AppBaseDir => AppDomain.CurrentDomain.BaseDirectory;
+        public static string BundledResDir => Path.Combine(AppBaseDir, "res");
 
-        private static string _activeProxiFyreDir = EngineProxiFyreDir;
-        public static string ActiveProxiFyreDir => _activeProxiFyreDir;
-        public static string ActiveProxiFyreExe => Path.Combine(_activeProxiFyreDir, "ProxiFyre.exe");
-        public static string ActiveProxiFyreConfig => Path.Combine(_activeProxiFyreDir, "app-config.json");
+        // All engine binaries execute directly IN-PLACE from {app}\res\... (zero binary self-copying!)
+        public static string EngineByeDpiDir => Path.Combine(BundledResDir, "byedpi");
+        public static string EngineProxiFyreDir => Path.Combine(BundledResDir, "proxifyre");
+        public static string EngineDnsCryptDir => Path.Combine(BundledResDir, "dnscrypt-proxy");
+        public static string EngineUsqueDir => Path.Combine(BundledResDir, "usque");
+        public static string EnginePsiphonDir => Path.Combine(BundledResDir, "psiphon");
+        public static string EngineWinWsDir => Path.Combine(BundledResDir, "winws");
+
+        public static string EngineCiadpiExe => Path.Combine(EngineByeDpiDir, "ciadpi.exe");
+        public static string EngineProxiFyreExe => Path.Combine(EngineProxiFyreDir, "ProxiFyre.exe");
+        public static string EngineProxiFyreConfig => Path.Combine(EngineProxiFyreDir, "app-config.json");
+        public static string EngineDnsCryptExe => Path.Combine(EngineDnsCryptDir, "dnscrypt-proxy.exe");
+        public static string EngineUsqueExe => Path.Combine(EngineUsqueDir, "usque.exe");
+        public static string EngineUsqueConfig => Path.Combine(RuntimeDataDir, "usque", "config.json");
+        public static string EnginePsiphonExe => Path.Combine(EnginePsiphonDir, "psiphon-tunnel-core.exe");
+        public static string EnginePsiphonUsqueExe => EngineUsqueExe;
+        public static string EnginePsiphonDataDir => Path.Combine(RuntimeDataDir, "psiphon");
+        public static string EngineWinWsExe => Path.Combine(EngineWinWsDir, "winws.exe");
+        public static string EngineWinWsArgsFile => Path.Combine(RuntimeDataDir, "winws-args.txt");
+        public static string OwnHostExe => Environment.ProcessPath ?? Path.Combine(AppBaseDir, "RyanPrivacy.exe");
+        public static string EngineNetworkWatchScript => Path.Combine(LegacyEngineRootDir, "network-watch.ps1");
+        public static string EngineLastNetworkStateFile => Path.Combine(LegacyEngineRootDir, "last_net.txt");
+
+        public static string ActiveProxiFyreDir => EngineProxiFyreDir;
+        public static string ActiveProxiFyreExe => EngineProxiFyreExe;
+        public static string ActiveProxiFyreConfig => EngineProxiFyreConfig;
+
+        // Direct in-session WinWS child process (default for Russia TSPU when StartWithWindows is OFF:
+        // zero CreateServiceW, zero self-wrapper service, clean immediate WinDivert release on Pause/Close!)
+        private static readonly object InSessionWinWsLock = new();
+        private static Process? _inSessionWinWsProcess;
+
+        public static bool IsInSessionWinWsRunning
+        {
+            get
+            {
+                lock (InSessionWinWsLock)
+                {
+                    try
+                    {
+                        return _inSessionWinWsProcess != null && !_inSessionWinWsProcess.HasExited;
+                    }
+                    catch
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        public static int? ActiveInSessionWinWsPid
+        {
+            get
+            {
+                lock (InSessionWinWsLock)
+                {
+                    try
+                    {
+                        return (_inSessionWinWsProcess != null && !_inSessionWinWsProcess.HasExited)
+                            ? _inSessionWinWsProcess.Id
+                            : null;
+                    }
+                    catch
+                    {
+                        return null;
+                    }
+                }
+            }
+        }
+
+        public static bool StartInSessionWinWs(RyanDpiSettings settings)
+        {
+            StopInSessionWinWs(releaseWinDivert: false);
+            if (!File.Exists(EngineWinWsExe))
+            {
+                LogService.Error($"Bundled Russia TSPU WinWS binary missing: {EngineWinWsExe}");
+                return false;
+            }
+
+            try
+            {
+                Directory.CreateDirectory(RuntimeDataDir);
+                var ruPreset = RussiaTspuStrategyService.FindPresetOrDefault(settings.ActiveRussiaStrategyId, RussiaDpiEngine.KernelWinWs);
+                var wsArgs = RussiaTspuStrategyService.BuildWinWsArguments(ruPreset, EngineWinWsDir, settings);
+                File.WriteAllLines(EngineWinWsArgsFile, wsArgs, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+
+                var psi = new ProcessStartInfo
+                {
+                    FileName = EngineWinWsExe,
+                    WorkingDirectory = EngineWinWsDir,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                foreach (var tok in wsArgs) psi.ArgumentList.Add(tok);
+
+                var proc = new Process { StartInfo = psi };
+                proc.OutputDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) LogService.Info($"[winws] {e.Data}"); };
+                proc.ErrorDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) LogService.Warn($"[winws] {e.Data}"); };
+
+                lock (InSessionWinWsLock)
+                {
+                    proc.Start();
+                    proc.BeginOutputReadLine();
+                    proc.BeginErrorReadLine();
+                    _inSessionWinWsProcess = proc;
+                }
+
+                Thread.Sleep(450);
+                if (proc.HasExited)
+                {
+                    LogService.Error($"In-session winws.exe exited prematurely (code {proc.ExitCode}).");
+                    StopInSessionWinWs(releaseWinDivert: true);
+                    return false;
+                }
+
+                LogService.Info($"Started bundled winws.exe directly in-session (PID {proc.Id}, strategy='{ruPreset.Name}', zero service registration).");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                LogService.Error($"Failed to start in-session winws.exe: {ex.Message}");
+                StopInSessionWinWs(releaseWinDivert: true);
+                return false;
+            }
+        }
+
+        public static void StopInSessionWinWs(bool releaseWinDivert = true)
+        {
+            bool stoppedAny = false;
+            lock (InSessionWinWsLock)
+            {
+                var p = _inSessionWinWsProcess;
+                _inSessionWinWsProcess = null;
+                if (p != null)
+                {
+                    try
+                    {
+                        if (!p.HasExited)
+                        {
+                            p.Kill(entireProcessTree: true);
+                            p.WaitForExit(2500);
+                            stoppedAny = true;
+                        }
+                    }
+                    catch { }
+                    finally { try { p.Dispose(); } catch { } }
+                }
+            }
+
+            if (stoppedAny && releaseWinDivert)
+            {
+                Thread.Sleep(250);
+                ServiceControlHelper.ReleaseWinDivertDriverIfUnused(ownWinWsStopped: true);
+            }
+        }
+
+        public void StopInSessionWinWsOnExit()
+        {
+            if (IsInSessionWinWsRunning)
+            {
+                LogService.Info("App closing — stopping in-session WinWS cleanly and releasing WinDivert...");
+                StopInSessionWinWs(releaseWinDivert: true);
+            }
+        }
 
         // RyanPrivacy's own legacy service name ONLY (NEVER touch external third-party DPI/VPN services!)
         private static readonly string[] OwnLegacyServices =
@@ -84,7 +231,7 @@ namespace RyanDPI.Services
 
         public RyanDpiEngineService()
         {
-            _dnsService = new DnsService(EngineRootDir);
+            _dnsService = new DnsService(RuntimeDataDir);
         }
 
         public DnsService Dns => _dnsService;
@@ -93,11 +240,11 @@ namespace RyanDPI.Services
         {
             if (settings.UsesKernelWinWsEngine)
             {
-                return $"\"{EngineWinWsHostExe}\" --service-winws \"{EngineWinWsExe}\" \"{EngineWinWsArgsFile}\"";
+                return $"\"{OwnHostExe}\" --service-winws \"{EngineWinWsExe}\" \"{EngineWinWsArgsFile}\"";
             }
             if (settings.UsesBuiltInUsqueService)
             {
-                return $"\"{EnginePsiphonHostExe}\" --service-psiphon \"{EnginePsiphonExe}\" \"{EnginePsiphonUsqueExe}\" \"{EnginePsiphonDir}\" {RyanDpiSettings.UsqueSocksPort}";
+                return $"\"{OwnHostExe}\" --service-psiphon \"{EnginePsiphonExe}\" \"{EnginePsiphonUsqueExe}\" \"{EnginePsiphonDataDir}\" {RyanDpiSettings.UsqueSocksPort}";
             }
             return $"\"{EngineCiadpiExe}\" {settings.BuildCiadpiArguments()}";
         }
@@ -106,13 +253,16 @@ namespace RyanDPI.Services
         {
             return await Task.Run(() =>
             {
-                var engineState = ServiceControlHelper.QueryServiceState(EngineServiceName);
+                bool inSessionWinWs = IsInSessionWinWsRunning;
+                var engineState = inSessionWinWs
+                    ? ComponentState.Running
+                    : ServiceControlHelper.QueryServiceState(EngineServiceName);
                 var routerState = ServiceControlHelper.QueryServiceState(RouterServiceName);
                 var dnsState = _dnsService.GetDnsCryptState();
                 var ndisInstalled = ServiceControlHelper.QueryServiceState(NdisDriverServiceName) != ComponentState.NotInstalled;
 
-                bool isKernelWinWs = false;
-                if (engineState != ComponentState.NotInstalled)
+                bool isKernelWinWs = inSessionWinWs;
+                if (!isKernelWinWs && engineState != ComponentState.NotInstalled)
                 {
                     var binPath = ServiceControlHelper.QueryServiceBinaryPath(EngineServiceName);
                     isKernelWinWs = binPath.Contains("--service-winws", StringComparison.OrdinalIgnoreCase);
@@ -240,7 +390,11 @@ namespace RyanDPI.Services
                 var dnsRes = await _dnsService.ApplyDnsModeDetailedAsync(settings.DnsMode, bundledDnsDir, settings.PreserveExistingSecureDns);
                 LogService.Info($"DNS step result: {dnsRes.Summary} (ok={dnsRes.Success}, preservedUserDoH={dnsRes.PreservedUserSecureDns})");
 
-                await ConfigureFirewallRulesAsync(settings);
+                // Kernel WinWS handles packets directly via WinDivert64.sys — skip Windows Firewall mutations completely!
+                if (!settings.UsesKernelWinWsEngine)
+                {
+                    await ConfigureFirewallRulesAsync(settings);
+                }
 
                 // Step 5: Register & start RyanDpiEngine (+ ProxiFyreService for non-WinWS modes)
                 progress?.Report(new InstallProgressUpdate
@@ -329,7 +483,7 @@ namespace RyanDPI.Services
                         await _dnsService.ApplyDnsModeDetailedAsync(settings.DnsMode, bundledDnsDir, settings.PreserveExistingSecureDns);
                     }
 
-                    // Russia (TSPU) Kernel WinWS path: native WinDivert64.sys kernel engine — zero ProxiFyre / NDISRD required!
+                    // Russia (TSPU) Kernel WinWS path: native WinDivert64.sys kernel engine — zero ProxiFyre / NDISRD / Firewall mutations!
                     if (settings.UsesKernelWinWsEngine)
                     {
                         var conflict = ExternalDpiConflictService.DetectConflicts(ownWinWsRunningOverride: false);
@@ -343,12 +497,16 @@ namespace RyanDPI.Services
                         }
 
                         ServiceControlHelper.StopService(RouterServiceName);
-                        if (!File.Exists(EngineWinWsExe) || !File.Exists(EngineWinWsHostExe) || !File.Exists(EngineWinWsArgsFile))
-                        {
-                            await StageEngineAndConfigAsync(settings);
-                        }
+                        await StageEngineAndConfigAsync(settings);
 
-                        if (ServiceControlHelper.QueryServiceState(EngineServiceName) == ComponentState.NotInstalled)
+                        if (!settings.StartWithWindows)
+                        {
+                            // Default clean in-session execution (no CreateServiceW, exits cleanly on Pause/App Close)
+                            ServiceControlHelper.StopService(EngineServiceName);
+                            if (!StartInSessionWinWs(settings))
+                                return new OperationResult { Success = false, Message = LocalizationService.T("Msg_StartEngineFail") };
+                        }
+                        else if (ServiceControlHelper.QueryServiceState(EngineServiceName) == ComponentState.NotInstalled)
                         {
                             var ok = await InstallAndStartEngineServiceAsync(settings);
                             if (!ok)
@@ -363,7 +521,6 @@ namespace RyanDPI.Services
                                 return new OperationResult { Success = false, Message = LocalizationService.T("Msg_StartEngineFail") };
                         }
 
-                        ApplyQuicFallbackRule(settings);
                         LogService.Info("RyanDPI Russia TSPU Kernel WinWS engine is now running.");
                         return new OperationResult { Success = true, Message = LocalizationService.T("Msg_Started") };
                     }
@@ -394,12 +551,8 @@ namespace RyanDPI.Services
                     }
                     else if (ndisState != ComponentState.Running)
                     {
-                        var ndisStart = CommandRunner.Run("sc.exe", $"start {NdisDriverServiceName}", 15000);
-                        LogService.Info($"NDISRD start exit code: {ndisStart.ExitCode}");
-                        if (ndisStart.ExitCode != 0 && !string.IsNullOrWhiteSpace(ndisStart.CombinedOutput))
-                        {
-                            LogService.Warn($"NDISRD start output: {CollapseWhitespace(ndisStart.CombinedOutput)}");
-                        }
+                        var (ndisOk, ndisErr) = ServiceControlHelper.StartService(NdisDriverServiceName, 15000);
+                        LogService.Info($"NDISRD native start ok={ndisOk}, err={ndisErr}");
                     }
 
                     if (!await WaitForServiceRunningAsync(NdisDriverServiceName, 3000))
@@ -422,14 +575,11 @@ namespace RyanDPI.Services
                     }
 
                     // 3. Start RyanDPI engine first (install it cleanly if missing)
-                    CommandResult? engStart = null;
+                    int engStartErr = 0;
                     if (ServiceControlHelper.QueryServiceState(EngineServiceName) == ComponentState.NotInstalled)
                     {
                         LogService.Warn($"{EngineServiceName} service missing during Start — installing cleanly...");
-                        if (!File.Exists(EngineCiadpiExe) || (settings.UsesBuiltInUsqueService && (!File.Exists(EnginePsiphonExe) || !File.Exists(EnginePsiphonUsqueExe) || !File.Exists(EnginePsiphonHostExe))))
-                        {
-                            await StageEngineAndConfigAsync(settings);
-                        }
+                        await StageEngineAndConfigAsync(settings);
                         var installedEng = await InstallAndStartEngineServiceAsync(settings);
                         if (!installedEng)
                         {
@@ -442,10 +592,11 @@ namespace RyanDPI.Services
                     }
                     else if (ServiceControlHelper.QueryServiceState(EngineServiceName) != ComponentState.Running)
                     {
-                        engStart = CommandRunner.Run("sc.exe", $"start {EngineServiceName}", 15000);
-                        if (engStart.Value.ExitCode != 0)
+                        var (engOk, err) = ServiceControlHelper.StartService(EngineServiceName, 15000);
+                        engStartErr = err;
+                        if (!engOk)
                         {
-                            LogService.Warn($"{EngineServiceName} start exit code {engStart.Value.ExitCode}: {CollapseWhitespace(engStart.Value.CombinedOutput)}");
+                            LogService.Warn($"{EngineServiceName} native start failed (Win32 error {err}).");
                         }
                     }
 
@@ -463,9 +614,8 @@ namespace RyanDPI.Services
                     }
                     if (!portReady)
                     {
-                        var qcEng = CommandRunner.Run("sc.exe", $"qc {EngineServiceName}", 8000);
-                        LogService.Error($"RyanDPI engine failed verification (serviceRunning={serviceRunning}, port=127.0.0.1:{settings.ActiveLocalEnginePort}, scExit={engStart?.ExitCode}).");
-                        LogService.Warn($"[Engine qc] {CollapseWhitespace(qcEng.CombinedOutput)}");
+                        var engBin = ServiceControlHelper.QueryServiceBinaryPath(EngineServiceName);
+                        LogService.Error($"RyanDPI engine failed verification (serviceRunning={serviceRunning}, port=127.0.0.1:{settings.ActiveLocalEnginePort}, win32Err={engStartErr}, bin={engBin}).");
                         if (settings.UsesBuiltInUsqueService) LogUsqueTail();
                         return new OperationResult
                         {
@@ -475,26 +625,24 @@ namespace RyanDPI.Services
                     }
 
                     // 4. Heal ProxiFyreService registration (binPath + depend= NDISRD/RyanDpiEngine) and start router
-                    CommandResult? rtrStart = null;
+                    int rtrStartErr = 0;
                     bool routerRunning;
                     if (ServiceControlHelper.QueryServiceState(RouterServiceName) == ComponentState.NotInstalled)
                     {
                         LogService.Warn($"{RouterServiceName} service missing during Start — registering cleanly...");
-                        if (!AreProxiFyreFilesIntact())
-                        {
-                            RestageProxiFyreDirectory(settings);
-                        }
-                        routerRunning = await InstallAndStartRouterServiceAsync();
+                        PrepareProxiFyreConfig(settings);
+                        routerRunning = await InstallAndStartRouterServiceAsync(settings);
                     }
                     else
                     {
-                        EnsureProxiFyreServiceConfigured();
+                        EnsureProxiFyreServiceConfigured(settings.StartWithWindows);
                         if (ServiceControlHelper.QueryServiceState(RouterServiceName) != ComponentState.Running)
                         {
-                            rtrStart = CommandRunner.Run("sc.exe", $"start {RouterServiceName}", 20000);
-                            if (rtrStart.Value.ExitCode != 0)
+                            var (rtrOk, err) = ServiceControlHelper.StartService(RouterServiceName, 20000);
+                            rtrStartErr = err;
+                            if (!rtrOk)
                             {
-                                LogService.Warn($"{RouterServiceName} start exit code {rtrStart.Value.ExitCode}: {CollapseWhitespace(rtrStart.Value.CombinedOutput)}");
+                                LogService.Warn($"{RouterServiceName} native start failed (Win32 error {err}).");
                             }
                         }
                         routerRunning = await WaitForServiceRunningAsync(RouterServiceName, 6000);
@@ -503,22 +651,22 @@ namespace RyanDPI.Services
                     // 5. Automatic one-shot self-repair if ProxiFyreService still failed to reach Running
                     if (!routerRunning)
                     {
-                        LogProxiFyreFailureDiagnostics(rtrStart);
-                        LogService.Warn("ProxiFyreService did not reach Running state — running automatic self-repair (VC++ LoadLibraryEx check, ProxiFyre policy/fallback path, ACLs & service re-registration)...");
+                        LogProxiFyreFailureDiagnostics(rtrStartErr != 0 ? new CommandResult(rtrStartErr, string.Empty, $"Win32 error {rtrStartErr}") : null);
+                        LogService.Warn("ProxiFyreService did not reach Running state — running automatic self-repair (VC++ check, config refresh & native service re-registration)...");
 
                         bool vcBroken = GetMissingVcRedistDlls().Count > 0;
                         var (_, repairReboot) = await EnsurePrerequisitesAsync(forceRepairVc: vcBroken);
-                        RestageProxiFyreDirectory(settings);
+                        PrepareProxiFyreConfig(settings);
                         await ConfigureFirewallRulesAsync(settings);
 
                         // Ensure engine is still running after repair prep
                         if (ServiceControlHelper.QueryServiceState(EngineServiceName) != ComponentState.Running)
                         {
-                            CommandRunner.Run("sc.exe", $"start {EngineServiceName}", 15000);
+                            ServiceControlHelper.StartService(EngineServiceName, 15000);
                             await WaitForServiceRunningAsync(EngineServiceName, 6000);
                         }
 
-                        routerRunning = await InstallAndStartRouterServiceAsync();
+                        routerRunning = await InstallAndStartRouterServiceAsync(settings);
                         if (!routerRunning)
                         {
                             bool ndisNotRunning = ServiceControlHelper.QueryServiceState(NdisDriverServiceName) != ComponentState.Running;
@@ -543,11 +691,7 @@ namespace RyanDPI.Services
                         LogService.Info("Automatic ProxiFyreService self-repair succeeded!");
                     }
 
-                    // Ensure C:\ has BUILTIN\Users Read & Execute so Electron/Chromium apps (Discord) never fail to launch
-                    EnsureSystemDriveUsersReadExecute();
-
-                    // Block browser QUIC UDP/443 in non-Brazil DPI modes so Chrome/Edge/Firefox instantly fall back
-                    // from throttled QUIC to full-speed TCP/443 HTTP/2 through ciadpi (fixes Russia YouTube in browsers!)
+                    // Apply minimal Harmony firewall check for non-WinWS modes
                     ApplyQuicFallbackRule(settings);
 
                     LogService.Info("RyanDPI services are now running.");
@@ -568,7 +712,8 @@ namespace RyanDPI.Services
                 try
                 {
                     LogService.Info("Pausing RyanDPI services...");
-                    // Always stop router BEFORE stopping local SOCKS engine to prevent transient connection errors
+                    // Stop in-session WinWS + router BEFORE local SOCKS engine
+                    StopInSessionWinWs(releaseWinDivert: false);
                     ServiceControlHelper.StopService(RouterServiceName);
                     ServiceControlHelper.StopService(EngineServiceName);
                     KillEngineProcesses(includeDnsCrypt: false);
@@ -628,14 +773,22 @@ namespace RyanDPI.Services
                     };
                 }
 
-                // Perform all blocking service & staging operations off the UI thread
+                // Perform all blocking service & config operations off the UI thread
                 await Task.Run(async () =>
                 {
+                    StopInSessionWinWs(releaseWinDivert: false);
                     ServiceControlHelper.StopService(RouterServiceName);
                     ServiceControlHelper.StopService(EngineServiceName);
                     KillEngineProcesses(includeDnsCrypt: false);
 
                     await StageEngineAndConfigAsync(settings);
+
+                    if (settings.UsesKernelWinWsEngine && !settings.StartWithWindows)
+                    {
+                        // In-session WinWS mode requires zero Windows Service registration!
+                        ServiceControlHelper.StopAndDeleteService(EngineServiceName);
+                        return;
+                    }
 
                     var nativeBinPath = BuildNativeEngineBinPath(settings);
                     var displayName = settings.UsesKernelWinWsEngine
@@ -681,8 +834,11 @@ namespace RyanDPI.Services
                     await _dnsService.ApplyDnsModeDetailedAsync(settings.DnsMode, bundledDnsDir, settings.PreserveExistingSecureDns);
                 }
 
-                // Refresh firewall rules natively (zero scheduled tasks!)
-                await ConfigureFirewallRulesAsync(settings);
+                // Refresh firewall rules natively ONLY for non-WinWS modes (Kernel WinWS needs zero firewall rules!)
+                if (!settings.UsesKernelWinWsEngine)
+                {
+                    await ConfigureFirewallRulesAsync(settings);
+                }
                 RemoveNetworkWatchTask();
 
                 // Restart engine & router cleanly
@@ -739,7 +895,10 @@ namespace RyanDPI.Services
                     await _dnsService.ApplyDnsModeDetailedAsync(settings.DnsMode, bundledDnsDir, settings.PreserveExistingSecureDns);
                 }
 
-                await ConfigureFirewallRulesAsync(settings);
+                if (!settings.UsesKernelWinWsEngine)
+                {
+                    await ConfigureFirewallRulesAsync(settings);
+                }
                 RemoveNetworkWatchTask();
 
                 if (hasOldV200Service || status.EngineState == ComponentState.NotInstalled || (!settings.UsesKernelWinWsEngine && status.RouterState == ComponentState.NotInstalled))
@@ -852,6 +1011,7 @@ namespace RyanDPI.Services
 
                 await Task.Run(() =>
                 {
+                    StopInSessionWinWs(releaseWinDivert: false);
                     RemoveNetworkWatchTask();
                     foreach (var ownSvc in new[]
                     {
@@ -902,7 +1062,7 @@ namespace RyanDPI.Services
                 bool folderUnlocked = await Task.Run(() => VerifyOwnEngineFoldersUnlocked(out var lockedBy));
                 var summary = folderUnlocked
                     ? $"All RyanPrivacy services stopped & unregistered, WinDivert handles released, original Windows DNS/DoH restored ({(dnsOk ? "OK" : "check log")}), and install folder verified UNLOCKED (no reboot needed)."
-                    : $"Services stopped & unregistered and DNS/DoH restored, but a file handle inside {EngineRootDir} is still busy. Close RyanPrivacy and retry.";
+                    : $"Services stopped & unregistered and DNS/DoH restored, but a file handle inside {BundledResDir} is still busy. Close RyanPrivacy and retry.";
                 LogService.Info($"[UninstallPrep] {summary} | DNS: {dnsReport.Replace('\n', ' ')}");
                 return new OperationResult { Success = true, Message = summary };
             }
@@ -916,7 +1076,7 @@ namespace RyanDPI.Services
         private static bool VerifyOwnEngineFoldersUnlocked(out string? lockedFile)
         {
             lockedFile = null;
-            foreach (var dir in new[] { EngineRootDir, FallbackProxiFyreRoot })
+            foreach (var dir in new[] { BundledResDir, LegacyEngineRootDir, LegacyFallbackProxiFyreRoot })
             {
                 if (!Directory.Exists(dir)) continue;
                 try
@@ -953,14 +1113,14 @@ namespace RyanDPI.Services
 
                 await Task.Delay(500);
 
-                foreach (var cleanupDir in new[] { EngineRootDir, FallbackProxiFyreRoot })
+                foreach (var cleanupDir in new[] { RuntimeDataDir, LegacyEngineRootDir, LegacyFallbackProxiFyreRoot })
                 {
                     if (Directory.Exists(cleanupDir))
                     {
                         try
                         {
                             Directory.Delete(cleanupDir, recursive: true);
-                            LogService.Info($"Removed engine directory: {cleanupDir}");
+                            LogService.Info($"Removed runtime/legacy directory: {cleanupDir}");
                         }
                         catch (Exception ex)
                         {
@@ -968,7 +1128,6 @@ namespace RyanDPI.Services
                         }
                     }
                 }
-                _activeProxiFyreDir = EngineProxiFyreDir;
 
                 LogService.Info("=== RyanDPI completely uninstalled ===");
                 return new OperationResult
@@ -989,7 +1148,7 @@ namespace RyanDPI.Services
             var settings = activeSettings ?? RyanDpiSettings.Load();
             var results = new List<SelfTestCheckResult>();
 
-            // Strictly read-only conflict notice: inform user if external DPI/VPN tools may affect test results
+            // Strictly read-only conflict notice: inform user if external DPI/VPN tools are ACTIVELY interfering
             var extConflict = ExternalDpiConflictService.DetectConflicts();
             if (extConflict.HasConflicts)
             {
@@ -1004,14 +1163,15 @@ namespace RyanDPI.Services
                 });
             }
 
-            // 1. Local RyanDPI Engine socket / Kernel WinWS + service check
-            var engineSvcRunning = await Task.Run(() => ServiceControlHelper.QueryServiceState(EngineServiceName) == ComponentState.Running);
+            // 1. Local RyanDPI Engine socket / Kernel WinWS (in-session or service) check
+            bool inSessionWinWs = IsInSessionWinWsRunning;
+            var engineSvcRunning = inSessionWinWs || await Task.Run(() => ServiceControlHelper.QueryServiceState(EngineServiceName) == ComponentState.Running);
             var routerSvcRunning = await Task.Run(() => ServiceControlHelper.QueryServiceState(RouterServiceName) == ComponentState.Running);
-            bool isKernelWinWs = settings.UsesKernelWinWsEngine && await Task.Run(() =>
+            bool isKernelWinWs = inSessionWinWs || (settings.UsesKernelWinWsEngine && await Task.Run(() =>
             {
                 var bp = ServiceControlHelper.QueryServiceBinaryPath(EngineServiceName);
                 return bp.Contains("--service-winws", StringComparison.OrdinalIgnoreCase);
-            });
+            }));
 
             int probePort = settings.ActiveLocalEnginePort;
             string probeHost = "127.0.0.1";
@@ -1494,11 +1654,11 @@ namespace RyanDPI.Services
                     LogService.Info("Windows Packet Filter driver (NDISRD) is already installed.");
                 }
 
-                // Try starting NDISRD immediately so a reboot is usually unnecessary
+                // Try starting NDISRD immediately via native Win32 SCM so a reboot is usually unnecessary
                 if (ServiceControlHelper.QueryServiceState(NdisDriverServiceName) != ComponentState.Running)
                 {
-                    var startNdis = CommandRunner.Run("sc.exe", $"start {NdisDriverServiceName}", 15000);
-                    LogService.Info($"NDISRD driver start exit code: {startNdis.ExitCode}");
+                    var (ndisOk, ndisErr) = ServiceControlHelper.StartService(NdisDriverServiceName, 15000);
+                    LogService.Info($"NDISRD driver native start ok={ndisOk}, err={ndisErr}");
                     if (ServiceControlHelper.QueryServiceState(NdisDriverServiceName) != ComponentState.Running)
                     {
                         needsReboot = true;
@@ -1703,96 +1863,30 @@ namespace RyanDPI.Services
             return true;
         }
 
-        private static bool StageProxiFyreIntoDir(string targetDir, string srcProxiFyreDir, RyanDpiSettings settings)
-        {
-            Directory.CreateDirectory(targetDir);
-
-            // Copy ONLY ProxiFyre's expected binaries so ProxiFyre 2.6.1's
-            // EngineServiceInstallLocationPolicy never sees an unexpected PE file
-            foreach (var existingFile in Directory.GetFiles(targetDir))
-            {
-                var name = Path.GetFileName(existingFile);
-                if (!ProxiFyreAllowedFiles.Contains(name, StringComparer.OrdinalIgnoreCase) &&
-                    !name.Equals("app-config.json", StringComparison.OrdinalIgnoreCase))
-                {
-                    try { File.Delete(existingFile); } catch { }
-                }
-            }
-
-            foreach (var fileName in ProxiFyreAllowedFiles)
-            {
-                var src = Path.Combine(srcProxiFyreDir, fileName);
-                if (File.Exists(src))
-                {
-                    File.Copy(src, Path.Combine(targetDir, fileName), overwrite: true);
-                }
-            }
-
-            WriteProxiFyreConfigToDir(settings, targetDir);
-            return File.Exists(Path.Combine(targetDir, "ProxiFyre.exe")) &&
-                   File.Exists(Path.Combine(targetDir, "app-config.json"));
-        }
-
-        private static bool RestageProxiFyreDirectory(RyanDpiSettings settings)
+        private static bool PrepareProxiFyreConfig(RyanDpiSettings settings)
         {
             try
             {
-                var srcProxiFyreDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "res", "proxifyre");
-                if (!Directory.Exists(srcProxiFyreDir))
+                if (!Directory.Exists(EngineProxiFyreDir) || !File.Exists(EngineProxiFyreExe))
                 {
-                    LogService.Error($"ProxiFyre folder not found: {srcProxiFyreDir}");
+                    LogService.Error($"Bundled ProxiFyre directory missing: {EngineProxiFyreDir}");
                     return false;
                 }
 
                 ServiceControlHelper.StopService(RouterServiceName);
-                foreach (var p in Process.GetProcessesByName("ProxiFyre"))
+                WriteProxiFyreConfigToDir(settings, EngineProxiFyreDir);
+
+                var (polChecked, isProtected, reason) = CheckProxiFyreInstallLocationPolicy(EngineProxiFyreExe);
+                if (polChecked && !isProtected)
                 {
-                    try { p.Kill(); p.WaitForExit(2500); } catch { }
-                    finally { try { p.Dispose(); } catch { } }
+                    LogService.Warn($"[ProxiFyre Policy] Read-only check flagged {EngineProxiFyreDir}: {reason}. Install RyanPrivacy into C:\\Program Files\\RyanPrivacy\\ using the Setup installer for full admin protection.");
                 }
 
-                // 1. Primary path: C:\Program Files\RyanDPI\engine\proxifyre
-                var primaryOk = StageProxiFyreIntoDir(EngineProxiFyreDir, srcProxiFyreDir, settings);
-                HardenEngineDirectoryAcls();
-
-                if (primaryOk)
-                {
-                    var (polChecked, isProtected, reason) = CheckProxiFyreInstallLocationPolicy(EngineProxiFyreExe);
-                    if (!polChecked || isProtected)
-                    {
-                        _activeProxiFyreDir = EngineProxiFyreDir;
-                        return true;
-                    }
-
-                    // C:\Program Files (or a parent/file) failed ProxiFyre's strict security policy!
-                    // Automatically fall back to C:\ProgramData\RyanDPI\proxifyre (bypasses C:\Program Files completely!)
-                    LogService.Warn($"[ProxiFyre Policy] Primary path {EngineProxiFyreDir} rejected: {reason}");
-                    LogService.Info($"Testing protected fallback path {FallbackProxiFyreDir}...");
-
-                    Directory.CreateDirectory(FallbackProxiFyreRoot);
-                    var fbOk = StageProxiFyreIntoDir(FallbackProxiFyreDir, srcProxiFyreDir, settings);
-                    HardenDirectoryAclStrict(FallbackProxiFyreRoot, allowUsersReadExecute: false, lockChildFiles: false);
-                    HardenDirectoryAclStrict(FallbackProxiFyreDir, allowUsersReadExecute: false, lockChildFiles: true);
-
-                    if (fbOk)
-                    {
-                        var (fbChecked, fbProtected, fbReason) = CheckProxiFyreInstallLocationPolicy(FallbackProxiFyreExe);
-                        if (fbChecked && fbProtected)
-                        {
-                            _activeProxiFyreDir = FallbackProxiFyreDir;
-                            LogService.Info($"Relocated ProxiFyre cleanly to {FallbackProxiFyreDir} (passed ProxiFyre security policy).");
-                            return true;
-                        }
-                        LogService.Warn($"[ProxiFyre Policy] Fallback path {FallbackProxiFyreDir} also rejected: {fbReason}");
-                    }
-                }
-
-                _activeProxiFyreDir = EngineProxiFyreDir;
-                return primaryOk;
+                return File.Exists(EngineProxiFyreExe) && File.Exists(EngineProxiFyreConfig);
             }
             catch (Exception ex)
             {
-                LogService.Error($"Failed to re-stage ProxiFyre files: {ex.Message}");
+                LogService.Error($"Failed to write ProxiFyre configuration: {ex.Message}");
                 return false;
             }
         }
@@ -1802,17 +1896,6 @@ namespace RyanDPI.Services
             if (ServiceControlHelper.QueryServiceState(RouterServiceName) == ComponentState.NotInstalled)
             {
                 return false;
-            }
-
-            // Preserve active ProgramData fallback across app restarts if ProxiFyreService was relocated there
-            if (_activeProxiFyreDir.Equals(EngineProxiFyreDir, StringComparison.OrdinalIgnoreCase) &&
-                File.Exists(FallbackProxiFyreExe))
-            {
-                var currentBin = ServiceControlHelper.QueryServiceBinaryPath(RouterServiceName);
-                if (currentBin.Contains(FallbackProxiFyreDir, StringComparison.OrdinalIgnoreCase))
-                {
-                    _activeProxiFyreDir = FallbackProxiFyreDir;
-                }
             }
 
             var (ok, err) = ServiceControlHelper.CreateOrUpdateServiceNative(
@@ -1830,8 +1913,6 @@ namespace RyanDPI.Services
             return ok;
         }
 
-        private const string TrustedInstallerSid = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
-
         public static bool IsSystemDriveRootPolicyFailure(string? reason)
         {
             if (string.IsNullOrWhiteSpace(reason)) return false;
@@ -1848,161 +1929,6 @@ namespace RyanDPI.Services
             }
             return null;
         }
-
-        /// <summary>
-        /// User-confirmed repair that restores Microsoft's official factory-default permissions
-        /// on the system drive root ONLY (no /T recursion — zero subfolders or files touched)
-        /// when an overly-permissive non-admin ACE on C:\ blocks ProxiFyre's security policy,
-        /// then starts RyanDPI services immediately.
-        /// </summary>
-        public async Task<OperationResult> RepairSystemRootAclAndStartAsync(RyanDpiSettings settings)
-        {
-            var rootDrive = (Path.GetPathRoot(EngineProxiFyreExe) ?? @"C:\").TrimEnd('\\') + @"\";
-            var repaired = await Task.Run(() =>
-            {
-                try
-                {
-                    LogService.Info($"Restoring official Windows default permissions on {rootDrive} root ONLY (user confirmed, non-recursive)...");
-                    var before = CommandRunner.Run("icacls.exe", rootDrive, 8000);
-                    LogService.Info($"[RootAcl BEFORE {rootDrive}] {CollapseWhitespace(before.CombinedOutput)}");
-
-                    // Inspect current non-trusted direct dangerous SIDs + owner on rootDrive
-                    var dangerousNonTrustedSids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    bool ownerUntrusted = false;
-                    string originalOwnerSid = TrustedInstallerSid;
-                    try
-                    {
-                        var ds = new DirectoryInfo(rootDrive).GetAccessControl();
-                        var owner = ds.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
-                        if (owner != null)
-                        {
-                            originalOwnerSid = owner.Value;
-                            ownerUntrusted = !IsTrustedRootSid(owner.Value);
-                        }
-
-                        const FileSystemRights dangerousMask =
-                            FileSystemRights.DeleteSubdirectoriesAndFiles |
-                            FileSystemRights.Delete |
-                            FileSystemRights.ChangePermissions |
-                            FileSystemRights.TakeOwnership |
-                            FileSystemRights.WriteData;
-
-                        foreach (FileSystemAccessRule rule in ds.GetAccessRules(true, true, typeof(SecurityIdentifier)))
-                        {
-                            if (rule.AccessControlType != AccessControlType.Allow) continue;
-                            if ((rule.PropagationFlags & PropagationFlags.InheritOnly) != 0) continue;
-                            if (rule.IdentityReference is not SecurityIdentifier sid) continue;
-                            if (IsTrustedRootSid(sid.Value)) continue;
-
-                            int raw = (int)rule.FileSystemRights;
-                            bool hasGenericDangerous = (raw & 0x10000000) != 0 || (raw & 0x40000000) != 0; // GenericAll | GenericWrite
-                            if (hasGenericDangerous || (rule.FileSystemRights & dangerousMask) != 0)
-                            {
-                                dangerousNonTrustedSids.Add(sid.Value);
-                            }
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        LogService.Warn($"Could not pre-inspect {rootDrive} ACLs: {ex.Message}");
-                        dangerousNonTrustedSids.Add("S-1-5-11");
-                    }
-
-                    if (dangerousNonTrustedSids.Count == 0)
-                    {
-                        dangerousNonTrustedSids.Add("S-1-5-11");
-                    }
-
-                    // Helper to run icacls on rootDrive (unquoted 3-char "C:\" avoids trailing backslash escaping!)
-                    bool tookOwnership = false;
-                    CommandResult RunRootIcacls(string extraArgs)
-                    {
-                        var r = CommandRunner.Run("icacls.exe", $"{rootDrive} {extraArgs}", 15000);
-                        if (r.ExitCode != 0 && !tookOwnership)
-                        {
-                            LogService.Warn($"icacls {extraArgs} returned exit {r.ExitCode} ({CollapseWhitespace(r.CombinedOutput)}) — taking temporary Administrators ownership of {rootDrive} root ONLY...");
-                            var ownRes = CommandRunner.Run("takeown.exe", $"/F {rootDrive} /A", 15000);
-                            LogService.Info($"takeown {rootDrive} exit={ownRes.ExitCode}: {CollapseWhitespace(ownRes.CombinedOutput)}");
-                            tookOwnership = true;
-                            CommandRunner.Run("icacls.exe", $"{rootDrive} /grant \"*S-1-5-18:(OI)(CI)F\"", 15000);
-                            CommandRunner.Run("icacls.exe", $"{rootDrive} /grant \"*S-1-5-32-544:(OI)(CI)F\"", 15000);
-                            r = CommandRunner.Run("icacls.exe", $"{rootDrive} {extraArgs}", 15000);
-                        }
-                        return r;
-                    }
-
-                    // Always ensure SYSTEM + Administrators keep full control and Users keep Read & Execute on rootDrive
-                    // (Chromium/Electron sandboxes such as Discord require BUILTIN\Users RX on C:\ to launch cleanly!)
-                    RunRootIcacls("/grant \"*S-1-5-18:(OI)(CI)F\"");
-                    RunRootIcacls("/grant \"*S-1-5-32-544:(OI)(CI)F\"");
-                    RunRootIcacls("/grant \"*S-1-5-32-545:(OI)(CI)RX\"");
-
-                    foreach (var sid in dangerousNonTrustedSids)
-                    {
-                        LogService.Info($"Hardening non-admin SID {sid} on {rootDrive} root...");
-                        var rem = RunRootIcacls($"/remove:g \"*{sid}\"");
-                        LogService.Info($"icacls /remove:g *{sid} exit={rem.ExitCode}");
-
-                        if (sid.Equals("S-1-5-11", StringComparison.OrdinalIgnoreCase))
-                        {
-                            // Restore Microsoft's exact factory-default Windows 10/11 Authenticated Users ACEs on C:\
-                            var g1 = RunRootIcacls("/grant \"*S-1-5-11:(AD)\"");
-                            var g2 = RunRootIcacls("/grant \"*S-1-5-11:(OI)(CI)(IO)M\"");
-                            LogService.Info($"Restored stock Windows S-1-5-11 rules on {rootDrive} (AD exit={g1.ExitCode}, IO-M exit={g2.ExitCode}).");
-                        }
-                        else if (sid.Equals("S-1-5-32-545", StringComparison.OrdinalIgnoreCase))
-                        {
-                            // Restore stock Windows Users Read & Execute on C:\
-                            var gUsers = RunRootIcacls("/grant \"*S-1-5-32-545:(OI)(CI)RX\"");
-                            LogService.Info($"Restored stock Windows Users RX rule on {rootDrive} (exit={gUsers.ExitCode}).");
-                        }
-                    }
-
-                    // Restore trusted owner on C:\ (TrustedInstaller if available, else Administrators)
-                    if (tookOwnership || ownerUntrusted)
-                    {
-                        var targetOwner = IsTrustedRootSid(originalOwnerSid) ? originalOwnerSid : TrustedInstallerSid;
-                        var setOwn = CommandRunner.Run("icacls.exe", $"{rootDrive} /setowner \"*{targetOwner}\"", 15000);
-                        if (setOwn.ExitCode != 0 && !targetOwner.Equals("S-1-5-32-544", StringComparison.OrdinalIgnoreCase))
-                        {
-                            setOwn = CommandRunner.Run("icacls.exe", $"{rootDrive} /setowner \"*S-1-5-32-544\"", 15000);
-                        }
-                        LogService.Info($"Restored trusted owner on {rootDrive} root (exit={setOwn.ExitCode}).");
-                    }
-
-                    var after = CommandRunner.Run("icacls.exe", rootDrive, 8000);
-                    LogService.Info($"[RootAcl AFTER {rootDrive}] {CollapseWhitespace(after.CombinedOutput)}");
-
-                    // Re-verify ProxiFyre's exact ServiceInstallLocationPolicy now
-                    RestageProxiFyreDirectory(settings);
-                    var (polChecked, polOk, polReason) = CheckProxiFyreInstallLocationPolicy(ActiveProxiFyreExe);
-                    LogService.Info($"Post-repair ProxiFyre policy check: checked={polChecked}, isProtected={polOk}, reason={(string.IsNullOrEmpty(polReason) ? "OK" : polReason)}");
-                    return !polChecked || polOk;
-                }
-                catch (Exception ex)
-                {
-                    LogService.Error($"System root ACL repair failed: {ex.Message}");
-                    return false;
-                }
-            });
-
-            if (!repaired)
-            {
-                return new OperationResult
-                {
-                    Success = false,
-                    Message = LocalizationService.T("Msg_RootAclRepairFailed")
-                };
-            }
-
-            await ConfigureFirewallRulesAsync(settings);
-            return await StartAsync(settings);
-        }
-
-        private static bool IsTrustedRootSid(string sid) =>
-            sid.Equals("S-1-5-18", StringComparison.OrdinalIgnoreCase) ||
-            sid.Equals("S-1-5-32-544", StringComparison.OrdinalIgnoreCase) ||
-            sid.Equals(TrustedInstallerSid, StringComparison.OrdinalIgnoreCase);
 
         private static string CollapseWhitespace(string? text)
         {
@@ -2024,35 +1950,22 @@ namespace RyanDPI.Services
                     $"ProxiFyre diagnostics: NDISRD={ndisState}, {EngineServiceName}={engState}, {RouterServiceName}={rtrState}, " +
                     $"NetFx4Release={net4Release} (need>=461808), BrokenVcDlls=[{(missingVc.Count == 0 ? "none" : string.Join(",", missingVc))}], ActiveDir={ActiveProxiFyreDir}");
 
-                // Probe 1: Run ProxiFyre.exe --help (runs NativeDependencyLoader.Initialize + verifies .NET 4.7.2 & AV execution)
+                // Read-only ProxiFyre policy & binary path diagnostics (ZERO icacls.exe / sc.exe spawns!)
                 if (File.Exists(ActiveProxiFyreExe))
                 {
-                    var helpRes = CommandRunner.Run(ActiveProxiFyreExe, "--help", 6000, ActiveProxiFyreDir);
-                    var helpOut = CollapseWhitespace(helpRes.StdOut);
-                    if (helpOut.Length > 140) helpOut = helpOut[..140] + "...";
-                    var helpErr = CollapseWhitespace(helpRes.StdErr);
-                    LogService.Warn($"[ProxiFyre --help] exit={helpRes.ExitCode} | err={(string.IsNullOrEmpty(helpErr) ? "<none>" : helpErr)} | out={(string.IsNullOrEmpty(helpOut) ? "<none>" : helpOut)}");
-
-                    // Probe 2: Run ProxiFyre's exact ServiceInstallLocationPolicy.IsProtected check
                     var (polChecked, polOk, polReason) = CheckProxiFyreInstallLocationPolicy(ActiveProxiFyreExe);
                     LogService.Warn($"[ProxiFyre Policy] checked={polChecked}, isProtected={polOk}, reason={(string.IsNullOrEmpty(polReason) ? "<none>" : polReason)}");
-                    if (polChecked && !polOk && IsSystemDriveRootPolicyFailure(polReason))
-                    {
-                        var rootDrive = Path.GetPathRoot(ActiveProxiFyreExe) ?? @"C:\";
-                        var rootAcl = CommandRunner.Run("icacls.exe", rootDrive, 8000);
-                        LogService.Warn($"[RootAcl {rootDrive}] {CollapseWhitespace(rootAcl.CombinedOutput)}");
-                    }
                 }
 
                 if (startResult.HasValue && (startResult.Value.ExitCode != 0 || !string.IsNullOrWhiteSpace(startResult.Value.CombinedOutput)))
                 {
-                    LogService.Warn($"[sc start {RouterServiceName}] exit={startResult.Value.ExitCode}: {CollapseWhitespace(startResult.Value.CombinedOutput)}");
+                    LogService.Warn($"[ProxiFyre start] err={startResult.Value.ExitCode}: {CollapseWhitespace(startResult.Value.CombinedOutput)}");
                 }
 
-                var qc = CommandRunner.Run("sc.exe", $"qc {RouterServiceName}", 8000);
-                if (!string.IsNullOrWhiteSpace(qc.CombinedOutput))
+                var binPath = ServiceControlHelper.QueryServiceBinaryPath(RouterServiceName);
+                if (!string.IsNullOrWhiteSpace(binPath))
                 {
-                    LogService.Warn($"[sc qc {RouterServiceName}] {CollapseWhitespace(qc.CombinedOutput)}");
+                    LogService.Warn($"[ProxiFyre binPath] {binPath}");
                 }
 
                 // Read latest ProxiFyre NLog output (if ProxiFyre reached managed initialization)
@@ -2138,107 +2051,54 @@ namespace RyanDPI.Services
             {
                 try
                 {
-                    var baseRes = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "res");
-                    var srcByeDpi = Path.Combine(baseRes, "byedpi", "ciadpi.exe");
-                    var srcProxiFyreDir = Path.Combine(baseRes, "proxifyre");
+                    // ZERO runtime binary copying! All official bundled binaries execute directly IN-PLACE
+                    // from {app}\res\...; only tiny text/JSON config files are written at runtime.
+                    Directory.CreateDirectory(RuntimeDataDir);
 
-                    if (!File.Exists(srcByeDpi))
+                    if (settings.UsesKernelWinWsEngine)
                     {
-                        LogService.Error($"Engine binary not found: {srcByeDpi}");
-                        return false;
-                    }
-
-                    if (!Directory.Exists(srcProxiFyreDir))
-                    {
-                        LogService.Error($"ProxiFyre folder not found: {srcProxiFyreDir}");
-                        return false;
-                    }
-
-                    // Ensure stopped before overwriting files
-                    ServiceControlHelper.StopService(RouterServiceName);
-                    ServiceControlHelper.StopService(EngineServiceName);
-                    KillEngineProcesses(includeDnsCrypt: false);
-
-                    Directory.CreateDirectory(EngineByeDpiDir);
-                    Directory.CreateDirectory(EngineProxiFyreDir);
-                    Directory.CreateDirectory(EnginePsiphonDir);
-
-                    // Copy ciadpi.exe
-                    File.Copy(srcByeDpi, EngineCiadpiExe, overwrite: true);
-
-                    // Stage official Psiphon US + usque WARP MASQUE + lightweight RyanDPI service host for Brazil Discord-Only Split-Tunnel
-                    var srcPsiphon = Path.Combine(baseRes, "psiphon", "psiphon-tunnel-core.exe");
-                    var srcUsque = Path.Combine(baseRes, "usque", "usque.exe");
-                    if (File.Exists(srcPsiphon))
-                    {
-                        File.Copy(srcPsiphon, EnginePsiphonExe, overwrite: true);
-                    }
-                    if (File.Exists(srcUsque))
-                    {
-                        File.Copy(srcUsque, EnginePsiphonUsqueExe, overwrite: true);
-                    }
-                    var appBase = AppDomain.CurrentDomain.BaseDirectory;
-                    var hostRuntimeFiles = new[] { "RyanPrivacy.exe", "RyanPrivacy.dll", "RyanPrivacy.runtimeconfig.json", "RyanPrivacy.deps.json" };
-                    if (File.Exists(srcPsiphon) || File.Exists(srcUsque))
-                    {
-                        foreach (var hostFile in hostRuntimeFiles)
+                        if (!File.Exists(EngineWinWsExe))
                         {
-                            var srcHost = Path.Combine(appBase, hostFile);
-                            if (File.Exists(srcHost))
-                            {
-                                File.Copy(srcHost, Path.Combine(EnginePsiphonDir, hostFile), overwrite: true);
-                            }
-                        }
-                    }
-
-                    // Stage official zapret-win-bundle WinWS (winws.exe + WinDivert64.sys + fake payloads) for Russia TSPU Kernel mode
-                    var srcWinWsDir = Path.Combine(baseRes, "winws");
-                    if (Directory.Exists(srcWinWsDir))
-                    {
-                        Directory.CreateDirectory(EngineWinWsDir);
-                        Directory.CreateDirectory(Path.Combine(EngineWinWsDir, "fake"));
-                        foreach (var f in Directory.GetFiles(srcWinWsDir))
-                        {
-                            File.Copy(f, Path.Combine(EngineWinWsDir, Path.GetFileName(f)), overwrite: true);
-                        }
-                        var srcFakeDir = Path.Combine(srcWinWsDir, "fake");
-                        if (Directory.Exists(srcFakeDir))
-                        {
-                            foreach (var f in Directory.GetFiles(srcFakeDir))
-                            {
-                                File.Copy(f, Path.Combine(EngineWinWsDir, "fake", Path.GetFileName(f)), overwrite: true);
-                            }
-                        }
-                        foreach (var hostFile in hostRuntimeFiles)
-                        {
-                            var srcHost = Path.Combine(appBase, hostFile);
-                            if (File.Exists(srcHost))
-                            {
-                                File.Copy(srcHost, Path.Combine(EngineWinWsDir, hostFile), overwrite: true);
-                            }
+                            LogService.Error($"Bundled Russia TSPU Kernel WinWS binary not found: {EngineWinWsExe}");
+                            return false;
                         }
 
                         var ruPreset = RussiaTspuStrategyService.FindPresetOrDefault(settings.ActiveRussiaStrategyId, RussiaDpiEngine.KernelWinWs);
                         var wsArgs = RussiaTspuStrategyService.BuildWinWsArguments(ruPreset, EngineWinWsDir, settings);
                         File.WriteAllLines(EngineWinWsArgsFile, wsArgs, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-                        LogService.Info($"Staged Russia TSPU Kernel WinWS strategy '{ruPreset.Name}' -> {EngineWinWsArgsFile}");
+                        LogService.Info($"Prepared Russia TSPU Kernel WinWS config (in-place {EngineWinWsExe}, strategy='{ruPreset.Name}') -> {EngineWinWsArgsFile}");
+                        return File.Exists(EngineWinWsExe) && File.Exists(EngineWinWsArgsFile);
                     }
 
-                    // Stage ProxiFyre cleanly and verify ProxiFyre's ServiceInstallLocationPolicy (required for non-WinWS modes)
-                    if (settings.UsesKernelWinWsEngine)
+                    if (!File.Exists(EngineCiadpiExe))
                     {
-                        LogService.Info($"Staged RyanDPI Russia Kernel WinWS engine to {EngineWinWsDir}");
-                        return File.Exists(EngineWinWsExe) && File.Exists(EngineWinWsHostExe) && File.Exists(EngineWinWsArgsFile);
+                        LogService.Error($"Bundled engine binary not found: {EngineCiadpiExe}");
+                        return false;
                     }
 
-                    var pfStaged = RestageProxiFyreDirectory(settings);
+                    if (!File.Exists(EngineProxiFyreExe))
+                    {
+                        LogService.Error($"Bundled ProxiFyre binary not found: {EngineProxiFyreExe}");
+                        return false;
+                    }
 
-                    LogService.Info($"Staged RyanDPI engine files cleanly to {EngineRootDir} (ProxiFyre={ActiveProxiFyreDir})");
-                    return File.Exists(EngineCiadpiExe) && pfStaged && File.Exists(ActiveProxiFyreExe);
+                    if (settings.UsesBuiltInUsqueService)
+                    {
+                        Directory.CreateDirectory(EnginePsiphonDataDir);
+                        if (!File.Exists(EnginePsiphonExe) || !File.Exists(EnginePsiphonUsqueExe))
+                        {
+                            LogService.Error("Bundled Brazil US Geo-Tunnel binaries missing under res\\psiphon or res\\usque.");
+                            return false;
+                        }
+                    }
+
+                    var pfReady = PrepareProxiFyreConfig(settings);
+                    LogService.Info($"Prepared RyanDPI config in-place (engine={BundledResDir}, ProxiFyre={ActiveProxiFyreDir}, zero binary copy).");
+                    return pfReady;
                 }
                 catch (Exception ex)
                 {
-                    LogService.Error($"Failed to stage engine files: {ex.Message}");
+                    LogService.Error($"Failed to prepare engine configuration: {ex.Message}");
                     return false;
                 }
             });
@@ -2259,16 +2119,14 @@ namespace RyanDPI.Services
                 "psiphon-tunnel-core.exe",
                 EnginePsiphonExe,
                 EnginePsiphonUsqueExe,
-                EnginePsiphonHostExe,
                 "usque",
                 "usque.exe",
                 EngineUsqueExe,
-                EngineServiceHostExe,
+                OwnHostExe,
                 RouterServiceName,
                 "ProxiFyre",
                 "ProxiFyre.exe",
                 EngineProxiFyreExe,
-                FallbackProxiFyreExe,
                 DnsService.DnsCryptServiceName,
                 "dnscrypt-proxy.exe",
                 EngineDnsCryptExe,
@@ -2412,16 +2270,6 @@ namespace RyanDPI.Services
         private static void WriteProxiFyreConfig(RyanDpiSettings settings)
         {
             WriteProxiFyreConfigToDir(settings, ActiveProxiFyreDir);
-            if (!ActiveProxiFyreDir.Equals(EngineProxiFyreDir, StringComparison.OrdinalIgnoreCase) &&
-                Directory.Exists(EngineProxiFyreDir))
-            {
-                try { WriteProxiFyreConfigToDir(settings, EngineProxiFyreDir, logInfo: false); } catch { }
-            }
-            if (!ActiveProxiFyreDir.Equals(FallbackProxiFyreDir, StringComparison.OrdinalIgnoreCase) &&
-                Directory.Exists(FallbackProxiFyreDir))
-            {
-                try { WriteProxiFyreConfigToDir(settings, FallbackProxiFyreDir, logInfo: false); } catch { }
-            }
         }
 
         private static void WriteProxiFyreConfigToDir(RyanDpiSettings settings, string targetDir, bool logInfo = true)
@@ -2451,8 +2299,8 @@ namespace RyanDPI.Services
 
         private static void KillEngineProcesses(bool includeDnsCrypt)
         {
-            // SAFETY (Phase 4): Only kill processes whose executable lives inside RyanPrivacy's own engine/fallback folders,
-            // so we NEVER silently terminate a user's external zapret / winws / ByeDPI / GoodbyeDPI installation!
+            // SAFETY: Only stop processes whose executable lives inside RyanPrivacy's OWN install/legacy folders,
+            // so we NEVER terminate a user's external zapret / winws / ByeDPI / GoodbyeDPI installation!
             var names = includeDnsCrypt
                 ? new[] { "ProxiFyre", "ciadpi", "winws", "dnscrypt-proxy", "psiphon-tunnel-core", "usque" }
                 : new[] { "ProxiFyre", "ciadpi", "winws", "psiphon-tunnel-core", "usque" };
@@ -2466,10 +2314,9 @@ namespace RyanDPI.Services
                         string path = string.Empty;
                         try { path = p.MainModule?.FileName ?? string.Empty; } catch { }
                         bool ownedByUs =
-                            path.StartsWith(EngineRootDir, StringComparison.OrdinalIgnoreCase) ||
-                            path.StartsWith(FallbackProxiFyreRoot, StringComparison.OrdinalIgnoreCase) ||
-                            // ProxiFyre/psiphon/usque/dnscrypt are unique to our stack if MainModule is inaccessible under PPL
-                            (string.IsNullOrEmpty(path) && !procName.Equals("winws", StringComparison.OrdinalIgnoreCase) && !procName.Equals("ciadpi", StringComparison.OrdinalIgnoreCase));
+                            path.StartsWith(AppBaseDir, StringComparison.OrdinalIgnoreCase) ||
+                            path.StartsWith(LegacyEngineRootDir, StringComparison.OrdinalIgnoreCase) ||
+                            path.StartsWith(LegacyFallbackProxiFyreRoot, StringComparison.OrdinalIgnoreCase);
                         if (!ownedByUs) continue;
                         p.Kill();
                         p.WaitForExit(2500);
@@ -2479,7 +2326,7 @@ namespace RyanDPI.Services
                 }
             }
 
-            // Also terminate any lingering Brazil usque/psiphon SCM host (engine\*\RyanPrivacy.exe or legacy RyanDPI.exe), never our own GUI process
+            // Also stop any lingering legacy engine\*\RyanPrivacy.exe host process (never our own GUI PID)
             int selfPid = Environment.ProcessId;
             foreach (var hostProcName in new[] { "RyanPrivacy", "RyanDPI" })
             {
@@ -2490,7 +2337,7 @@ namespace RyanDPI.Services
                         if (p.Id == selfPid) continue;
                         var path = p.MainModule?.FileName;
                         if (!string.IsNullOrEmpty(path) &&
-                            path.StartsWith(EngineRootDir, StringComparison.OrdinalIgnoreCase))
+                            path.StartsWith(LegacyEngineRootDir, StringComparison.OrdinalIgnoreCase))
                         {
                             p.Kill();
                             p.WaitForExit(2500);
@@ -2502,130 +2349,50 @@ namespace RyanDPI.Services
             }
         }
 
-        private static void HardenDirectoryAclStrict(string dirPath, bool allowUsersReadExecute, bool lockChildFiles)
-        {
-            if (!Directory.Exists(dirPath)) return;
-
-            // 1. Set owner to BUILTIN\Administrators FIRST via icacls before modifying ACLs
-            var ownerRes = CommandRunner.Run("icacls.exe", $"\"{dirPath}\" /setowner \"*S-1-5-32-544\" {(lockChildFiles ? "/T " : "")}/C", 15000);
-            if (ownerRes.ExitCode != 0)
-            {
-                LogService.Warn($"icacls /setowner warning on {dirPath} (exit {ownerRes.ExitCode}): {CollapseWhitespace(ownerRes.CombinedOutput)}");
-            }
-
-            // 2. Apply exact native .NET DirectorySecurity (100% locale-independent, removes ALL non-trusted ACEs including CREATOR OWNER)
-            try
-            {
-                var adminSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
-                var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
-                var usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
-
-                var di = new DirectoryInfo(dirPath);
-                var ds = new DirectorySecurity();
-                ds.SetOwner(adminSid);
-                ds.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-                ds.AddAccessRule(new FileSystemAccessRule(
-                    systemSid, FileSystemRights.FullControl,
-                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
-                    PropagationFlags.None, AccessControlType.Allow));
-                ds.AddAccessRule(new FileSystemAccessRule(
-                    adminSid, FileSystemRights.FullControl,
-                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
-                    PropagationFlags.None, AccessControlType.Allow));
-                if (allowUsersReadExecute)
-                {
-                    ds.AddAccessRule(new FileSystemAccessRule(
-                        usersSid, FileSystemRights.ReadAndExecute,
-                        InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
-                        PropagationFlags.None, AccessControlType.Allow));
-                }
-                di.SetAccessControl(ds);
-
-                if (lockChildFiles)
-                {
-                    foreach (var file in di.GetFiles())
-                    {
-                        var fs = new FileSecurity();
-                        fs.SetOwner(adminSid);
-                        fs.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-                        fs.AddAccessRule(new FileSystemAccessRule(systemSid, FileSystemRights.FullControl, AccessControlType.Allow));
-                        fs.AddAccessRule(new FileSystemAccessRule(adminSid, FileSystemRights.FullControl, AccessControlType.Allow));
-                        file.SetAccessControl(fs);
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                LogService.Warn($"Native ACL hardening warning on {dirPath}: {ex.Message}");
-            }
-
-            // 3. Reinforce with icacls
-            var grantSpec = allowUsersReadExecute
-                ? "\"*S-1-5-18:(OI)(CI)F\" \"*S-1-5-32-544:(OI)(CI)F\" \"*S-1-5-32-545:(OI)(CI)RX\""
-                : "\"*S-1-5-18:(OI)(CI)F\" \"*S-1-5-32-544:(OI)(CI)F\"";
-            var aclRes = CommandRunner.Run("icacls.exe", $"\"{dirPath}\" /inheritance:r /grant:r {grantSpec}", 15000);
-            if (aclRes.ExitCode != 0)
-            {
-                LogService.Warn($"icacls grant warning on {dirPath} (exit {aclRes.ExitCode}): {CollapseWhitespace(aclRes.CombinedOutput)}");
-            }
-        }
-
-        private static void HardenEngineDirectoryAcls()
-        {
-            // ProxiFyre 2.6.1 strictly verifies its folder, every payload file, AND its parent chain
-            // have trusted owners (SYSTEM/Administrators/TrustedInstaller) and zero non-admin
-            // write/delete/permission-control ACEs (including inherited CREATOR OWNER S-1-3-0).
-            HardenDirectoryAclStrict(InstallRootDir, allowUsersReadExecute: true, lockChildFiles: false);
-            HardenDirectoryAclStrict(EngineRootDir, allowUsersReadExecute: false, lockChildFiles: false);
-            HardenDirectoryAclStrict(EngineProxiFyreDir, allowUsersReadExecute: false, lockChildFiles: true);
-            if (Directory.Exists(FallbackProxiFyreDir))
-            {
-                HardenDirectoryAclStrict(FallbackProxiFyreRoot, allowUsersReadExecute: false, lockChildFiles: false);
-                HardenDirectoryAclStrict(FallbackProxiFyreDir, allowUsersReadExecute: false, lockChildFiles: true);
-            }
-            LogService.Info($"Hardened ProxiFyre folder ACLs ({ActiveProxiFyreDir}).");
-        }
-
         private async Task<bool> InstallAndStartEngineServiceAsync(RyanDpiSettings settings)
         {
             return await Task.Run(async () =>
             {
+                StopInSessionWinWs(releaseWinDivert: false);
                 ServiceControlHelper.StopAndDeleteService(EngineServiceName);
 
-                string binPath;
+                // Russia TSPU Kernel WinWS default (StartWithWindows == false):
+                // Run bundled res\winws\winws.exe directly in-session (zero CreateServiceW, zero self-wrapper, zero orphan services!)
+                if (settings.UsesKernelWinWsEngine && !settings.StartWithWindows)
+                {
+                    return StartInSessionWinWs(settings);
+                }
+
                 int expectedPort;
                 string displayName;
                 string description;
 
                 if (settings.UsesKernelWinWsEngine)
                 {
-                    if (!File.Exists(EngineWinWsExe) || !File.Exists(EngineWinWsHostExe) || !File.Exists(EngineWinWsArgsFile))
+                    if (!File.Exists(EngineWinWsExe) || !File.Exists(EngineWinWsArgsFile))
                     {
-                        LogService.Error("Russia TSPU Kernel WinWS binaries (winws.exe / WinDivert64.sys) are missing.");
+                        LogService.Error("Russia TSPU Kernel WinWS binaries (res\\winws\\winws.exe) are missing.");
                         return false;
                     }
 
-                    binPath = RyanDpiSettings.BuildWinWsScBinPathValue(EngineWinWsHostExe, EngineWinWsExe, EngineWinWsArgsFile);
                     expectedPort = 0; // Kernel WinDivert mode — no local SOCKS5 port
                     displayName = "RyanDPI Russia TSPU Engine (Kernel WinWS)";
                     description = "RyanDPI kernel-level Russia TSPU bypass engine (Screen Share Safe + Harmony Mode).";
                 }
                 else if (settings.UsesBuiltInUsqueService)
                 {
-                    if (!File.Exists(EnginePsiphonExe) || !File.Exists(EnginePsiphonUsqueExe) || !File.Exists(EnginePsiphonHostExe))
+                    if (!File.Exists(EnginePsiphonExe) || !File.Exists(EnginePsiphonUsqueExe))
                     {
                         LogService.Error("Built-in Brazil US Geo-Tunnel binaries (psiphon-tunnel-core.exe / usque.exe) are missing.");
                         return false;
                     }
 
-                    binPath = RyanDpiSettings.BuildPsiphonScBinPathValue(EnginePsiphonHostExe, EnginePsiphonExe, EnginePsiphonUsqueExe, EnginePsiphonDir);
                     expectedPort = RyanDpiSettings.UsqueSocksPort;
                     displayName = "RyanDPI Geo-Unblock Engine (US MASQUE)";
                     description = "RyanDPI Discord-only zero-game-lag US TCP+UDP Geo-Unblock split-tunnel engine.";
                 }
                 else
                 {
-                    binPath = settings.BuildScBinPathValue(EngineCiadpiExe);
                     expectedPort = RyanDpiSettings.DefaultSocksPort;
                     displayName = "RyanDPI Engine";
                     description = "RyanDPI local full-speed DPI bypass engine.";
@@ -2708,48 +2475,6 @@ namespace RyanDPI.Services
             });
         }
 
-        private static async Task<CommandResult> CreateServiceWithRetryAsync(string serviceName, string scCreateArgs)
-        {
-            CommandResult last = default;
-            for (int attempt = 1; attempt <= 8; attempt++)
-            {
-                last = CommandRunner.Run("sc.exe", scCreateArgs, 15000);
-                if (last.ExitCode == 0) return last;
-
-                // 1072 = ERROR_SERVICE_MARKED_FOR_DELETE (SCM still finalizing previous delete)
-                if (last.ExitCode == 1072 || last.CombinedOutput.Contains("1072"))
-                {
-                    LogService.Warn($"Service {serviceName} marked for deletion (attempt {attempt}/8); waiting for SCM...");
-                    if (serviceName.Equals(EngineServiceName, StringComparison.OrdinalIgnoreCase) ||
-                        serviceName.Equals(RouterServiceName, StringComparison.OrdinalIgnoreCase))
-                    {
-                        KillEngineProcesses(includeDnsCrypt: false);
-                    }
-                    await Task.Delay(500);
-                    continue;
-                }
-
-                // 1073 = ERROR_SERVICE_EXISTS (force stop + delete and retry cleanly)
-                if (last.ExitCode == 1073 || last.CombinedOutput.Contains("1073"))
-                {
-                    LogService.Warn($"Service {serviceName} still exists (1073, attempt {attempt}/8); force-removing before retry...");
-                    CommandRunner.Run("sc.exe", $"stop \"{serviceName}\"", 10000);
-                    if (serviceName.Equals(EngineServiceName, StringComparison.OrdinalIgnoreCase) ||
-                        serviceName.Equals(RouterServiceName, StringComparison.OrdinalIgnoreCase))
-                    {
-                        KillEngineProcesses(includeDnsCrypt: false);
-                    }
-                    CommandRunner.Run("sc.exe", $"delete \"{serviceName}\"", 10000);
-                    ServiceControlHelper.StopAndDeleteService(serviceName, 4000);
-                    await Task.Delay(500);
-                    continue;
-                }
-
-                break;
-            }
-            return last;
-        }
-
         private static async Task<bool> WaitForServiceRunningAsync(string serviceName, int maxWaitMs)
         {
             var sw = Stopwatch.StartNew();
@@ -2767,85 +2492,31 @@ namespace RyanDPI.Services
         private const string QuicBlockRuleName = "RyanDPI Block QUIC UDP-443";
         private const string VmHarmonyWgRuleName = "RyanPrivacy VM-VPN Harmony WireGuard UDP";
 
-        private static List<string> DiscoverInstalledBrowserPaths()
-        {
-            var found = new List<string>();
-            var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-            var pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
-            var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            var candidates = new[]
-            {
-                Path.Combine(pf, @"Google\Chrome\Application\chrome.exe"),
-                Path.Combine(pf86, @"Google\Chrome\Application\chrome.exe"),
-                Path.Combine(local, @"Google\Chrome\Application\chrome.exe"),
-                Path.Combine(pf, @"Microsoft\Edge\Application\msedge.exe"),
-                Path.Combine(pf86, @"Microsoft\Edge\Application\msedge.exe"),
-                Path.Combine(pf, @"Mozilla Firefox\firefox.exe"),
-                Path.Combine(pf86, @"Mozilla Firefox\firefox.exe"),
-                Path.Combine(pf, @"BraveSoftware\Brave-Browser\Application\brave.exe"),
-                Path.Combine(local, @"BraveSoftware\Brave-Browser\Application\brave.exe"),
-                Path.Combine(local, @"Programs\Opera\opera.exe"),
-                Path.Combine(local, @"Programs\Opera GX\opera.exe"),
-                Path.Combine(local, @"Vivaldi\Application\vivaldi.exe"),
-                Path.Combine(local, @"Yandex\YandexBrowser\Application\browser.exe")
-            };
-            foreach (var c in candidates)
-            {
-                if (File.Exists(c) && !found.Contains(c, StringComparer.OrdinalIgnoreCase))
-                    found.Add(c);
-            }
-            return found;
-        }
-
         private static void ApplyQuicFallbackRule(RyanDpiSettings? settings)
         {
-            RemoveQuicBlockRule();
-            // Native COM Windows Firewall rules (ZERO netsh.exe spawns!)
-            if (settings != null && settings.Region != RegionPreset.Brazil)
+            // Kernel WinWS handles QUIC UDP/443 directly via WinDivert — zero Windows Firewall mutations needed!
+            if (settings != null && settings.UsesKernelWinWsEngine)
             {
-                if (settings.DiscordScreenShareSafeMode)
-                {
-                    var browsers = DiscoverInstalledBrowserPaths();
-                    int added = 0;
-                    foreach (var browserExe in browsers)
-                    {
-                        if (WindowsFirewallHelper.AddOrReplaceRule(
-                            QuicBlockRuleName, outbound: true, allow: false,
-                            protocol: WindowsFirewallHelper.ProtoUdp,
-                            programPath: browserExe, remotePorts: "443",
-                            deleteExistingFirst: false))
-                        {
-                            added++;
-                        }
-                    }
-                    LogService.Info($"Enabled browser-scoped QUIC (UDP/443) → TCP/443 fallback natively on {added} browser(s) (Discord & WireGuard UDP untouched).");
-                }
-                else
-                {
-                    if (WindowsFirewallHelper.AddOrReplaceRule(
-                        QuicBlockRuleName, outbound: true, allow: false,
-                        protocol: WindowsFirewallHelper.ProtoUdp, remotePorts: "443"))
-                    {
-                        LogService.Info("Enabled global QUIC (UDP/443) → TCP/443 HTTP/2 fallback rule natively.");
-                    }
-                }
+                return;
             }
 
-            // Phase 3 VM / VPN Harmony Mode: allow UDP 51820 + local user WireGuard profile ports via native COM
-            WindowsFirewallHelper.DeleteRuleByName(VmHarmonyWgRuleName);
+            // Diff-based native COM rule check: avoid mutating Windows Firewall repeatedly when already configured
             if (settings == null || settings.VmVpnHarmonyMode)
             {
-                var ports = new HashSet<int> { 51820 };
-                var profilesDir = Path.Combine(RyanDpiSettings.RyanPrivacyDataDirectory, "profiles");
-                foreach (var (_, port) in WireGuardConfigParser.DiscoverLocalProfileEndpoints(profilesDir))
+                if (!WindowsFirewallHelper.HasRule(VmHarmonyWgRuleName))
                 {
-                    if (port > 0 && port <= 65535) ports.Add(port);
+                    var ports = new HashSet<int> { 51820 };
+                    var profilesDir = Path.Combine(RyanDpiSettings.RyanPrivacyDataDirectory, "profiles");
+                    foreach (var (_, port) in WireGuardConfigParser.DiscoverLocalProfileEndpoints(profilesDir))
+                    {
+                        if (port > 0 && port <= 65535) ports.Add(port);
+                    }
+                    var portCsv = string.Join(",", ports.OrderBy(p => p));
+                    WindowsFirewallHelper.AddOrReplaceRule(
+                        VmHarmonyWgRuleName, outbound: true, allow: true,
+                        protocol: WindowsFirewallHelper.ProtoUdp, remotePorts: portCsv);
+                    LogService.Info($"VM/VPN Harmony Mode active (native COM): WireGuard UDP port(s) [{portCsv}] allowed.");
                 }
-                var portCsv = string.Join(",", ports.OrderBy(p => p));
-                WindowsFirewallHelper.AddOrReplaceRule(
-                    VmHarmonyWgRuleName, outbound: true, allow: true,
-                    protocol: WindowsFirewallHelper.ProtoUdp, remotePorts: portCsv);
-                LogService.Info($"VM/VPN Harmony Mode active (native COM): WireGuard UDP port(s) [{portCsv}] excluded from DPI interference.");
             }
         }
 
@@ -2857,34 +2528,44 @@ namespace RyanDPI.Services
 
         private static async Task ConfigureFirewallRulesAsync(RyanDpiSettings? settings = null)
         {
+            // Kernel WinWS requires ZERO Windows Firewall modifications!
+            if (settings != null && settings.UsesKernelWinWsEngine)
+            {
+                return;
+            }
+
             await Task.Run(() =>
             {
-                RemoveFirewallRules();
-
-                var rules = new (string Name, string Program)[]
+                // Minimal diff-based allow rules ONLY for the active mode's binaries (no 30-rule delete/re-add burst!)
+                var needed = new List<(string Name, string Program)>();
+                if (settings?.UsesBuiltInUsqueService == true)
                 {
-                    ("RyanDPI Engine", EngineCiadpiExe),
-                    ("RyanDPI WinWS", EngineWinWsExe),
-                    ("RyanDPI WinWS Host", EngineWinWsHostExe),
-                    ("RyanDPI Geo US", EnginePsiphonExe),
-                    ("RyanDPI Geo US MASQUE", EnginePsiphonUsqueExe),
-                    ("RyanDPI Geo US Host", EnginePsiphonHostExe),
-                    ("RyanDPI Geo Engine", EngineUsqueExe),
-                    ("RyanDPI Geo Bridge", EngineServiceHostExe),
-                    ("RyanDPI Router", ActiveProxiFyreExe),
-                    ("RyanDPI Encrypted DNS", EngineDnsCryptExe)
-                };
+                    needed.Add(("RyanDPI Geo US", EnginePsiphonExe));
+                    needed.Add(("RyanDPI Geo US MASQUE", EnginePsiphonUsqueExe));
+                    needed.Add(("RyanDPI Router", ActiveProxiFyreExe));
+                }
+                else
+                {
+                    needed.Add(("RyanDPI Engine", EngineCiadpiExe));
+                    needed.Add(("RyanDPI Router", ActiveProxiFyreExe));
+                }
 
-                foreach (var (name, prog) in rules)
+                int added = 0;
+                foreach (var (name, prog) in needed)
                 {
                     if (!File.Exists(prog)) continue;
-                    WindowsFirewallHelper.AddOrReplaceRule($"{name} TCP-In", outbound: false, allow: true, protocol: WindowsFirewallHelper.ProtoTcp, programPath: prog);
-                    WindowsFirewallHelper.AddOrReplaceRule($"{name} UDP-In", outbound: false, allow: true, protocol: WindowsFirewallHelper.ProtoUdp, programPath: prog);
-                    WindowsFirewallHelper.AddOrReplaceRule($"{name} Out", outbound: true, allow: true, protocol: WindowsFirewallHelper.ProtoAny, programPath: prog);
+                    if (!WindowsFirewallHelper.HasRule($"{name} Out"))
+                    {
+                        WindowsFirewallHelper.AddOrReplaceRule($"{name} Out", outbound: true, allow: true, protocol: WindowsFirewallHelper.ProtoAny, programPath: prog, deleteExistingFirst: false);
+                        added++;
+                    }
                 }
 
                 ApplyQuicFallbackRule(settings);
-                LogService.Info("Windows Firewall allow rules configured via native COM API (zero netsh.exe spawns).");
+                if (added > 0)
+                {
+                    LogService.Info($"Configured {added} minimal Windows Firewall allow rule(s) natively.");
+                }
             });
         }
 
@@ -2921,37 +2602,6 @@ namespace RyanDPI.Services
             {
                 if (File.Exists(EngineNetworkWatchScript)) File.Delete(EngineNetworkWatchScript);
                 if (File.Exists(EngineLastNetworkStateFile)) File.Delete(EngineLastNetworkStateFile);
-            }
-            catch
-            {
-                // Non-fatal
-            }
-        }
-
-        private static void EnsureSystemDriveUsersReadExecute()
-        {
-            try
-            {
-                var rootDrive = (Path.GetPathRoot(EngineProxiFyreExe) ?? @"C:\").TrimEnd('\\') + @"\";
-                var ds = new DirectoryInfo(rootDrive).GetAccessControl();
-                bool hasUsersRx = false;
-                foreach (FileSystemAccessRule rule in ds.GetAccessRules(true, true, typeof(SecurityIdentifier)))
-                {
-                    if (rule.AccessControlType != AccessControlType.Allow) continue;
-                    if ((rule.PropagationFlags & PropagationFlags.InheritOnly) != 0) continue;
-                    if (rule.IdentityReference is SecurityIdentifier sid &&
-                        sid.Value.Equals("S-1-5-32-545", StringComparison.OrdinalIgnoreCase) &&
-                        (rule.FileSystemRights & FileSystemRights.ReadAndExecute) == FileSystemRights.ReadAndExecute)
-                    {
-                        hasUsersRx = true;
-                        break;
-                    }
-                }
-                if (!hasUsersRx)
-                {
-                    var res = CommandRunner.Run("icacls.exe", $"{rootDrive} /grant \"*S-1-5-32-545:(OI)(CI)RX\"", 10000);
-                    LogService.Info($"Restored missing BUILTIN\\Users Read & Execute on {rootDrive} root (exit={res.ExitCode}).");
-                }
             }
             catch
             {
@@ -3025,8 +2675,8 @@ namespace RyanDPI.Services
         {
             try
             {
-                var psiphonLog = Path.Combine(EnginePsiphonDir, "psiphon.log");
-                var usqueLog = Path.Combine(EngineUsqueDir, "usque.log");
+                var psiphonLog = Path.Combine(EnginePsiphonDataDir, "psiphon.log");
+                var usqueLog = Path.Combine(Path.GetDirectoryName(EngineUsqueConfig) ?? RuntimeDataDir, "usque.log");
                 var logPath = File.Exists(psiphonLog) ? psiphonLog : usqueLog;
                 if (!File.Exists(logPath)) return;
                 var tail = File.ReadAllLines(logPath).Where(l => !string.IsNullOrWhiteSpace(l)).TakeLast(10).ToList();

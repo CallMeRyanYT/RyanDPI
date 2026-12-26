@@ -140,6 +140,8 @@ namespace RyanDPI.Vpn
             if (File.Exists(bundled)) return bundled;
             var installed = Path.Combine(RyanDpiEngineService.InstallRootDir, "res", "singbox", "sing-box.exe");
             if (File.Exists(installed)) return installed;
+            var legacyInstalled = Path.Combine(RyanDpiEngineService.LegacyInstallRootDir, "res", "singbox", "sing-box.exe");
+            if (File.Exists(legacyInstalled)) return legacyInstalled;
             return bundled;
         }
 

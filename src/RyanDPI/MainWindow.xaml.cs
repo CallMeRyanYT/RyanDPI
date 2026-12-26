@@ -28,6 +28,8 @@ namespace RyanDPI
 
         private readonly ObservableCollection<string> _excludedApps = new();
         private readonly ObservableCollection<SelfTestDisplayItem> _selfTestItems = new();
+        private readonly ObservableCollection<MonitorRowItem> _ownMonitorItems = new();
+        private readonly ObservableCollection<MonitorRowItem> _externalToolItems = new();
         private IntPtr _hIconBig = IntPtr.Zero;
         private IntPtr _hIconSmall = IntPtr.Zero;
 
@@ -62,6 +64,8 @@ namespace RyanDPI
 
             ListExcludes.ItemsSource = _excludedApps;
             ListSelfTestResults.ItemsSource = _selfTestItems;
+            ListOwnMonitorItems.ItemsSource = _ownMonitorItems;
+            ListExternalTools.ItemsSource = _externalToolItems;
 
             LoadSettingsIntoUI();
             ApplyLanguage();
@@ -256,6 +260,7 @@ namespace RyanDPI
         {
             try
             {
+                _engine.StopInSessionWinWsOnExit();
                 _vpnController.EmergencyStopAllSync();
                 _windowCts.Cancel();
                 _windowCts.Dispose();
@@ -452,6 +457,7 @@ namespace RyanDPI
 
                 NavHome.Content = "RyanDPI";
                 NavVpn.Content = "RyanVPN";
+                if (NavMonitor != null) NavMonitor.Content = "Monitor";
                 NavSettings.Content = LocalizationService.T("Nav_Settings");
                 NavTools.Content = LocalizationService.T("Nav_Tools");
 
@@ -612,14 +618,25 @@ namespace RyanDPI
             IconMoon.Visibility = _settings.IsDarkTheme ? Visibility.Collapsed : Visibility.Visible;
         }
 
-        private void Nav_Checked(object sender, RoutedEventArgs e)
+        private async void Nav_Checked(object sender, RoutedEventArgs e)
         {
-            if (PageHome == null || PageVpn == null || PageSettings == null || PageTools == null) return;
+            if (PageHome == null || PageVpn == null || PageMonitor == null || PageSettings == null || PageTools == null) return;
 
             PageHome.Visibility = NavHome.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             PageVpn.Visibility = NavVpn.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+            PageMonitor.Visibility = NavMonitor.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             PageSettings.Visibility = NavSettings.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             PageTools.Visibility = NavTools.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+
+            if (NavMonitor.IsChecked == true)
+            {
+                await RefreshMonitorTabAsync();
+            }
+        }
+
+        private async void BtnRefreshMonitor_Click(object sender, RoutedEventArgs e)
+        {
+            await RefreshStatusAsync();
         }
 
         #endregion
@@ -645,7 +662,13 @@ namespace RyanDPI
         {
             try
             {
-                var report = await Task.Run(() => ExternalDpiConflictService.DetectConflicts());
+                bool ownVpnRunning = _vpnController.IsTunRunning || _vpnController.IsSmartBridgeRunning;
+                var ownPids = _vpnController.GetTrackedChildPids().ToList();
+                var report = await Task.Run(() => ExternalDpiConflictService.DetectConflicts(
+                    ownWinWsRunningOverride: null,
+                    ownRyanVpnRunningOverride: ownVpnRunning,
+                    ownExtraPids: ownPids));
+
                 if (report.HasConflicts)
                 {
                     TxtExternalDpiWarning.Text = report.BannerMessage;
@@ -655,8 +678,182 @@ namespace RyanDPI
                 {
                     BannerExternalDpiConflict.Visibility = Visibility.Collapsed;
                 }
+
+                PopulateMonitorLists(_currentStatus, report);
             }
             catch { }
+        }
+
+        private async Task RefreshMonitorTabAsync()
+        {
+            try
+            {
+                var status = _currentStatus ?? await _engine.GetStatusAsync();
+                _currentStatus = status;
+                await RefreshExternalDpiBannerAsync();
+            }
+            catch { }
+        }
+
+        private static string DetectVpnProfileProviderLabel(VpnProfileRecord? profile, VpnProfileStore store)
+        {
+            if (profile == null) return "RyanVPN";
+            if (profile.Protocol == VpnProtocolType.AmneziaWG) return "AmneziaWG (via RyanVPN)";
+            if (profile.Protocol == VpnProtocolType.VlessReality) return "VLESS+Reality (via RyanVPN)";
+            if (profile.Protocol == VpnProtocolType.Hysteria2) return "Hysteria2 (via RyanVPN)";
+
+            bool isProton =
+                (profile.DisplayName?.Contains("Proton", StringComparison.OrdinalIgnoreCase) ?? false) ||
+                (profile.ServerLabel?.Contains("FREE#", StringComparison.OrdinalIgnoreCase) ?? false) ||
+                (profile.ServerLabel?.Contains("Proton", StringComparison.OrdinalIgnoreCase) ?? false) ||
+                (profile.FileName?.Contains("proton", StringComparison.OrdinalIgnoreCase) ?? false);
+
+            if (!isProton && store.TryLoadUnifiedProfile(profile, out var parsed, out _) && parsed?.WireGuard != null)
+            {
+                var wg = parsed.WireGuard;
+                isProton = wg.Addresses.Any(a => a.StartsWith("10.2.0.", StringComparison.OrdinalIgnoreCase) ||
+                                                 a.StartsWith("2a07:b944:", StringComparison.OrdinalIgnoreCase)) ||
+                           wg.DnsServers.Any(d => d.Equals("10.2.0.1", StringComparison.OrdinalIgnoreCase));
+            }
+
+            return isProton ? "Proton VPN (via RyanVPN)" : "WireGuard (via RyanVPN)";
+        }
+
+        private void PopulateMonitorLists(RyanDpiStatus? status, ExternalDpiConflictReport report)
+        {
+            if (ListOwnMonitorItems == null || ListExternalTools == null) return;
+
+            var okBrush = (Brush)FindResource("SuccessBrush");
+            var okBg = (Brush)FindResource("SuccessBgBrush");
+            var warnBrush = (Brush)FindResource("WarningBrush");
+            var warnBg = (Brush)FindResource("WarningBgBrush");
+            var mutedBrush = (Brush)FindResource("TextMutedBrush");
+            var cardAltBrush = (Brush)FindResource("BgCardAltBrush");
+
+            _ownMonitorItems.Clear();
+
+            // 1. RyanDPI Engine
+            bool dpiEngineRunning = status?.EngineState == ComponentState.Running;
+            string dpiEngineDetail = status?.IsKernelWinWsMode == true
+                ? (RyanDpiEngineService.IsInSessionWinWsRunning
+                    ? $"Russia TSPU Kernel WinWS (In-Session PID {RyanDpiEngineService.ActiveInSessionWinWsPid})"
+                    : "Russia TSPU Kernel WinWS (Windows Service)")
+                : _settings.Region == RegionPreset.Brazil
+                    ? "Brazil Discord-Only US MASQUE Split-Tunnel"
+                    : $"{_settings.Region} ByeDPI Engine (127.0.0.1:{_settings.ActiveLocalEnginePort})";
+            _ownMonitorItems.Add(new MonitorRowItem
+            {
+                Name = "RyanDPI Engine",
+                Detail = dpiEngineRunning ? dpiEngineDetail : $"Region: {_settings.Region} • Currently inactive",
+                StateLabel = dpiEngineRunning ? "ACTIVE" : (status?.EngineState == ComponentState.Stopped ? "STOPPED" : "NOT ACTIVE"),
+                StatusBrush = dpiEngineRunning ? okBrush : mutedBrush,
+                BadgeBgBrush = dpiEngineRunning ? okBg : cardAltBrush
+            });
+
+            // 2. RyanDPI App Router (ProxiFyre)
+            bool routerRunning = status?.RouterState == ComponentState.Running;
+            bool directKernel = status?.IsKernelWinWsMode == true && dpiEngineRunning;
+            _ownMonitorItems.Add(new MonitorRowItem
+            {
+                Name = "RyanDPI App Router (ProxiFyre)",
+                Detail = directKernel
+                    ? "Direct Kernel Mode — WinWS handles packets natively (ProxiFyre not needed)"
+                    : routerRunning
+                        ? (_settings.Region == RegionPreset.Brazil ? "Routing Discord only (Games 100% Direct)" : "Routing system-wide TCP applications")
+                        : "Inactive",
+                StateLabel = directKernel ? "KERNEL" : (routerRunning ? "ACTIVE" : "NOT ACTIVE"),
+                StatusBrush = (directKernel || routerRunning) ? okBrush : mutedBrush,
+                BadgeBgBrush = (directKernel || routerRunning) ? okBg : cardAltBrush
+            });
+
+            // 3. RyanDPI Encrypted DNS
+            bool keepingDoh = status?.KeepingUserSecureDns == true;
+            bool dnsRunning = status?.DnsProxyState == ComponentState.Running;
+            _ownMonitorItems.Add(new MonitorRowItem
+            {
+                Name = "RyanDPI Encrypted DNS",
+                Detail = keepingDoh
+                    ? "Preserving your existing Windows 11 Secure DNS (DoH) untouched"
+                    : dnsRunning
+                        ? "DNSCrypt-Proxy active on 127.0.0.1:53"
+                        : "Inactive (System DNS in use)",
+                StateLabel = (keepingDoh || dnsRunning) ? "ACTIVE" : "NOT ACTIVE",
+                StatusBrush = (keepingDoh || dnsRunning) ? okBrush : mutedBrush,
+                BadgeBgBrush = (keepingDoh || dnsRunning) ? okBg : cardAltBrush
+            });
+
+            // 4. RyanVPN Tunnel (explicitly shows Proton VPN attribution when using Proton .conf profiles!)
+            var vpnSettings = _vpnController.Store.Settings;
+            var selProfile = vpnSettings.Profiles.FirstOrDefault(p => p.Id == vpnSettings.SelectedProfileId)
+                             ?? vpnSettings.Profiles.FirstOrDefault();
+            var providerLabel = DetectVpnProfileProviderLabel(selProfile, _vpnController.Store);
+            bool tunActive = _vpnController.IsTunRunning;
+            string tunDetail;
+            if (tunActive && selProfile != null)
+            {
+                var modeLabel = vpnSettings.Mode == VpnTunnelMode.FullTunnel ? "Mode A Full Tunnel" : "Mode B Split Tunnel";
+                tunDetail = $"{providerLabel} • {selProfile.DisplayName} ({selProfile.CountryName}) • {modeLabel}";
+            }
+            else if (selProfile != null)
+            {
+                tunDetail = $"Not connected • Selected profile: {providerLabel} — {selProfile.DisplayName} ({vpnSettings.Profiles.Count} profile(s) loaded)";
+            }
+            else
+            {
+                tunDetail = "Not connected • No WireGuard / obfuscated profiles imported yet";
+            }
+            _ownMonitorItems.Add(new MonitorRowItem
+            {
+                Name = selProfile != null && providerLabel.StartsWith("Proton VPN", StringComparison.OrdinalIgnoreCase)
+                    ? "RyanVPN Tunnel — Proton VPN (.conf)"
+                    : "RyanVPN Tunnel",
+                Detail = tunDetail,
+                StateLabel = tunActive ? "ACTIVE" : "NOT ACTIVE",
+                StatusBrush = tunActive ? okBrush : mutedBrush,
+                BadgeBgBrush = tunActive ? okBg : cardAltBrush
+            });
+
+            // 5. RyanVPN Smart Firefox Bridge
+            bool bridgeActive = _vpnController.IsSmartBridgeRunning;
+            string bridgeDetail = bridgeActive
+                ? $"127.0.0.1:{vpnSettings.SmartBridgePort} • Forwarding to {(string.IsNullOrWhiteSpace(vpnSettings.SmartBridgeVmProxyEndpoint) ? providerLabel : $"VM {vpnSettings.SmartBridgeVmProxyEndpoint} (fallback: {providerLabel})")}"
+                : $"Not running • Target port 127.0.0.1:{vpnSettings.SmartBridgePort}";
+            _ownMonitorItems.Add(new MonitorRowItem
+            {
+                Name = "RyanVPN Smart Firefox Bridge",
+                Detail = bridgeDetail,
+                StateLabel = bridgeActive ? "ACTIVE" : "NOT ACTIVE",
+                StatusBrush = bridgeActive ? okBrush : mutedBrush,
+                BadgeBgBrush = bridgeActive ? okBg : cardAltBrush
+            });
+
+            // 6. External Third-Party DPI & VPN Tools (Read-Only List, NEVER includes RyanPrivacy!)
+            _externalToolItems.Clear();
+            foreach (var tool in report.DetectedTools)
+            {
+                _externalToolItems.Add(new MonitorRowItem
+                {
+                    Name = tool.ToolName,
+                    CategoryTag = $"[{tool.Category}]",
+                    Detail = tool.Detail,
+                    StateLabel = tool.StatusBadge,
+                    StatusBrush = tool.IsActive ? warnBrush : mutedBrush,
+                    BadgeBgBrush = tool.IsActive ? warnBg : cardAltBrush
+                });
+            }
+
+            if (PanelNoExternalTools != null)
+            {
+                PanelNoExternalTools.Visibility = report.DetectedTools.Count == 0
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
+            }
+            if (TxtExternalToolsSummary != null)
+            {
+                TxtExternalToolsSummary.Text = report.DetectedTools.Count == 0
+                    ? "Read-only scan complete — zero third-party DPI or VPN tools present."
+                    : $"Read-only scan: {report.ActiveTools.Count} active (tunneling/intercepting), {report.IdleTools.Count} present in standby/idle. RyanPrivacy's own services are excluded.";
+            }
         }
 
         private void RenderStatus(RyanDpiStatus status)
@@ -840,26 +1037,16 @@ namespace RyanDPI
             PanelProgress.Visibility = (busy && showProgressCard) ? Visibility.Visible : Visibility.Collapsed;
         }
 
-        private async Task ShowResultOrOfferRootAclRepairAsync(OperationResult res)
+        private Task ShowResultOrOfferRootAclRepairAsync(OperationResult res)
         {
             if (!res.Success && !string.IsNullOrWhiteSpace(res.RootAclPolicyFailureReason))
             {
-                var confirm = MessageBox.Show(
-                    LocalizationService.Tf("Confirm_RootAclBody", res.RootAclPolicyFailureReason),
-                    LocalizationService.T("Confirm_RootAclTitle"),
-                    MessageBoxButton.YesNo,
-                    MessageBoxImage.Warning);
-
-                if (confirm == MessageBoxResult.Yes)
-                {
-                    var repaired = await _engine.RepairSystemRootAclAndStartAsync(_settings);
-                    ShowNotice(repaired.Message, repaired.Success, repaired.RequiresReboot);
-                    if (repaired.Success)
-                    {
-                        OfferDiscordRestartIfNeededForBrazil();
-                    }
-                    return;
-                }
+                // Read-only guidance only — NEVER run takeown.exe or icacls.exe on C:\!
+                ShowNotice(
+                    $"{res.Message} (Windows folder permission policy notice: {res.RootAclPolicyFailureReason}. Install RyanPrivacy into C:\\Program Files\\RyanPrivacy\\ via the Setup installer.)",
+                    isSuccess: false,
+                    showRebootButton: res.RequiresReboot);
+                return Task.CompletedTask;
             }
 
             ShowNotice(res.Message, res.Success, res.RequiresReboot);
@@ -867,6 +1054,7 @@ namespace RyanDPI
             {
                 OfferDiscordRestartIfNeededForBrazil();
             }
+            return Task.CompletedTask;
         }
 
         private void OfferDiscordRestartIfNeededForBrazil()
@@ -1022,16 +1210,11 @@ namespace RyanDPI
 
         private void BtnRebootNow_Click(object sender, RoutedEventArgs e)
         {
-            var confirm = MessageBox.Show(
-                LocalizationService.T("Confirm_RebootBody"),
-                LocalizationService.T("Confirm_RebootTitle"),
-                MessageBoxButton.YesNo,
-                MessageBoxImage.Question);
-
-            if (confirm == MessageBoxResult.Yes)
-            {
-                CommandRunner.Run("shutdown.exe", "/r /t 0", 5000);
-            }
+            MessageBox.Show(
+                "Please restart Windows from the Start Menu when ready to complete driver initialization.",
+                "Restart Recommended",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
         }
 
         private async void BtnAutoFindRuStrategy_Click(object sender, RoutedEventArgs e)
@@ -1853,6 +2036,16 @@ namespace RyanDPI
             public string Summary { get; init; } = string.Empty;
             public string LatencyText { get; init; } = string.Empty;
             public Brush StatusBrush { get; init; } = Brushes.Gray;
+        }
+
+        private sealed class MonitorRowItem
+        {
+            public string Name { get; init; } = string.Empty;
+            public string CategoryTag { get; init; } = string.Empty;
+            public string Detail { get; init; } = string.Empty;
+            public string StateLabel { get; init; } = string.Empty;
+            public Brush StatusBrush { get; init; } = Brushes.Gray;
+            public Brush BadgeBgBrush { get; init; } = Brushes.Transparent;
         }
     }
 }

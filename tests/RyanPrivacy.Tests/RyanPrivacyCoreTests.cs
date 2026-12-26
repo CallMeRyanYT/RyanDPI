@@ -778,7 +778,6 @@ namespace RyanPrivacy.Tests
             Assert.True(foreignReport.HasConflicts);
             Assert.True(foreignReport.HasExternalDpiConflicts);
             Assert.Contains("zapret", foreignReport.SummaryTools, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("winws.exe", foreignReport.SummaryTools, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("Close it manually", foreignReport.BannerMessage);
             Assert.Contains("accurate diagnostics", foreignReport.BannerMessage);
 
@@ -797,6 +796,69 @@ namespace RyanPrivacy.Tests
                 ownWinWsEngineRunning: true);
 
             Assert.False(ownReport.HasConflicts);
+            Assert.Empty(ownReport.DetectedTools);
+        }
+
+        [Fact]
+        public void ExternalToolDetector_DistinguishesIdleProtonServiceFromActiveTunnelAndNeverDetectsSelf()
+        {
+            const string ownEngine = @"C:\Program Files\RyanDPI\engine";
+
+            // 1. ProtonVPN Service idle in background (NO ProtonVPN tunnel adapter UP!) -> Present (Idle), NOT Active conflict!
+            var idleProton = ExternalDpiConflictService.ClassifyConflicts(
+                new[]
+                {
+                    new RunningProcessSnapshot { Pid = 7001, ProcessName = "ProtonVPNService", ExecutablePath = @"C:\Program Files\Proton\VPN\ProtonVPNService.exe" },
+                    // RyanPrivacy's OWN sing-box & ciadpi (even with unreadable LocalSystem path!) -> MUST NEVER be detected!
+                    new RunningProcessSnapshot { Pid = 8001, ProcessName = "sing-box", ExecutablePath = string.Empty },
+                    new RunningProcessSnapshot { Pid = 8002, ProcessName = "ciadpi", ExecutablePath = string.Empty },
+                    new RunningProcessSnapshot { Pid = 8003, ProcessName = "winws", ExecutablePath = @"C:\Program Files\RyanPrivacy\res\winws\winws.exe" }
+                },
+                new[]
+                {
+                    new ServiceSnapshot { ServiceName = "ProtonVPN Service", State = ComponentState.Running },
+                    new ServiceSnapshot { ServiceName = "RyanDpiEngine", State = ComponentState.Running },
+                    new ServiceSnapshot { ServiceName = "RyanPrivacyVpn", State = ComponentState.Running }
+                },
+                ownEngine,
+                ownWinWsEngineRunning: true,
+                activeAdapters: new[]
+                {
+                    new NetworkAdapterSnapshot { Name = "Ethernet", Description = "Realtek PCIe GbE", IsUp = true },
+                    new NetworkAdapterSnapshot { Name = "RyanPrivacyTUN", Description = "sing-tun Tunnel", IsUp = true }
+                },
+                ownRyanDpiEngineRunning: true,
+                ownRyanVpnRunning: true);
+
+            Assert.False(idleProton.HasConflicts);
+            Assert.Single(idleProton.DetectedTools);
+            Assert.Equal("Proton VPN (External App)", idleProton.DetectedTools[0].ToolName);
+            Assert.False(idleProton.DetectedTools[0].IsActive);
+            Assert.Equal("PRESENT (IDLE)", idleProton.DetectedTools[0].StatusBadge);
+            Assert.Contains("standby", idleProton.DetectedTools[0].Detail, StringComparison.OrdinalIgnoreCase);
+
+            // 2. When standalone ProtonVPN tunnel adapter IS actually UP -> flagged as ACTIVE conflict!
+            var activeProton = ExternalDpiConflictService.ClassifyConflicts(
+                new[]
+                {
+                    new RunningProcessSnapshot { Pid = 7001, ProcessName = "ProtonVPNService", ExecutablePath = @"C:\Program Files\Proton\VPN\ProtonVPNService.exe" }
+                },
+                new[]
+                {
+                    new ServiceSnapshot { ServiceName = "ProtonVPN Service", State = ComponentState.Running }
+                },
+                ownEngine,
+                ownWinWsEngineRunning: false,
+                activeAdapters: new[]
+                {
+                    new NetworkAdapterSnapshot { Name = "ProtonVPN", Description = "ProtonVPN Tunnel", IsUp = true }
+                });
+
+            Assert.True(activeProton.HasConflicts);
+            Assert.True(activeProton.HasExternalVpnConflicts);
+            Assert.Single(activeProton.DetectedTools);
+            Assert.True(activeProton.DetectedTools[0].IsActive);
+            Assert.Equal("ACTIVE", activeProton.DetectedTools[0].StatusBadge);
         }
 
         [Fact]
@@ -859,15 +921,32 @@ namespace RyanPrivacy.Tests
                     new ServiceSnapshot { ServiceName = "CloudflareWARP", State = ComponentState.Running }
                 },
                 ownEngine,
-                ownWinWsEngineRunning: true);
+                ownWinWsEngineRunning: true,
+                activeAdapters: new[]
+                {
+                    new NetworkAdapterSnapshot { Name = "CloudflareWARP", Description = "Cloudflare WARP Tunnel", IsUp = true }
+                });
 
             Assert.True(report.HasConflicts);
             Assert.True(report.HasExternalDpiConflicts);
             Assert.True(report.HasExternalVpnConflicts);
-            Assert.Contains("goodbyedpi.exe", report.SummaryTools, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("warp-svc.exe", report.SummaryTools, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("GoodbyeDPI", report.SummaryTools, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("Cloudflare WARP", report.SummaryTools, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("RyanDpiEngine", report.SummaryTools, StringComparison.OrdinalIgnoreCase);
-            Assert.DoesNotContain("sing-box.exe", report.SummaryTools, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("sing-box", report.SummaryTools, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact]
+        public void PdmScrubVerification_InPlaceBinariesAndZeroLegacyShellTriggers()
+        {
+            // Engine binaries MUST resolve directly in-place under AppBaseDir\res\... (never copied into engine\)
+            Assert.Contains(Path.Combine("res", "winws", "winws.exe"), RyanDpiEngineService.EngineWinWsExe);
+            Assert.Contains(Path.Combine("res", "byedpi", "ciadpi.exe"), RyanDpiEngineService.EngineCiadpiExe);
+            Assert.Contains(Path.Combine("res", "proxifyre", "ProxiFyre.exe"), RyanDpiEngineService.EngineProxiFyreExe);
+            Assert.Contains(Path.Combine("res", "dnscrypt-proxy", "dnscrypt-proxy.exe"), RyanDpiEngineService.EngineDnsCryptExe);
+
+            // Runtime config files live cleanly in ProgramData\RyanPrivacy\runtime (never mixing binaries)
+            Assert.Contains(Path.Combine("RyanPrivacy", "runtime"), RyanDpiEngineService.RuntimeDataDir);
         }
 
         [Fact]

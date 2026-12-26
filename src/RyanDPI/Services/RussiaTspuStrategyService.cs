@@ -407,15 +407,17 @@ namespace RyanDPI.Services
                 ciadpiExe = RyanDpiEngineService.EngineCiadpiExe;
             }
 
-            // Pause active RyanDPI services during the scan so our candidate strategies are tested cleanly in isolation
+            // Pause active RyanDPI services (and any in-session WinWS) during the scan so candidate strategies test cleanly
+            bool inSessionWinWsWasRunning = RyanDpiEngineService.IsInSessionWinWsRunning;
             bool engineWasRunning = ServiceControlHelper.QueryServiceState(RyanDpiEngineService.EngineServiceName) == ComponentState.Running;
             bool routerWasRunning = ServiceControlHelper.QueryServiceState(RyanDpiEngineService.RouterServiceName) == ComponentState.Running;
 
-            if (engineWasRunning || routerWasRunning)
+            if (inSessionWinWsWasRunning || engineWasRunning || routerWasRunning)
             {
-                progress?.Report("Pausing active RyanDPI services briefly for clean RU strategy testing...");
+                progress?.Report("Pausing active RyanDPI engine briefly for clean RU strategy testing...");
                 await Task.Run(() =>
                 {
+                    if (inSessionWinWsWasRunning) RyanDpiEngineService.StopInSessionWinWs(releaseWinDivert: true);
                     if (routerWasRunning) ServiceControlHelper.StopService(RyanDpiEngineService.RouterServiceName);
                     if (engineWasRunning) ServiceControlHelper.StopService(RyanDpiEngineService.EngineServiceName);
                 }, ct);
@@ -466,6 +468,10 @@ namespace RyanDPI.Services
                 settings.ActiveRussiaStrategyId = winner.Strategy.Id;
                 settings.Save();
                 LogService.Info($"[RU Scanner] Auto-selected fastest working RU strategy: {winner.Strategy.Name} ({winner.SummaryLine})");
+            }
+            else if (inSessionWinWsWasRunning)
+            {
+                await Task.Run(() => RyanDpiEngineService.StartInSessionWinWs(settings));
             }
             else if (engineWasRunning)
             {
