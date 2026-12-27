@@ -16,9 +16,15 @@
     <AssemblyCompany>RyanPrivacy</AssemblyCompany>
     <RyanPrivacyVersion Condition="Exists('$(MSBuildProjectDirectory)\..\..\VERSION')">$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)\..\..\VERSION').Trim())</RyanPrivacyVersion>
     <RyanPrivacyVersion Condition="'$(RyanPrivacyVersion)' == ''">4.0.0</RyanPrivacyVersion>
-    <Version>$(RyanPrivacyVersion)</Version>
-    <AssemblyVersion>$(RyanPrivacyVersion).0</AssemblyVersion>
-    <FileVersion>$(RyanPrivacyVersion).0</FileVersion>
+    <!-- Supports both feature versions (4.4.6 -> 4.4.6.0) and letter hotfixes (4.4.5a -> 4.4.5.1, 4.4.5b -> 4.4.5.2) -->
+    <RyanPrivacyBaseVersion>$([System.Text.RegularExpressions.Regex]::Match('$(RyanPrivacyVersion)', '^\d+\.\d+\.\d+').Value)</RyanPrivacyBaseVersion>
+    <RyanPrivacyBaseVersion Condition="'$(RyanPrivacyBaseVersion)' == ''">4.0.0</RyanPrivacyBaseVersion>
+    <RyanPrivacyHotfixLetter>$([System.Text.RegularExpressions.Regex]::Match('$(RyanPrivacyVersion)', '^\d+\.\d+\.\d+([a-zA-Z])$').Groups[1].Value.ToLowerInvariant())</RyanPrivacyHotfixLetter>
+    <RyanPrivacyRevision Condition="'$(RyanPrivacyHotfixLetter)' == ''">0</RyanPrivacyRevision>
+    <RyanPrivacyRevision Condition="'$(RyanPrivacyHotfixLetter)' != ''">$([MSBuild]::Add($([System.String]::Copy('abcdefghijklmnopqrstuvwxyz').IndexOf('$(RyanPrivacyHotfixLetter)')), 1))</RyanPrivacyRevision>
+    <Version>$(RyanPrivacyBaseVersion).$(RyanPrivacyRevision)</Version>
+    <AssemblyVersion>$(RyanPrivacyBaseVersion).$(RyanPrivacyRevision)</AssemblyVersion>
+    <FileVersion>$(RyanPrivacyBaseVersion).$(RyanPrivacyRevision)</FileVersion>
     <InformationalVersion>$(RyanPrivacyVersion)</InformationalVersion>
     <StartupObject>RyanDPI.Program</StartupObject>
     <EnableDefaultApplicationDefinition>false</EnableDefaultApplicationDefinition>

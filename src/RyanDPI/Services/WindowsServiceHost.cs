@@ -92,6 +92,8 @@ namespace RyanDPI.Services
         private static UsqueSocks5Bridge? _bridge;
         private static PsiphonTcpForwarder? _h2Forwarder;
         private static readonly ManualResetEventSlim PsiphonConnectedEvent = new(false);
+        private static volatile bool _psiphonRotateRequested = false;
+        private static volatile bool _usqueMasqueConnected = false;
         private static long _lastNetChangeTick = 0;
         private static volatile bool _networkRebindRequested = false;
         private static string _vpnServiceDataDir = string.Empty;
@@ -644,7 +646,15 @@ namespace RyanDPI.Services
             {
                 try
                 {
-                    _bridge = new UsqueSocks5Bridge(_usquePort, _internalUsquePort, WriteUsqueLog);
+                    // In Brazil US MASQUE chain mode, pass Psiphon SOCKS5 (_psiphonSocksPort) as instant TCP fallback
+                    // while usque finishes its HTTP/2 MASQUE handshake so Discord never sees Connection Refused!
+                    _bridge = new UsqueSocks5Bridge(
+                        _usquePort,
+                        _internalUsquePort,
+                        WriteUsqueLog,
+                        fallbackTcpPort: useUsMasqueChain ? _psiphonSocksPort : 0,
+                        isPrimaryHealthy: useUsMasqueChain ? () => _usqueMasqueConnected : null,
+                        isFallbackReady: useUsMasqueChain ? () => PsiphonConnectedEvent.IsSet : null);
                     _bridge.Start();
                 }
                 catch (Exception ex)
@@ -872,12 +882,24 @@ namespace RyanDPI.Services
                     {
                         var startTick = Environment.TickCount64;
                         bool timedOut = false;
+                        bool rotatedForMasque = false;
                         bool restartedForNet = false;
                         _networkRebindRequested = false;
+                        _psiphonRotateRequested = false;
 
                         while (!StopEvent.IsSet && !proc.HasExited)
                         {
                             StopEvent.Wait(500);
+
+                            if (_psiphonRotateRequested)
+                            {
+                                _psiphonRotateRequested = false;
+                                rotatedForMasque = true;
+                                WriteUsqueLog($"WARP MASQUE could not connect via Psiphon {region} node — rotating to next non-Brazil region...");
+                                KillUsqueChainProcess();
+                                KillChildProcess();
+                                break;
+                            }
 
                             if (_networkRebindRequested &&
                                 Environment.TickCount64 - Volatile.Read(ref _lastNetChangeTick) >= 2000 &&
@@ -908,7 +930,7 @@ namespace RyanDPI.Services
                             {
                                 consecutiveFailures = 0;
                             }
-                            else if (timedOut || Volatile.Read(ref connectedFlag) == 0)
+                            else if (rotatedForMasque || timedOut || Volatile.Read(ref connectedFlag) == 0)
                             {
                                 consecutiveFailures++;
                                 regionIndex++;
@@ -945,12 +967,14 @@ namespace RyanDPI.Services
         {
             var workDir = _psiphonDataDir;
             var usqueCfgPath = Path.Combine(workDir, "usque-us.json");
+            int consecutiveMasqueFailures = 0;
 
             while (!StopEvent.IsSet)
             {
+                _usqueMasqueConnected = false;
                 try
                 {
-                    // Wait until Psiphon US establishes its tunnel before launching usque --http2
+                    // Wait until Psiphon establishes its non-Brazil tunnel before launching usque --http2
                     while (!StopEvent.IsSet && !PsiphonConnectedEvent.IsSet)
                     {
                         StopEvent.Wait(300);
@@ -972,7 +996,7 @@ namespace RyanDPI.Services
 
                     PatchUsqueConfigForLocalH2(usqueCfgPath);
 
-                    WriteUsqueLog($"[usque-us] Launching WARP MASQUE HTTP/2 through Psiphon US (127.0.0.1:{_psiphonH2ForwardPort} -> Cloudflare US, SOCKS5=127.0.0.1:{_internalUsquePort})...");
+                    WriteUsqueLog($"[usque-us] Launching WARP MASQUE HTTP/2 through Psiphon (127.0.0.1:{_psiphonH2ForwardPort} -> Cloudflare US, SOCKS5=127.0.0.1:{_internalUsquePort})...");
                     var psi = new ProcessStartInfo
                     {
                         FileName = _psiphonUsqueExePath,
@@ -982,25 +1006,82 @@ namespace RyanDPI.Services
                         RedirectStandardError = true,
                         CreateNoWindow = true
                     };
-                    foreach (var a in new[] { "socks", "-c", usqueCfgPath, "-b", "127.0.0.1", "-p", _internalUsquePort.ToString(), "-P", _psiphonH2ForwardPort.ToString(), "--http2", "--insecure", "--always-reconnect", "-k", "10s", "--udp-timeout", "180s" })
+                    foreach (var a in new[] { "socks", "-c", usqueCfgPath, "-b", "127.0.0.1", "-p", _internalUsquePort.ToString(), "-P", _psiphonH2ForwardPort.ToString(), "-d", "1.1.1.1", "-d", "8.8.8.8", "--http2", "--insecure", "--always-reconnect", "-k", "10s", "--udp-timeout", "180s" })
                         psi.ArgumentList.Add(a);
 
+                    int masqueConnectedFlag = 0;
+                    int connectErrorBurst = 0;
                     Process? proc;
                     lock (UsqueChainLock)
                     {
                         if (StopEvent.IsSet) break;
                         proc = new Process { StartInfo = psi };
-                        proc.OutputDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) WriteUsqueLog($"[usque-us] {e.Data}"); };
-                        proc.ErrorDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) WriteUsqueLog($"[usque-us] {e.Data}"); };
+                        void HandleUsqueLine(string? line)
+                        {
+                            if (string.IsNullOrWhiteSpace(line)) return;
+                            WriteUsqueLog($"[usque-us] {line}");
+                            if (line.Contains("Connected to MASQUE", StringComparison.OrdinalIgnoreCase))
+                            {
+                                Interlocked.Exchange(ref masqueConnectedFlag, 1);
+                                Interlocked.Exchange(ref connectErrorBurst, 0);
+                                _usqueMasqueConnected = true;
+                            }
+                            else if (line.Contains("Failed to connect tunnel", StringComparison.OrdinalIgnoreCase) ||
+                                     line.Contains("connection closed", StringComparison.OrdinalIgnoreCase))
+                            {
+                                int burst = Interlocked.Increment(ref connectErrorBurst);
+                                if (burst >= 3) _usqueMasqueConnected = false;
+                            }
+                        }
+                        proc.OutputDataReceived += (_, e) => HandleUsqueLine(e.Data);
+                        proc.ErrorDataReceived += (_, e) => HandleUsqueLine(e.Data);
                         proc.Start();
                         proc.BeginOutputReadLine();
                         proc.BeginErrorReadLine();
                         _usqueChainProcess = proc;
                     }
 
+                    var startTick = Environment.TickCount64;
+                    bool timedOutOrStuck = false;
                     while (!StopEvent.IsSet && proc != null && !proc.HasExited)
                     {
                         StopEvent.Wait(500);
+                        if (!PsiphonConnectedEvent.IsSet)
+                        {
+                            // Psiphon restarted/rotated — stop usque so we wait cleanly for the new tunnel
+                            break;
+                        }
+
+                        // If Cloudflare MASQUE doesn't connect over this Psiphon exit within 14s (or hits 6+ consecutive
+                        // reconnect errors after an earlier connect), rotate Psiphon to a healthier non-Brazil node!
+                        bool initialTimeout = Volatile.Read(ref masqueConnectedFlag) == 0 &&
+                                              (Environment.TickCount64 - startTick) >= 14000;
+                        bool sustainedLoss = Volatile.Read(ref connectErrorBurst) >= 6;
+                        if (initialTimeout || sustainedLoss)
+                        {
+                            timedOutOrStuck = true;
+                            WriteUsqueLog("[usque-us] MASQUE tunnel did not connect via current Psiphon node — triggering non-Brazil region rotation...");
+                            _psiphonRotateRequested = true;
+                            KillUsqueChainProcess();
+                            break;
+                        }
+                    }
+
+                    if (!StopEvent.IsSet)
+                    {
+                        if (Volatile.Read(ref masqueConnectedFlag) == 1 && !timedOutOrStuck)
+                        {
+                            consecutiveMasqueFailures = 0;
+                        }
+                        else if (timedOutOrStuck)
+                        {
+                            consecutiveMasqueFailures++;
+                            if (consecutiveMasqueFailures >= 3 && consecutiveMasqueFailures % 3 == 0)
+                            {
+                                WriteUsqueLog("[usque-us] Refreshing Cloudflare WARP MASQUE device registration after 3 failed chains...");
+                                RunUsqueRegistrationCustom(_psiphonUsqueExePath, usqueCfgPath, workDir);
+                            }
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -1009,6 +1090,7 @@ namespace RyanDPI.Services
                 }
                 finally
                 {
+                    _usqueMasqueConnected = false;
                     KillUsqueChainProcess();
                 }
 
@@ -1429,14 +1511,26 @@ namespace RyanDPI.Services
         private readonly int _listenPort;
         private readonly int _upstreamPort;
         private readonly Action<string>? _log;
+        private readonly int _fallbackTcpPort;
+        private readonly Func<bool>? _isPrimaryHealthy;
+        private readonly Func<bool>? _isFallbackReady;
         private TcpListener? _listener;
         private CancellationTokenSource? _cts;
 
-        public UsqueSocks5Bridge(int listenPort, int upstreamPort, Action<string>? log = null)
+        public UsqueSocks5Bridge(
+            int listenPort,
+            int upstreamPort,
+            Action<string>? log = null,
+            int fallbackTcpPort = 0,
+            Func<bool>? isPrimaryHealthy = null,
+            Func<bool>? isFallbackReady = null)
         {
             _listenPort = listenPort;
             _upstreamPort = upstreamPort;
             _log = log;
+            _fallbackTcpPort = fallbackTcpPort;
+            _isPrimaryHealthy = isPrimaryHealthy;
+            _isFallbackReady = isFallbackReady;
         }
 
         public void Start()
@@ -1571,20 +1665,38 @@ namespace RyanDPI.Services
         private async Task HandleTcpConnectAsync(
             NetworkStream clientStream, byte[] reqHead, byte[] addrPart, byte[] portPart, CancellationToken ct)
         {
-            using var upstream = new TcpClient { NoDelay = true };
-            try
+            bool preferFallbackFirst = _fallbackTcpPort > 0 &&
+                                       _isPrimaryHealthy != null && !_isPrimaryHealthy() &&
+                                       (_isFallbackReady == null || _isFallbackReady());
+            int firstPort = preferFallbackFirst ? _fallbackTcpPort : _upstreamPort;
+            int secondPort = preferFallbackFirst
+                ? _upstreamPort
+                : (_fallbackTcpPort > 0 && (_isFallbackReady == null || _isFallbackReady()) ? _fallbackTcpPort : 0);
+
+            TcpClient? upstream = null;
+            foreach (var candidatePort in secondPort > 0 ? new[] { firstPort, secondPort } : new[] { firstPort })
             {
-                using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                connectCts.CancelAfter(8000);
-                await upstream.ConnectAsync(IPAddress.Loopback, _upstreamPort, connectCts.Token);
+                var attempt = new TcpClient { NoDelay = true };
+                try
+                {
+                    using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    connectCts.CancelAfter(5000);
+                    await attempt.ConnectAsync(IPAddress.Loopback, candidatePort, connectCts.Token);
+                    upstream = attempt;
+                    break;
+                }
+                catch
+                {
+                    try { attempt.Dispose(); } catch { }
+                }
             }
-            catch
+            if (upstream == null)
             {
                 await SendErrorReplyAsync(clientStream, 0x05, ct); // Connection refused
                 return;
             }
-
-            var upstreamStream = upstream.GetStream();
+            using var connectedUpstream = upstream;
+            var upstreamStream = connectedUpstream.GetStream();
 
             // Authenticate with internal usque (NO AUTH)
             await upstreamStream.WriteAsync(new byte[] { 0x05, 0x01, 0x00 }, ct);

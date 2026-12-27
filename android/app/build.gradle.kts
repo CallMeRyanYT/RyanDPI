@@ -30,10 +30,14 @@ val hasReleaseSigning = !releaseStoreFilePath.isNullOrBlank() &&
 
 val versionFile = rootProject.file("../VERSION")
 val appVersionName = if (versionFile.exists()) versionFile.readText().trim() else "4.0.0"
-val appVersionParts = appVersionName.split('-', '+')[0].split('.').mapNotNull { it.toIntOrNull() }
-val computedVersionCode = (appVersionParts.getOrElse(0) { 4 } * 10000) +
-    (appVersionParts.getOrElse(1) { 0 } * 100) +
-    appVersionParts.getOrElse(2) { 0 }
+val verMatch = Regex("""^(\d+)\.(\d+)\.(\d+)([a-zA-Z])?""").find(appVersionName)
+val verMajor = verMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 4
+val verMinor = verMatch?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
+val verPatch = verMatch?.groupValues?.getOrNull(3)?.toIntOrNull() ?: 0
+val verLetter = verMatch?.groupValues?.getOrNull(4)?.lowercase()?.firstOrNull()
+val verLetterOffset = if (verLetter != null && verLetter in 'a'..'z') (verLetter - 'a') + 1 else 0
+// Monotonic versionCode supporting both feature bumps (4.4.6 -> 4040600) and letter hotfixes (4.4.5a -> 4040501 > 40405)
+val computedVersionCode = (verMajor * 1_000_000) + (verMinor * 10_000) + (verPatch * 100) + verLetterOffset
 
 android {
     namespace = "com.ryandpi.android"

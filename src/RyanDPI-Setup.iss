@@ -3,7 +3,7 @@
 
 #define MyAppName "RyanPrivacy"
 #ifndef MyAppVersion
-  #define MyAppVersion "4.4.5"
+  #define MyAppVersion "4.4.5a"
 #endif
 #define MyAppPublisher "RyanPrivacy"
 #define MyAppURL "https://github.com/CallMeRyanYT/RyanPrivacy"

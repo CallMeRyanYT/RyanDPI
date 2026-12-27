@@ -25,12 +25,20 @@ data class ParsedSemVer(
     val major: Int,
     val minor: Int,
     val patch: Int,
-    val preRelease: String? = null
+    val preRelease: String? = null,
+    val hotfixLetter: Char? = null
 ) : Comparable<ParsedSemVer> {
+    val hotfixRank: Int
+        get() {
+            val c = hotfixLetter?.lowercaseChar() ?: return 0
+            return if (c in 'a'..'z') (c - 'a') + 1 else 0
+        }
+
     override fun compareTo(other: ParsedSemVer): Int {
         if (major != other.major) return major.compareTo(other.major)
         if (minor != other.minor) return minor.compareTo(other.minor)
         if (patch != other.patch) return patch.compareTo(other.patch)
+        if (hotfixRank != other.hotfixRank) return hotfixRank.compareTo(other.hotfixRank)
 
         val thisPre = !preRelease.isNullOrEmpty()
         val otherPre = !other.preRelease.isNullOrEmpty()
@@ -57,8 +65,11 @@ data class ParsedSemVer(
         return aParts.size.compareTo(bParts.size)
     }
 
-    override fun toString(): String =
-        if (preRelease.isNullOrEmpty()) "$major.$minor.$patch" else "$major.$minor.$patch-$preRelease"
+    override fun toString(): String {
+        val letter = hotfixLetter?.lowercaseChar()?.toString().orEmpty()
+        val base = "$major.$minor.$patch$letter"
+        return if (preRelease.isNullOrEmpty()) base else "$base-$preRelease"
+    }
 }
 
 data class AndroidUpdateInfo(
@@ -84,9 +95,9 @@ object UpdateChecker {
     private const val PREFS_UPDATE = "ryanprivacy_updater"
     private const val KEY_DISMISSED_VERSION = "dismissed_update_version"
 
-    // Match SemVer x.y.z (plus real pre-release tags like -beta.1/-rc.1) without swallowing platform suffixes like -android or -arm64!
+    // Match SemVer x.y.z + optional letter hotfix (e.g. 4.4.5a) + optional pre-release without swallowing -android/-arm64!
     private val ASSET_VERSION_REGEX = Regex(
-        """(?:^|[-_vV])(\d+\.\d+\.\d+(?:-(?:alpha|beta|rc|pre|dev|preview)[0-9A-Za-z.-]*)?)(?=\.apk$|[-_.])""",
+        """(?:^|[-_vV])(\d+\.\d+\.\d+[a-zA-Z]?(?:-(?:alpha|beta|rc|pre|dev|preview)[0-9A-Za-z.-]*)?)(?=\.apk$|[-_.])""",
         RegexOption.IGNORE_CASE
     )
 
@@ -506,13 +517,31 @@ object UpdateChecker {
 
         val parts = s.split('.')
         if (parts.isEmpty() || parts.size > 4) return null
-        val nums = parts.map { it.toIntOrNull() ?: return null }
-        if (nums.any { it < 0 }) return null
 
-        val major = nums[0]
-        val minor = nums.getOrElse(1) { 0 }
-        val patch = nums.getOrElse(2) { 0 }
-        return ParsedSemVer(major, minor, patch, preRelease)
+        val major = parts[0].toIntOrNull() ?: return null
+        val minor = if (parts.size >= 2) (parts[1].toIntOrNull() ?: return null) else 0
+        var patch = 0
+        var hotfixLetter: Char? = null
+
+        if (parts.size >= 3) {
+            var p3 = parts[2]
+            if (p3.length >= 2 && p3.last().lowercaseChar() in 'a'..'z') {
+                hotfixLetter = p3.last().lowercaseChar()
+                p3 = p3.dropLast(1)
+            }
+            patch = p3.toIntOrNull() ?: return null
+        }
+
+        if (parts.size == 4) {
+            val rev = parts[3].toIntOrNull() ?: return null
+            if (rev < 0) return null
+            if (hotfixLetter == null && rev in 1..26) {
+                hotfixLetter = 'a' + (rev - 1)
+            }
+        }
+
+        if (major < 0 || minor < 0 || patch < 0) return null
+        return ParsedSemVer(major, minor, patch, preRelease, hotfixLetter)
     }
 
     fun extractVersionFromAssetName(assetName: String?): ParsedSemVer? {

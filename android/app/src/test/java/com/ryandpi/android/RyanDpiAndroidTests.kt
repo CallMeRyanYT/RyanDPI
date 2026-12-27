@@ -446,6 +446,35 @@ class RyanDpiAndroidTests {
         assertTrue(unifiedSame.success)
         assertFalse("Installed 4.4.0 must NEVER re-prompt on v4.4.0!", unifiedSame.updateAvailable)
 
+        // Letter hotfix versioning (4.4.5 < 4.4.5a < 4.4.5b < 4.4.6)
+        assertTrue("4.4.5a > 4.4.5", UpdateChecker.isRemoteNewer("v4.4.5a", "4.4.5"))
+        assertTrue("4.4.5b > 4.4.5a", UpdateChecker.isRemoteNewer("v4.4.5b", "4.4.5a"))
+        assertTrue("4.4.6 > 4.4.5z", UpdateChecker.isRemoteNewer("v4.4.6", "4.4.5z"))
+        assertFalse("4.4.5a must NOT loop on 4.4.5a", UpdateChecker.isRemoteNewer("v4.4.5a", "4.4.5a"))
+        assertFalse("4.4.5 must NOT downgrade 4.4.5a", UpdateChecker.isRemoteNewer("v4.4.5", "4.4.5a"))
+        val hotfixJson = """
+        {
+          "tag_name": "v4.4.5a",
+          "name": "RyanPrivacy v4.4.5a",
+          "draft": false,
+          "prerelease": false,
+          "assets": [
+            {
+              "name": "RyanPrivacy-v4.4.5a-android.apk",
+              "size": 34000000,
+              "browser_download_url": "https://github.com/CallMeRyanYT/RyanPrivacy/releases/download/v4.4.5a/RyanPrivacy-v4.4.5a-android.apk"
+            }
+          ]
+        }
+        """.trimIndent()
+        val hotfixUp = UpdateChecker.parseReleaseJson(hotfixJson, "4.4.5")
+        assertTrue(hotfixUp.success)
+        assertTrue(hotfixUp.updateAvailable)
+        assertEquals("4.4.5a", hotfixUp.latestVersion)
+        val hotfixNoLoop = UpdateChecker.parseReleaseJson(hotfixJson, "4.4.5a")
+        assertTrue(hotfixNoLoop.success)
+        assertFalse(hotfixNoLoop.updateAvailable)
+
         // Desktop-only release with zero APK assets -> graceful no-update (never an error loop!)
         val noApkJson = """{"tag_name":"v4.3.0","draft":false,"prerelease":false,"assets":[{"name":"RyanPrivacy-Setup-Windows-4.3.0.exe","browser_download_url":"https://github.com/CallMeRyanYT/RyanDPI/releases/download/v4.3.0/RyanPrivacy-Setup-Windows-4.3.0.exe"}]}"""
         val noApkRes = UpdateChecker.parseReleaseJson(noApkJson, "4.1.1")

@@ -23,6 +23,10 @@ namespace RyanDPI.Services
         public Version CurrentVersion { get; init; } = new(2, 1, 0);
         public Version? LatestVersion { get; init; }
         public string LatestVersionTag { get; init; } = string.Empty;
+        public string CurrentVersionDisplay => SemVer.FromSystemVersion(CurrentVersion).ToString();
+        public string LatestVersionDisplay => LatestVersion != null
+            ? SemVer.FromSystemVersion(LatestVersion).ToString()
+            : LatestVersionTag.TrimStart('v', 'V');
         public string ReleaseName { get; init; } = string.Empty;
         public string ReleasePageUrl { get; init; } = string.Empty;
         public string AssetName { get; init; } = string.Empty;
@@ -60,20 +64,12 @@ namespace RyanDPI.Services
 
         public static Version GetCurrentVersion()
         {
-            var raw = Assembly.GetExecutingAssembly().GetName().Version ?? new Version(2, 1, 0);
-            return NormalizeVersion(raw);
+            return GetCurrentSemVer().ToSystemVersion();
         }
 
         public static string GetCurrentVersionString()
         {
-            var infoVer = Assembly.GetExecutingAssembly()
-                .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
-            if (SemVer.TryParse(infoVer, out var parsed))
-            {
-                return parsed.ToString();
-            }
-            var v = GetCurrentVersion();
-            return $"{v.Major}.{v.Minor}.{v.Build}";
+            return GetCurrentSemVer().ToString();
         }
 
         public static SemVer GetCurrentSemVer()
@@ -84,16 +80,17 @@ namespace RyanDPI.Services
             {
                 return parsed;
             }
-            var v = GetCurrentVersion();
-            return new SemVer(v.Major, v.Minor, v.Build);
+            var raw = Assembly.GetExecutingAssembly().GetName().Version ?? new Version(2, 1, 0);
+            return SemVer.FromSystemVersion(raw);
         }
 
         public static Version NormalizeVersion(Version v)
         {
-            return new Version(
-                Math.Max(0, v.Major),
-                Math.Max(0, v.Minor),
-                Math.Max(0, v.Build));
+            int maj = Math.Max(0, v.Major);
+            int min = Math.Max(0, v.Minor);
+            int bld = Math.Max(0, v.Build);
+            int rev = Math.Max(0, v.Revision);
+            return rev > 0 ? new Version(maj, min, bld, rev) : new Version(maj, min, bld);
         }
 
         public static Version? ParseReleaseVersion(string? tagName)
@@ -344,7 +341,7 @@ namespace RyanDPI.Services
 
             var normCurrent = NormalizeVersion(currentVersion);
             UpdateCheckResult? bestUpdate = null;
-            SemVer bestSemVer = new(normCurrent.Major, normCurrent.Minor, normCurrent.Build);
+            SemVer bestSemVer = SemVer.FromSystemVersion(normCurrent);
             UpdateCheckResult? latestValidNoUpdate = null;
 
             foreach (var dto in releases)
@@ -356,7 +353,7 @@ namespace RyanDPI.Services
                 var parsed = ParseReleaseJson(singleJson, currentVersion, mode, dismissedVersion);
                 if (parsed.Success && parsed.UpdateAvailable && parsed.LatestVersion != null)
                 {
-                    var sv = new SemVer(parsed.LatestVersion.Major, parsed.LatestVersion.Minor, parsed.LatestVersion.Build);
+                    var sv = SemVer.FromSystemVersion(parsed.LatestVersion);
                     if (bestUpdate == null || sv > bestSemVer)
                     {
                         bestUpdate = parsed;
@@ -396,7 +393,7 @@ namespace RyanDPI.Services
                 if (string.IsNullOrWhiteSpace(tag) || !SemVer.TryParse(tag, out var latestSv)) return null;
 
                 var normCurrent = NormalizeVersion(currentVersion);
-                var currentSv = new SemVer(normCurrent.Major, normCurrent.Minor, normCurrent.Build);
+                var currentSv = SemVer.FromSystemVersion(normCurrent);
                 if (latestSv <= currentSv)
                 {
                     return new UpdateCheckResult
@@ -534,7 +531,7 @@ namespace RyanDPI.Services
             }
 
             var normCurrent = NormalizeVersion(currentVersion);
-            var currentSemVer = new SemVer(normCurrent.Major, normCurrent.Minor, normCurrent.Build);
+            var currentSemVer = SemVer.FromSystemVersion(normCurrent);
             var latestVersion = latestSemVer.ToSystemVersion();
 
             // Strict SemVer > check (NEVER !=)
@@ -692,7 +689,7 @@ namespace RyanDPI.Services
                 // Best-effort cleanup of stale older download runs (silently skip any still-running/AV-locked file!)
                 CleanupOldUpdateStagingDirs(updateRootDir);
 
-                var safeVer = (update.LatestVersion?.ToString() ?? "latest").Replace("..", "").Trim();
+                var safeVer = (update.LatestVersionDisplay is { Length: > 0 } dv ? dv : "latest").Replace("..", "").Trim();
                 var updateDir = BuildUniqueUpdateStagingDir(updateRootDir, safeVer);
                 Directory.CreateDirectory(updateDir);
 
@@ -709,7 +706,7 @@ namespace RyanDPI.Services
 
                 progress?.Report(new UpdateProgress
                 {
-                    Title = LocalizationService.Tf("Update_UpdatingTitle", update.LatestVersion!),
+                    Title = LocalizationService.Tf("Update_UpdatingTitle", update.LatestVersionDisplay),
                     StepLabel = LocalizationService.T("Update_DownloadingStep"),
                     Detail = LocalizationService.Tf("Update_DownloadingFile", safeName),
                     Percent = 5
@@ -754,7 +751,7 @@ namespace RyanDPI.Services
                             var mbTotal = totalBytes > 0 ? $" / {totalBytes / (1024.0 * 1024.0):F1} MB" : "";
                             progress?.Report(new UpdateProgress
                             {
-                                Title = LocalizationService.Tf("Update_UpdatingTitle", update.LatestVersion!),
+                                Title = LocalizationService.Tf("Update_UpdatingTitle", update.LatestVersionDisplay),
                                 StepLabel = totalBytes > 0 ? $"{(int)(receivedBytes * 100 / totalBytes)}%" : LocalizationService.T("Update_DownloadingStep"),
                                 Detail = LocalizationService.Tf("Update_DownloadingPct", safeName, mbDown, mbTotal),
                                 Percent = pct
@@ -765,7 +762,7 @@ namespace RyanDPI.Services
 
                 progress?.Report(new UpdateProgress
                 {
-                    Title = LocalizationService.Tf("Update_UpdatingTitle", update.LatestVersion!),
+                    Title = LocalizationService.Tf("Update_UpdatingTitle", update.LatestVersionDisplay),
                     StepLabel = LocalizationService.T("Update_VerifyingStep"),
                     Detail = LocalizationService.T("Update_VerifyingDetail"),
                     Percent = 94
@@ -825,7 +822,7 @@ namespace RyanDPI.Services
 
                 progress?.Report(new UpdateProgress
                 {
-                    Title = LocalizationService.Tf("Update_InstallingTitle", update.LatestVersion!),
+                    Title = LocalizationService.Tf("Update_InstallingTitle", update.LatestVersionDisplay),
                     StepLabel = LocalizationService.T("Update_RestartingStep"),
                     Detail = LocalizationService.T("Update_RestartingDetail"),
                     Percent = 100
@@ -884,7 +881,7 @@ namespace RyanDPI.Services
             try
             {
                 var targetDir = NormalizeDirPath(AppDomain.CurrentDomain.BaseDirectory);
-                var newVersionStr = update.LatestVersion?.ToString() ?? update.LatestVersionTag.TrimStart('v', 'V');
+                var newVersionStr = update.LatestVersionDisplay;
 
                 // Release single-instance mutex BEFORE launching updater so Inno Setup AppMutex never blocks
                 App.ReleaseSingleInstanceMutex();

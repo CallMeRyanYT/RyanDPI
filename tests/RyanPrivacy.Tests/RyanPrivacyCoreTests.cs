@@ -24,9 +24,53 @@ namespace RyanPrivacy.Tests
         [InlineData("1.2.0-beta.2", "1.2.0-beta.1", true)]
         [InlineData("1.2.0-alpha.1", "1.2.0-beta.1", false)]
         [InlineData("2.0.0-rc.1", "1.9.9", true)]
+        [InlineData("4.4.5a", "4.4.5", true)]
+        [InlineData("v4.4.5a", "4.4.5", true)]
+        [InlineData("4.4.5b", "4.4.5a", true)]
+        [InlineData("4.4.6", "4.4.5z", true)]
+        [InlineData("4.4.5a", "4.4.5a", false)]
+        [InlineData("4.4.5", "4.4.5a", false)]
         public void SemVerComparison_HandlesAllEdgeCases(string remote, string installed, bool expectedNewer)
         {
             Assert.Equal(expectedNewer, SemVer.IsRemoteNewer(remote, installed));
+        }
+
+        [Fact]
+        public void AutoUpdater_LetterHotfixVersioning_UpdatesCleanlyWithoutLooping()
+        {
+            const string json = """
+            {
+              "tag_name": "v4.4.5a",
+              "name": "RyanPrivacy v4.4.5a",
+              "draft": false,
+              "prerelease": false,
+              "assets": [
+                {
+                  "name": "RyanPrivacy-Setup-Windows-4.4.5a.exe",
+                  "size": 126000000,
+                  "browser_download_url": "https://github.com/CallMeRyanYT/RyanPrivacy/releases/download/v4.4.5a/RyanPrivacy-Setup-Windows-4.4.5a.exe"
+                }
+              ]
+            }
+            """;
+
+            // 4.4.5 -> 4.4.5a MUST prompt with clean display string "4.4.5a"
+            var upgrade = AutoUpdateService.ParseReleaseJson(json, new Version(4, 4, 5), UpdateInstallMode.Installer);
+            Assert.True(upgrade.Success);
+            Assert.True(upgrade.UpdateAvailable);
+            Assert.Equal("4.4.5a", upgrade.LatestVersionDisplay);
+            Assert.Equal(new Version(4, 4, 5, 1), upgrade.LatestVersion);
+
+            // Already on 4.4.5a (PE Version 4.4.5.1) -> MUST NOT loop!
+            var same = AutoUpdateService.ParseReleaseJson(json, new Version(4, 4, 5, 1), UpdateInstallMode.Installer);
+            Assert.True(same.Success);
+            Assert.False(same.UpdateAvailable);
+            Assert.Equal("4.4.5a", same.CurrentVersionDisplay);
+
+            // Asset version extractor preserves trailing letter
+            var assetVer = SemVer.ExtractVersionFromAssetName("RyanPrivacy-Setup-Windows-4.4.5b.exe");
+            Assert.True(assetVer.HasValue);
+            Assert.Equal("4.4.5b", assetVer!.Value.ToString());
         }
 
         [Fact]
@@ -884,7 +928,8 @@ namespace RyanPrivacy.Tests
             Assert.True(ruSettings.UsesKernelWinWsEngine);
             Assert.True(ruSettings.PreserveExistingSecureDns);
 
-            // Verify WinWS arguments: Screen Share Safe Mode (--dpi-desync-cutoff=n2) + Harmony Mode (UDP 51820 & colliding port 50050 excluded!)
+            // Verify WinWS arguments: full Russia Discord RTC (TCP 2053/2083/2087/2096/8443 + UDP 19294-19344,50000-65535),
+            // real --dpi-desync-fake-discord & --dpi-desync-fake-stun, DTLS n3 cutoff, and Harmony Mode (UDP 51820 & 50050 excluded!)
             var preset = RussiaTspuStrategyService.FindPresetOrDefault("ru-winws-multisplit-badseq");
             var wsArgs = RussiaTspuStrategyService.BuildWinWsArguments(
                 preset,
@@ -893,10 +938,22 @@ namespace RyanPrivacy.Tests
                 localWireGuardPortsOverride: new[] { 51820, 50050 });
             var joined = string.Join(" ", wsArgs);
 
-            Assert.Contains("--dpi-desync-cutoff=n2", joined);
-            Assert.Contains("--wf-tcp=80,443", joined);
+            Assert.Contains("--wf-tcp=80,443,2053,2083,2087,2096,8443", joined);
+            Assert.Contains("--filter-tcp=443,2053,2083,2087,2096,8443", joined);
+            Assert.Contains("19294-19344", joined);
+            Assert.Contains("50000-50049,50051-51819,51821-65535", joined);
             Assert.DoesNotContain("51820", joined);
-            Assert.Contains("50000-50049,50051-50100", joined);
+            Assert.Contains("--filter-l7=discord,stun", joined);
+            Assert.Contains("--dpi-desync-fake-discord=", joined);
+            Assert.Contains("--dpi-desync-fake-stun=", joined);
+            Assert.Contains("--dpi-desync-any-protocol=1", joined);
+            Assert.Contains("--dpi-desync-cutoff=n3", joined);
+            Assert.Contains("--dpi-desync-cutoff=n2", joined);
+
+            // Verify 5th strict TSPU TS preset builds cleanly
+            var tsPreset = RussiaTspuStrategyService.FindPresetOrDefault("ru-winws-fake-ts-multisplit");
+            var tsJoined = string.Join(" ", RussiaTspuStrategyService.BuildWinWsArguments(tsPreset, @"C:\Program Files\RyanPrivacy\res\winws", ruSettings));
+            Assert.Contains("--dpi-desync-fooling=ts", tsJoined);
 
             // Regression check: Turkey BTK preset stays 100% untouched on ByeDPI + -T 2!
             var trSettings = new RyanDpiSettings();
@@ -1033,6 +1090,70 @@ namespace RyanPrivacy.Tests
             Assert.False(ServiceControlHelper.ShouldStopWinDivertDriver(ownWinWsStopped: true, hasForeignWinDivertOwner: true, ComponentState.Running));
             Assert.False(ServiceControlHelper.ShouldStopWinDivertDriver(ownWinWsStopped: false, hasForeignWinDivertOwner: false, ComponentState.Running));
             Assert.False(ServiceControlHelper.ShouldStopWinDivertDriver(ownWinWsStopped: true, hasForeignWinDivertOwner: false, ComponentState.Stopped));
+        }
+
+        [Fact]
+        public async Task BrazilUsqueSocks5Bridge_FallsBackToPsiphonTcpWhenMasqueHandshakeInProgress()
+        {
+            // Spin up a minimal mock Psiphon SOCKS5 server that accepts CONNECT and echoes "US-OK"
+            var mockPsiphon = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            mockPsiphon.Start();
+            int psiphonPort = ((System.Net.IPEndPoint)mockPsiphon.LocalEndpoint).Port;
+
+            using var cts = new CancellationTokenSource(5000);
+            var acceptTask = Task.Run(async () =>
+            {
+                using var c = await mockPsiphon.AcceptTcpClientAsync(cts.Token);
+                var s = c.GetStream();
+                var buf = new byte[64];
+                await s.ReadAsync(buf, 0, 3, cts.Token); // greeting
+                await s.WriteAsync(new byte[] { 0x05, 0x00 }, cts.Token);
+                await s.ReadAsync(buf, 0, 10, cts.Token); // CONNECT
+                await s.WriteAsync(new byte[] { 0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80 }, cts.Token);
+                await s.WriteAsync("US-OK"u8.ToArray(), cts.Token);
+            }, cts.Token);
+
+            // Pick a free bridge port and an intentionally dead primary usque port
+            int bridgePort;
+            using (var tmp = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0))
+            {
+                tmp.Start();
+                bridgePort = ((System.Net.IPEndPoint)tmp.LocalEndpoint).Port;
+            }
+
+            using var bridge = new UsqueSocks5Bridge(
+                listenPort: bridgePort,
+                upstreamPort: 1, // unreachable primary simulating usque still handshaking
+                fallbackTcpPort: psiphonPort,
+                isPrimaryHealthy: () => false,
+                isFallbackReady: () => true);
+            bridge.Start();
+            try
+            {
+                using var client = new System.Net.Sockets.TcpClient();
+                await client.ConnectAsync(System.Net.IPAddress.Loopback, bridgePort, cts.Token);
+                var ns = client.GetStream();
+                await ns.WriteAsync(new byte[] { 0x05, 0x01, 0x00 }, cts.Token);
+                var greet = new byte[2];
+                await ns.ReadExactlyAsync(greet, cts.Token);
+                Assert.Equal(0x05, greet[0]);
+                Assert.Equal(0x00, greet[1]);
+
+                await ns.WriteAsync(new byte[] { 0x05, 0x01, 0x00, 0x01, 1, 1, 1, 1, 0x01, 0xBB }, cts.Token);
+                var rep = new byte[10];
+                await ns.ReadExactlyAsync(rep, cts.Token);
+                Assert.Equal(0x00, rep[1]);
+
+                var payload = new byte[5];
+                await ns.ReadExactlyAsync(payload, cts.Token);
+                Assert.Equal("US-OK", System.Text.Encoding.ASCII.GetString(payload));
+                await acceptTask;
+            }
+            finally
+            {
+                bridge.Stop();
+                mockPsiphon.Stop();
+            }
         }
 
         private static string? FindSingBoxForTest()

@@ -21,6 +21,9 @@ class UsqueProcessManager(private val context: Context) {
     private var lastListenPort: Int = -1
     private var monitorThread: Thread? = null
 
+    @Volatile
+    private var preferHttp2: Boolean = false
+
     fun resolveBinaryFile(): File = File(context.applicationInfo.nativeLibraryDir, "libusque.so")
     private fun resolveConfigFile(): File = File(context.filesDir, "usque-config.json")
 
@@ -76,17 +79,23 @@ class UsqueProcessManager(private val context: Context) {
             }
         }
 
-        LogRepository.info("Starting Brazil Discord Split-Tunnel engine (WARP MASQUE on 127.0.0.1:$listenPort)...")
+        val modeLabel = if (preferHttp2) "HTTP/2 TCP-443" else "HTTP/3 QUIC-443"
+        LogRepository.info("Starting Brazil Discord Split-Tunnel engine (WARP MASQUE $modeLabel on 127.0.0.1:$listenPort)...")
         return try {
-            val pb = ProcessBuilder(
+            val cmd = mutableListOf(
                 binary.absolutePath,
                 "socks",
                 "-c", configFile.absolutePath,
                 "-b", "127.0.0.1",
                 "-p", listenPort.toString(),
+                "-d", "1.1.1.1",
+                "-d", "8.8.8.8",
                 "--always-reconnect",
+                "-k", "10s",
                 "--udp-timeout", "180s"
             )
+            if (preferHttp2) cmd.add("--http2")
+            val pb = ProcessBuilder(cmd)
                 .directory(context.filesDir)
                 .redirectErrorStream(true)
             // Strict Go mobile RAM budget (Phase 7): cuts heap usage >60% so Android LMKD never kills background apps!
@@ -98,6 +107,7 @@ class UsqueProcessManager(private val context: Context) {
             lastListenPort = listenPort
             running.set(true)
 
+            val masqueConnected = AtomicBoolean(false)
             monitorThread = Thread({
                 try {
                     BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
@@ -106,6 +116,9 @@ class UsqueProcessManager(private val context: Context) {
                             val text = line?.trim().orEmpty()
                             if (text.isNotEmpty()) {
                                 LogRepository.info("[usque] $text")
+                                if (text.contains("Connected to MASQUE", ignoreCase = true)) {
+                                    masqueConnected.set(true)
+                                }
                             }
                         }
                     }
@@ -114,6 +127,10 @@ class UsqueProcessManager(private val context: Context) {
                     // Process stopped
                 } finally {
                     if (running.get() && process === proc) {
+                        if (!masqueConnected.get()) {
+                            // Flip between HTTP/3 QUIC-443 and HTTP/2 TCP-443 if carrier drops QUIC
+                            preferHttp2 = !preferHttp2
+                        }
                         onUnexpectedExit?.invoke()
                     }
                 }
@@ -123,13 +140,14 @@ class UsqueProcessManager(private val context: Context) {
             }
 
             if (!waitUntilPortListening(listenPort, timeoutMs = 8000L)) {
+                preferHttp2 = !preferHttp2
                 stop()
                 val err = "WARP MASQUE engine failed to listen on 127.0.0.1:$listenPort"
                 LogRepository.error(err)
                 return Result.failure(IllegalStateException(err))
             }
 
-            LogRepository.info("Brazil Split-Tunnel WARP MASQUE ready on 127.0.0.1:$listenPort.")
+            LogRepository.info("Brazil Split-Tunnel WARP MASQUE ($modeLabel) ready on 127.0.0.1:$listenPort.")
             Result.success(Unit)
         } catch (e: Exception) {
             stop()

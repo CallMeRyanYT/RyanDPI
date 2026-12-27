@@ -103,6 +103,14 @@ namespace RyanDPI.Services
                 IspHint = "Strict NAT / ISPs dropping TTL fakes",
                 WinWsProfileKey = "multisplit-seqovl"
             },
+            new RussiaStrategyPreset
+            {
+                Id = "ru-winws-fake-ts-multisplit",
+                Name = "WinWS: Fake + MultiSplit + Timestamp (TS)",
+                Engine = RussiaDpiEngine.KernelWinWs,
+                IspHint = "Strict TSPU ISPs filtering badseq",
+                WinWsProfileKey = "fake-ts-multisplit"
+            },
 
             // ---- ByeDPI (ciadpi.exe) User-Space Strategies — Fast -T 1 Fallback ----
             new RussiaStrategyPreset
@@ -184,9 +192,14 @@ namespace RyanDPI.Services
         /// <summary>
         /// Builds the argument list for official bol-van winws.exe (WinDivert kernel DPI engine).
         /// Strictly enforces:
-        ///   - VM / VPN Harmony Mode: NEVER intercepts WireGuard UDP 51820 or user profile UDP ports!
-        ///   - Screen Share Safe Mode: EVERY UDP desync rule uses --dpi-desync-cutoff=n2 so Discord Go Live
-        ///     high-bitrate WebRTC RTP/SRTP video frames pass 100% untouched after initial 2 handshake packets!
+        ///   - Full Russia Discord RTC (Voice + Video + Go Live) bypass:
+        ///       * TCP 443 + Discord voice signaling ports 2053,2083,2087,2096,8443 (*.discord.media WebSockets)
+        ///       * UDP 19294-19344 + 50000-65535 (carving out WireGuard ports) with L7 --filter-l7=discord,stun
+        ///         using real --dpi-desync-fake-discord & --dpi-desync-fake-stun payloads
+        ///       * Initial-handshake fallback (--dpi-desync-any-protocol=1 --dpi-desync-cutoff=n3) on core Discord
+        ///         voice ports (19294-19344,50000-50100) so DTLS handshakes also clear TSPU while RTP/SRTP video passes untouched!
+        ///   - VM / VPN Harmony Mode: NEVER intercepts WireGuard UDP 51820 or local profile UDP ports!
+        ///   - Screen Share Safe Mode: RTP/SRTP video frames pass 100% uncorrupted!
         /// </summary>
         public static List<string> BuildWinWsArguments(
             RussiaStrategyPreset preset,
@@ -199,6 +212,9 @@ namespace RyanDPI.Services
             var tlsVkBin = Path.Combine(fakeDir, "tls_clienthello_vk_com.bin");
             var quicGoogleBin = Path.Combine(fakeDir, "quic_initial_www_google_com.bin");
             var stunBin = Path.Combine(fakeDir, "stun.bin");
+            var discordIpDiscBin = Path.Combine(fakeDir, "discord-ip-discovery-with-port.bin");
+            var effectiveDiscordFake = File.Exists(discordIpDiscBin) ? discordIpDiscBin : quicGoogleBin;
+            var effectiveStunFake = File.Exists(stunBin) ? stunBin : quicGoogleBin;
 
             // Compute safe UDP port filter for WinDivert (strictly excludes WireGuard UDP 51820 & local profile ports!)
             var wgPorts = new HashSet<int> { 51820 };
@@ -219,13 +235,18 @@ namespace RyanDPI.Services
                 }
             }
 
-            // Intercept ONLY UDP 443 (QUIC) and Discord voice/STUN initial handshake range (50000-50100),
-            // dynamically carving out any WireGuard port that might collide with 443 or 50000-50100.
+            // Intercept UDP 443 (QUIC), 19294-19344 (Discord/Google WebRTC), and 50000-65535 (full Discord RTC range),
+            // dynamically carving out 51820 and any user WireGuard profile ports for VM/VPN Harmony Mode!
             var udpPortRanges = BuildSafeWinDivertUdpPortFilter(wgPorts);
+            var fullDiscordUdpFilter = BuildSafeDiscordVoiceUdpPortFilter(wgPorts, fullEphemeralRange: true);
+            var coreDiscordUdpFilter = BuildSafeDiscordVoiceUdpPortFilter(wgPorts, fullEphemeralRange: false);
+
+            // Include Discord RTC WebSocket signaling ports (2053,2083,2087,2096,8443) alongside HTTP 80 & HTTPS 443!
+            const string tlsAndDiscordRtcTcpPorts = "443,2053,2083,2087,2096,8443";
 
             var args = new List<string>
             {
-                "--wf-tcp=80,443",
+                $"--wf-tcp=80,{tlsAndDiscordRtcTcpPorts}",
                 $"--wf-udp={udpPortRanges}"
             };
 
@@ -242,13 +263,13 @@ namespace RyanDPI.Services
                 "--new"
             });
 
-            // 2. HTTPS / TLS (TCP 443) Russia TSPU strategy
+            // 2. HTTPS / TLS + Discord RTC Signaling WebSockets (TCP 443,2053,2083,2087,2096,8443) Russia TSPU strategy
             switch (key)
             {
                 case "fakedsplit-autottl":
                     args.AddRange(new[]
                     {
-                        "--filter-tcp=443",
+                        $"--filter-tcp={tlsAndDiscordRtcTcpPorts}",
                         "--dpi-desync=fake,fakedsplit",
                         "--dpi-desync-split-pos=midsld",
                         "--dpi-desync-autottl=2",
@@ -262,7 +283,7 @@ namespace RyanDPI.Services
                 case "multidisorder-md5sig":
                     args.AddRange(new[]
                     {
-                        "--filter-tcp=443",
+                        $"--filter-tcp={tlsAndDiscordRtcTcpPorts}",
                         "--dpi-desync=fake,multidisorder",
                         "--dpi-desync-split-pos=1,midsld",
                         "--dpi-desync-repeats=8",
@@ -276,7 +297,7 @@ namespace RyanDPI.Services
                 case "multisplit-seqovl":
                     args.AddRange(new[]
                     {
-                        "--filter-tcp=443",
+                        $"--filter-tcp={tlsAndDiscordRtcTcpPorts}",
                         "--dpi-desync=multisplit",
                         "--dpi-desync-split-pos=2,midsld",
                         "--dpi-desync-split-seqovl=652",
@@ -285,10 +306,23 @@ namespace RyanDPI.Services
                     });
                     break;
 
+                case "fake-ts-multisplit":
+                    args.AddRange(new[]
+                    {
+                        $"--filter-tcp={tlsAndDiscordRtcTcpPorts}",
+                        "--dpi-desync=fake,multisplit",
+                        "--dpi-desync-split-pos=2,midsld",
+                        "--dpi-desync-repeats=6",
+                        "--dpi-desync-fooling=ts",
+                        $"--dpi-desync-fake-tls={tlsGoogleBin}",
+                        "--new"
+                    });
+                    break;
+
                 default: // "multisplit-badseq"
                     args.AddRange(new[]
                     {
-                        "--filter-tcp=443",
+                        $"--filter-tcp={tlsAndDiscordRtcTcpPorts}",
                         "--dpi-desync=fake,multisplit",
                         "--dpi-desync-split-pos=2,midsld",
                         "--dpi-desync-split-seqovl=652",
@@ -314,20 +348,72 @@ namespace RyanDPI.Services
                 });
             }
 
-            // 4. Discord Voice / WebRTC STUN initial handshake (UDP 50000-50100) with STRICT --dpi-desync-cutoff=n2:
-            // Screen Share Safe Mode GUARANTEE — after the first 2 STUN/IP-Discovery packets, 100% of Go Live
-            // video RTP/SRTP keyframes pass through completely uncorrupted!
-            args.AddRange(new[]
+            // 4. Full-range Discord Voice IP-Discovery + WebRTC STUN L7 bypass (UDP 19294-19344 + 50000-65535 minus WG ports):
+            //    --filter-l7=discord,stun matches ONLY Discord IP-Discovery & STUN packets (zero impact on games or RTP/SRTP video!)
+            //    and sends real --dpi-desync-fake-discord & --dpi-desync-fake-stun payloads!
+            if (!string.IsNullOrWhiteSpace(fullDiscordUdpFilter))
             {
-                "--filter-udp=50000-50100",
-                "--filter-l7=discord,stun",
-                "--dpi-desync=fake",
-                "--dpi-desync-repeats=4",
-                "--dpi-desync-cutoff=n2",
-                $"--dpi-desync-fake-unknown-udp={stunBin}"
-            });
+                args.AddRange(new[]
+                {
+                    $"--filter-udp={fullDiscordUdpFilter}",
+                    "--filter-l7=discord,stun",
+                    "--dpi-desync=fake",
+                    "--dpi-desync-repeats=6",
+                    $"--dpi-desync-fake-discord={effectiveDiscordFake}",
+                    $"--dpi-desync-fake-stun={effectiveStunFake}",
+                    "--new"
+                });
+            }
+
+            // 5. Core Discord Voice initial DTLS/UDP handshake fallback (19294-19344, 50000-50100 minus WG ports):
+            //    Strict --dpi-desync-cutoff=n3 desyncs ONLY the initial 3 handshake packets so DTLS clears TSPU
+            //    while 100% of Go Live RTP/SRTP video keyframes pass completely uncorrupted!
+            if (!string.IsNullOrWhiteSpace(coreDiscordUdpFilter))
+            {
+                args.AddRange(new[]
+                {
+                    $"--filter-udp={coreDiscordUdpFilter}",
+                    "--dpi-desync=fake",
+                    "--dpi-desync-any-protocol=1",
+                    "--dpi-desync-cutoff=n3",
+                    "--dpi-desync-repeats=6",
+                    $"--dpi-desync-fake-unknown-udp={quicGoogleBin}"
+                });
+            }
 
             return args;
+        }
+
+        private static void AppendCarvedRange(List<string> parts, int rangeStart, int rangeEnd, HashSet<int> excludedPorts)
+        {
+            var collisions = excludedPorts.Where(p => p >= rangeStart && p <= rangeEnd).OrderBy(p => p).ToList();
+            if (collisions.Count == 0)
+            {
+                parts.Add($"{rangeStart}-{rangeEnd}");
+                return;
+            }
+
+            int cur = rangeStart;
+            foreach (var c in collisions)
+            {
+                if (c > cur)
+                {
+                    parts.Add(cur == c - 1 ? $"{cur}" : $"{cur}-{c - 1}");
+                }
+                cur = c + 1;
+            }
+            if (cur <= rangeEnd)
+            {
+                parts.Add(cur == rangeEnd ? $"{cur}" : $"{cur}-{rangeEnd}");
+            }
+        }
+
+        public static string BuildSafeDiscordVoiceUdpPortFilter(HashSet<int> excludedWgPorts, bool fullEphemeralRange)
+        {
+            var parts = new List<string>();
+            AppendCarvedRange(parts, 19294, 19344, excludedWgPorts);
+            AppendCarvedRange(parts, 50000, fullEphemeralRange ? 65535 : 50100, excludedWgPorts);
+            return string.Join(",", parts);
         }
 
         public static string BuildSafeWinDivertUdpPortFilter(HashSet<int> excludedWgPorts)
@@ -338,30 +424,10 @@ namespace RyanDPI.Services
                 parts.Add("443");
             }
 
-            // Carve out any excluded WG ports from 50000-50100 (51820 is already completely outside this range!)
-            int rangeStart = 50000;
-            const int rangeEnd = 50100;
-            var collisions = excludedWgPorts.Where(p => p >= rangeStart && p <= rangeEnd).OrderBy(p => p).ToList();
-            if (collisions.Count == 0)
-            {
-                parts.Add($"{rangeStart}-{rangeEnd}");
-            }
-            else
-            {
-                int cur = rangeStart;
-                foreach (var c in collisions)
-                {
-                    if (c > cur)
-                    {
-                        parts.Add(cur == c - 1 ? $"{cur}" : $"{cur}-{c - 1}");
-                    }
-                    cur = c + 1;
-                }
-                if (cur <= rangeEnd)
-                {
-                    parts.Add(cur == rangeEnd ? $"{cur}" : $"{cur}-{rangeEnd}");
-                }
-            }
+            // Cover BOTH 19294-19344 (Discord/Google WebRTC STUN/media) AND full 50000-65535 (Discord Voice/RTC),
+            // cleanly carving out 51820 and any user-configured WireGuard profile ports!
+            AppendCarvedRange(parts, 19294, 19344, excludedWgPorts);
+            AppendCarvedRange(parts, 50000, 65535, excludedWgPorts);
 
             return parts.Count > 0 ? string.Join(",", parts) : "443";
         }

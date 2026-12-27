@@ -2027,12 +2027,12 @@ namespace RyanDPI
 
                 if (!check.UpdateAvailable)
                 {
-                    LogService.Info($"RyanDPI v{check.CurrentVersion} is up to date.");
+                    LogService.Info($"RyanDPI v{check.CurrentVersionDisplay} is up to date.");
                     if (isManualCheck)
                     {
                         BtnCheckUpdates.Content = LocalizationService.T("Btn_CheckUpdates");
                         SetBusy(false);
-                        ShowNotice(LocalizationService.Tf("Update_UpToDate", check.CurrentVersion), isSuccess: true);
+                        ShowNotice(LocalizationService.Tf("Update_UpToDate", check.CurrentVersionDisplay), isSuccess: true);
                         NavHome.IsChecked = true;
                     }
                     return;
@@ -2041,19 +2041,19 @@ namespace RyanDPI
                 // If user already started an install/uninstall during silent startup check, don't interrupt it
                 if (!isManualCheck && _isBusy)
                 {
-                    LogService.Info($"Update v{check.LatestVersion} available, deferring while another task is running.");
+                    LogService.Info($"Update v{check.LatestVersionDisplay} available, deferring while another task is running.");
                     return;
                 }
 
-                LogService.Info($"New RyanDPI update detected: v{check.CurrentVersion} -> v{check.LatestVersion} ({check.AssetName}, mode={check.InstallMode}).");
+                LogService.Info($"New RyanDPI update detected: v{check.CurrentVersionDisplay} -> v{check.LatestVersionDisplay} ({check.AssetName}, mode={check.InstallMode}).");
 
                 NavHome.IsChecked = true;
                 PanelNotice.Visibility = Visibility.Collapsed;
                 SetBusy(true, showProgressCard: true);
                 BtnCheckUpdates.Content = LocalizationService.T("Btn_Updating");
-                TxtProgressTitle.Text = LocalizationService.Tf("Update_UpdatingTitle", check.LatestVersion!);
+                TxtProgressTitle.Text = LocalizationService.Tf("Update_UpdatingTitle", check.LatestVersionDisplay);
                 TxtProgressStep.Text = LocalizationService.T("Update_StartingStep");
-                TxtProgressDetail.Text = LocalizationService.Tf("Update_StartingDetail", check.LatestVersion!);
+                TxtProgressDetail.Text = LocalizationService.Tf("Update_StartingDetail", check.LatestVersionDisplay);
                 ProgressInstall.Value = 5;
 
                 var progress = new Progress<UpdateProgress>(u =>
@@ -2070,14 +2070,14 @@ namespace RyanDPI
                     if (!ok || string.IsNullOrWhiteSpace(filePath))
                     {
                         LogService.Error($"Auto-update download failed: {err}");
-                        ShowNotice(LocalizationService.Tf("Update_Failed", check.LatestVersion!, err ?? ""), isSuccess: false);
+                        ShowNotice(LocalizationService.Tf("Update_Failed", check.LatestVersionDisplay, err ?? ""), isSuccess: false);
                         return;
                     }
 
                     var launched = _updater.LaunchUpdaterAndPrepareExit(check, filePath);
                     if (!launched)
                     {
-                        ShowNotice(LocalizationService.Tf("Update_LaunchFailed", check.LatestVersion!), isSuccess: false);
+                        ShowNotice(LocalizationService.Tf("Update_LaunchFailed", check.LatestVersionDisplay), isSuccess: false);
                         return;
                     }
 

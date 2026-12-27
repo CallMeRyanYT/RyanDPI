@@ -575,9 +575,10 @@ namespace RyanDPI.Services
                         await EnsurePrerequisitesAsync(forceRepairVc: true);
                     }
 
-                    // 3. Start RyanDPI engine first (install it cleanly if missing)
+                    // 3. Start RyanDPI engine first (install it cleanly if missing, or self-heal stale binPath!)
                     int engStartErr = 0;
-                    if (ServiceControlHelper.QueryServiceState(EngineServiceName) == ComponentState.NotInstalled)
+                    var engStateNow = ServiceControlHelper.QueryServiceState(EngineServiceName);
+                    if (engStateNow == ComponentState.NotInstalled)
                     {
                         LogService.Warn($"{EngineServiceName} service missing during Start — installing cleanly...");
                         await StageEngineAndConfigAsync(settings);
@@ -591,13 +592,37 @@ namespace RyanDPI.Services
                             };
                         }
                     }
-                    else if (ServiceControlHelper.QueryServiceState(EngineServiceName) != ComponentState.Running)
+                    else
                     {
-                        var (engOk, err) = ServiceControlHelper.StartService(EngineServiceName, 15000);
-                        engStartErr = err;
-                        if (!engOk)
+                        // Self-heal stale/wrong service binary path (e.g. switched region to Brazil or upgraded from legacy RyanDPI\engine\)
+                        var currentBin = ServiceControlHelper.QueryServiceBinaryPath(EngineServiceName);
+                        var expectedBin = BuildNativeEngineBinPath(settings);
+                        if (!string.Equals(currentBin.Trim(), expectedBin.Trim(), StringComparison.OrdinalIgnoreCase))
                         {
-                            LogService.Warn($"{EngineServiceName} native start failed (Win32 error {err}).");
+                            LogService.Info($"Updating stale {EngineServiceName} binPath natively for {settings.Region}...");
+                            ServiceControlHelper.StopService(RouterServiceName);
+                            ServiceControlHelper.StopService(EngineServiceName);
+                            await StageEngineAndConfigAsync(settings);
+                            var displayName = settings.UsesBuiltInUsqueService
+                                ? "RyanDPI Geo-Unblock Engine (US MASQUE)"
+                                : "RyanDPI Engine";
+                            var desc = settings.UsesBuiltInUsqueService
+                                ? "RyanDPI Discord-only zero-game-lag US TCP+UDP Geo-Unblock split-tunnel engine."
+                                : "RyanDPI local full-speed DPI bypass engine.";
+                            ServiceControlHelper.CreateOrUpdateServiceNative(
+                                EngineServiceName, displayName, desc, expectedBin,
+                                autoStart: settings.StartWithWindows);
+                            engStateNow = ServiceControlHelper.QueryServiceState(EngineServiceName);
+                        }
+
+                        if (engStateNow != ComponentState.Running)
+                        {
+                            var (engOk, err) = ServiceControlHelper.StartService(EngineServiceName, 15000);
+                            engStartErr = err;
+                            if (!engOk)
+                            {
+                                LogService.Warn($"{EngineServiceName} native start failed (Win32 error {err}).");
+                            }
                         }
                     }
 
@@ -2604,6 +2629,8 @@ namespace RyanDPI.Services
                 {
                     needed.Add(("RyanDPI Geo US", EnginePsiphonExe));
                     needed.Add(("RyanDPI Geo US MASQUE", EnginePsiphonUsqueExe));
+                    // CRITICAL: RyanPrivacy.exe hosts UsqueSocks5Bridge (127.0.0.1:1082 TCP+UDP) & PsiphonTcpForwarder (127.0.0.1:1085)!
+                    needed.Add(("RyanDPI Geo US Host", OwnHostExe));
                     needed.Add(("RyanDPI Router", ActiveProxiFyreExe));
                 }
                 else
