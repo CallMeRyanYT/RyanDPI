@@ -31,6 +31,8 @@ namespace RyanDPI
         private readonly ObservableCollection<SelfTestDisplayItem> _selfTestItems = new();
         private readonly ObservableCollection<MonitorRowItem> _ownMonitorItems = new();
         private readonly ObservableCollection<MonitorRowItem> _externalToolItems = new();
+        private readonly ObservableCollection<MonitorRowItem> _installHealthItems = new();
+        private InstallHealthReport? _lastInstallHealth;
         private IntPtr _hIconBig = IntPtr.Zero;
         private IntPtr _hIconSmall = IntPtr.Zero;
 
@@ -67,6 +69,7 @@ namespace RyanDPI
             ListSelfTestResults.ItemsSource = _selfTestItems;
             ListOwnMonitorItems.ItemsSource = _ownMonitorItems;
             ListExternalTools.ItemsSource = _externalToolItems;
+            ListInstallHealthItems.ItemsSource = _installHealthItems;
 
             LoadSettingsIntoUI();
             ApplyLanguage();
@@ -118,6 +121,21 @@ namespace RyanDPI
 
         private async void Window_Loaded(object sender, RoutedEventArgs e)
         {
+            // Self-detecting & auto-healing install integrity check on startup:
+            // auto-protects res\proxifyre natively (removes CREATOR OWNER S-1-3-0), aligns legacy service paths, cleans stale binaries!
+            try
+            {
+                _lastInstallHealth = await Task.Run(() => InstallHealthService.RunSelfCheckAndAutoHeal(_settings, autoFix: true));
+                if (_lastInstallHealth.AutoFixedCount > 0)
+                {
+                    LogService.Info($"[Startup Self-Heal] {_lastInstallHealth.Summary}");
+                }
+            }
+            catch (Exception ex)
+            {
+                LogService.Warn($"[Startup Self-Heal] Non-fatal warning: {ex.Message}");
+            }
+
             // Crash recovery: if RyanDPI is stopped while an un-restored DNS/DoH snapshot exists, restore user DNS cleanly!
             await _engine.RecoverStaleDnsSnapshotIfEngineStoppedAsync();
             await RefreshStatusAsync();
@@ -637,7 +655,25 @@ namespace RyanDPI
 
         private async void BtnRefreshMonitor_Click(object sender, RoutedEventArgs e)
         {
+            _lastInstallHealth = await Task.Run(() => InstallHealthService.RunSelfCheckAndAutoHeal(_settings, autoFix: false));
             await RefreshStatusAsync();
+        }
+
+        private async void BtnRunInstallAutoHeal_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isBusy) return;
+            SetBusy(true, showProgressCard: false);
+            try
+            {
+                _lastInstallHealth = await Task.Run(() => InstallHealthService.RunSelfCheckAndAutoHeal(_settings, autoFix: true));
+                LogService.Info($"[Manual Auto-Heal] {_lastInstallHealth.Summary}");
+                ShowNotice(_lastInstallHealth.Summary, _lastInstallHealth.AllHealthy);
+            }
+            finally
+            {
+                SetBusy(false);
+                await RefreshStatusAsync();
+            }
         }
 
         #endregion
@@ -854,6 +890,36 @@ namespace RyanDPI
                 TxtExternalToolsSummary.Text = report.DetectedTools.Count == 0
                     ? "Read-only scan complete — zero third-party DPI or VPN tools present."
                     : $"Read-only scan: {report.ActiveTools.Count} active (tunneling/intercepting), {report.IdleTools.Count} present in standby/idle. RyanPrivacy's own services are excluded.";
+            }
+
+            // 7. Install & Permission Self-Check Card
+            if (ListInstallHealthItems != null && _lastInstallHealth != null)
+            {
+                var failBrush = (Brush)FindResource("DangerBrush");
+                var failBg = (Brush)FindResource("DangerBgBrush");
+                _installHealthItems.Clear();
+                foreach (var c in _lastInstallHealth.Checks)
+                {
+                    var (brush, bg) = c.State switch
+                    {
+                        "OK" => (okBrush, okBg),
+                        "AUTO-FIXED" => (okBrush, okBg),
+                        "WARNING" => (warnBrush, warnBg),
+                        _ => (failBrush, failBg)
+                    };
+                    _installHealthItems.Add(new MonitorRowItem
+                    {
+                        Name = c.Name,
+                        Detail = c.Detail,
+                        StateLabel = c.State,
+                        StatusBrush = brush,
+                        BadgeBgBrush = bg
+                    });
+                }
+                if (TxtInstallHealthSummary != null)
+                {
+                    TxtInstallHealthSummary.Text = _lastInstallHealth.Summary;
+                }
             }
         }
 

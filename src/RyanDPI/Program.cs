@@ -73,6 +73,30 @@ namespace RyanDPI
                 return res.Success ? 0 : 1;
             }
 
+            // Headless post-install self-heal (invoked by Inno Setup after installing files:
+            // protects res\proxifyre natively so ProxiFyre starts cleanly on first try, aligns service binPaths, cleans legacy files)
+            if (args.Length >= 1 && args[0].Equals("--post-install-fix", StringComparison.OrdinalIgnoreCase))
+            {
+                LogService.Initialize();
+                var settings = RyanDpiSettings.Load();
+                var report = InstallHealthService.RunSelfCheckAndAutoHeal(settings, autoFix: true);
+                LogService.Info($"[CLI PostInstallFix] {report.Summary}");
+                foreach (var c in report.Checks)
+                {
+                    LogService.Info($"[CLI PostInstallFix] [{c.State}] {c.Name}: {c.Detail}");
+                }
+
+                bool restartDpi = args.Any(a => a.Equals("--restart-dpi", StringComparison.OrdinalIgnoreCase));
+                if (restartDpi && (!settings.UsesKernelWinWsEngine || settings.StartWithWindows))
+                {
+                    var engine = new RyanDpiEngineService();
+                    var startRes = engine.StartAsync(settings).GetAwaiter().GetResult();
+                    LogService.Info($"[CLI PostInstallFix] Restart RyanDPI ok={startRes.Success}: {startRes.Message}");
+                }
+
+                return report.AllHealthy ? 0 : 1;
+            }
+
             // Headless 24/7 Always-On RyanVPN Windows Service (Session 0 LocalSystem — survives GUI close, lock, sleep & reboot)
             if (args.Length >= 1 && args[0].Equals("--service-vpn", StringComparison.OrdinalIgnoreCase))
             {

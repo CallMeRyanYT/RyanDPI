@@ -624,7 +624,14 @@ namespace RyanDPI.Services
                         };
                     }
 
-                    // 4. Heal ProxiFyreService registration (binPath + depend= NDISRD/RyanDpiEngine) and start router
+                    // 4. Self-check ProxiFyre folder protection natively (strips CREATOR OWNER S-1-3-0 if present!),
+                    //    heal ProxiFyreService registration, and start router cleanly!
+                    var (prePolChecked, prePolOk, _) = CheckProxiFyreInstallLocationPolicy(ActiveProxiFyreExe);
+                    if (prePolChecked && !prePolOk)
+                    {
+                        InstallHealthService.EnsureProxiFyreFolderProtectedNative(ActiveProxiFyreDir);
+                    }
+
                     int rtrStartErr = 0;
                     bool routerRunning;
                     if (ServiceControlHelper.QueryServiceState(RouterServiceName) == ComponentState.NotInstalled)
@@ -1790,50 +1797,7 @@ namespace RyanDPI.Services
 
         private static (bool Checked, bool IsProtected, string Reason) CheckProxiFyreInstallLocationPolicy(string proxiFyreExePath)
         {
-            try
-            {
-                var dir = Path.GetDirectoryName(proxiFyreExePath);
-                if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir) || !File.Exists(proxiFyreExePath))
-                {
-                    return (false, false, "ProxiFyre files missing");
-                }
-
-                // Pure native .NET ACL inspection along the directory ancestor chain (replaces PowerShell + Add-Type!)
-                var nonAdminSids = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-                {
-                    "S-1-5-11",    // Authenticated Users
-                    "S-1-5-32-545", // BUILTIN\Users
-                    "S-1-1-0"      // Everyone
-                };
-                const FileSystemRights dangerousRights =
-                    FileSystemRights.WriteData | FileSystemRights.AppendData |
-                    FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles |
-                    FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
-
-                var current = new DirectoryInfo(dir);
-                while (current != null)
-                {
-                    var acl = current.GetAccessControl();
-                    foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, true, typeof(SecurityIdentifier)))
-                    {
-                        if (rule.AccessControlType != AccessControlType.Allow) continue;
-                        if ((rule.PropagationFlags & PropagationFlags.InheritOnly) != 0) continue;
-                        if (rule.IdentityReference is SecurityIdentifier sid &&
-                            nonAdminSids.Contains(sid.Value) &&
-                            (rule.FileSystemRights & dangerousRights) != 0)
-                        {
-                            return (true, false, $"'{current.FullName}' grants write, delete, or permission-control access to '{sid.Value}'.");
-                        }
-                    }
-                    current = current.Parent;
-                }
-
-                return (true, true, string.Empty);
-            }
-            catch (Exception ex)
-            {
-                return (false, false, ex.Message);
-            }
+            return InstallHealthService.CheckProxiFyrePolicyExact(proxiFyreExePath);
         }
 
         private static bool AreProxiFyreFilesIntact()
@@ -1876,10 +1840,14 @@ namespace RyanDPI.Services
                 ServiceControlHelper.StopService(RouterServiceName);
                 WriteProxiFyreConfigToDir(settings, EngineProxiFyreDir);
 
+                // Auto-protect res\proxifyre via pure native .NET DirectorySecurity (strips inherited CREATOR OWNER S-1-3-0;
+                // ZERO icacls.exe / takeown.exe / touches C:\ or Program Files!) so ProxiFyre 2.6.1 starts cleanly on first try!
                 var (polChecked, isProtected, reason) = CheckProxiFyreInstallLocationPolicy(EngineProxiFyreExe);
                 if (polChecked && !isProtected)
                 {
-                    LogService.Warn($"[ProxiFyre Policy] Read-only check flagged {EngineProxiFyreDir}: {reason}. Install RyanPrivacy into C:\\Program Files\\RyanPrivacy\\ using the Setup installer for full admin protection.");
+                    LogService.Info($"[ProxiFyre Policy] Auto-fixing folder protection natively ({reason})...");
+                    var (fixedOk, fixDetail) = InstallHealthService.EnsureProxiFyreFolderProtectedNative(EngineProxiFyreDir);
+                    LogService.Info($"[ProxiFyre Policy] Native protection result: ok={fixedOk} ({fixDetail})");
                 }
 
                 return File.Exists(EngineProxiFyreExe) && File.Exists(EngineProxiFyreConfig);
@@ -2444,6 +2412,13 @@ namespace RyanDPI.Services
             {
                 ServiceControlHelper.StopAndDeleteService(RouterServiceName);
                 bool autoStart = settings?.StartWithWindows ?? RyanDpiSettings.Load().StartWithWindows;
+
+                // Ensure res\proxifyre passes ProxiFyre 2.6.1's exact policy natively before starting
+                var (pChecked, pOk, _) = CheckProxiFyreInstallLocationPolicy(ActiveProxiFyreExe);
+                if (pChecked && !pOk)
+                {
+                    InstallHealthService.EnsureProxiFyreFolderProtectedNative(ActiveProxiFyreDir);
+                }
 
                 LogService.Info($"Registering {RouterServiceName} natively (start={(autoStart ? "DELAYED-AUTO" : "DEMAND")}, bin={ActiveProxiFyreExe}, depends on NDISRD + {EngineServiceName})...");
                 var (created, createErr) = ServiceControlHelper.CreateOrUpdateServiceNative(

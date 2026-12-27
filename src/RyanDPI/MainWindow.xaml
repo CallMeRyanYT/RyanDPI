@@ -692,7 +692,7 @@
                     </Border>
 
                     <!-- Card 2: Detected Third-Party DPI & VPN Tools (Read-Only Presence List) -->
-                    <Border Style="{StaticResource CardBorderStyle}">
+                    <Border Style="{StaticResource CardBorderStyle}" Margin="0,0,0,14">
                         <StackPanel>
                             <Grid Margin="0,0,0,10">
                                 <Grid.ColumnDefinitions>
@@ -778,6 +778,80 @@
                                                VerticalAlignment="Center"/>
                                 </StackPanel>
                             </Border>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Card 3: Install & Service Integrity Self-Check (Auto-Healing) -->
+                    <Border Style="{StaticResource CardBorderStyle}">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                                    <TextBlock Text="Install &amp; Permission Self-Check"
+                                               FontFamily="{StaticResource FontBold}"
+                                               FontSize="14.5"
+                                               Foreground="{DynamicResource TextPrimaryBrush}"/>
+                                    <TextBlock x:Name="TxtInstallHealthSummary"
+                                               Text="Verifying install integrity, ProxiFyre policy, and service binary alignment..."
+                                               FontSize="11.5"
+                                               TextWrapping="Wrap"
+                                               Foreground="{DynamicResource TextSecondaryBrush}"
+                                               Margin="0,2,0,0"/>
+                                </StackPanel>
+                                <Button Grid.Column="1"
+                                        x:Name="BtnRunInstallAutoHeal"
+                                        Content="Auto-Repair"
+                                        Style="{StaticResource SecondaryButtonStyle}"
+                                        Height="32" Padding="12,0" FontSize="11.5"
+                                        VerticalAlignment="Center"
+                                        Click="BtnRunInstallAutoHeal_Click"/>
+                            </Grid>
+
+                            <ItemsControl x:Name="ListInstallHealthItems">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Background="{DynamicResource BgCardAltBrush}"
+                                                BorderBrush="{DynamicResource BorderSubtleBrush}"
+                                                BorderThickness="1"
+                                                CornerRadius="9"
+                                                Padding="12,9"
+                                                Margin="0,0,0,7">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Border Grid.Column="0" Width="8" Height="8" CornerRadius="4"
+                                                        Background="{Binding StatusBrush}"
+                                                        VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,10,0">
+                                                    <TextBlock Text="{Binding Name}" FontSize="12.5" FontWeight="SemiBold"
+                                                               TextWrapping="Wrap"
+                                                               Foreground="{DynamicResource TextPrimaryBrush}"/>
+                                                    <TextBlock Text="{Binding Detail}" FontSize="11"
+                                                               TextWrapping="Wrap"
+                                                               Foreground="{DynamicResource TextSecondaryBrush}"/>
+                                                </StackPanel>
+                                                <Border Grid.Column="2"
+                                                        Background="{Binding BadgeBgBrush}"
+                                                        BorderBrush="{Binding StatusBrush}"
+                                                        BorderThickness="1"
+                                                        CornerRadius="6"
+                                                        Padding="8,3"
+                                                        VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding StateLabel}"
+                                                               FontSize="10.5" FontWeight="Bold"
+                                                               Foreground="{Binding StatusBrush}"/>
+                                                </Border>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
                         </StackPanel>
                     </Border>
                 </StackPanel>

@@ -959,6 +959,29 @@ namespace RyanPrivacy.Tests
         }
 
         [Fact]
+        public void InstallHealth_NativeProxiFyrePolicyCheckAndProtection_DetectsUntrustedAcesCleanly()
+        {
+            // Verify CheckProxiFyrePolicyExact catches an unprotected user-writable folder (Users/Authenticated Users write access)
+            var tmpDir = Path.Combine(Path.GetTempPath(), $"rp_pf_test_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tmpDir);
+            var fakeExe = Path.Combine(tmpDir, "ProxiFyre.exe");
+            File.WriteAllText(fakeExe, "stub");
+            try
+            {
+                var (checkedOk, isProtected, reason) = InstallHealthService.CheckProxiFyrePolicyExact(fakeExe);
+                Assert.True(checkedOk);
+                Assert.False(isProtected);
+                Assert.NotEmpty(reason);
+                // Must NEVER falsely blame C:\ for stock Windows S-1-5-11 AppendData!
+                Assert.DoesNotContain("'C:\\' grants", reason, StringComparison.OrdinalIgnoreCase);
+            }
+            finally
+            {
+                try { Directory.Delete(tmpDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
         public void OrphanedServiceGuard_ExitsCleanlyWhenHostOrWorkerBinaryIsDeletedOrQuarantined()
         {
             var tmpHost = Path.Combine(Path.GetTempPath(), $"rp_host_{Guid.NewGuid():N}.exe");

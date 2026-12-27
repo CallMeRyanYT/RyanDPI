@@ -3,7 +3,7 @@
 
 #define MyAppName "RyanPrivacy"
 #ifndef MyAppVersion
-  #define MyAppVersion "4.4.2"
+  #define MyAppVersion "4.4.3"
 #endif
 #define MyAppPublisher "RyanPrivacy"
 #define MyAppURL "https://github.com/CallMeRyanYT/RyanDPI"
@@ -53,12 +53,14 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}
-AppMutex=Global\RyanPrivacy_SingleInstance_Mutex
 CloseApplications=yes
+CloseApplicationsFilter=*.exe,*.dll
+RestartApplications=no
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 UsePreviousAppDir=no
+UsePreviousGroup=no
 DirExistsWarning=no
 OutputDir=..\dist
 OutputBaseFilename=RyanPrivacy-Setup-Windows-{#MyAppVersion}
@@ -113,50 +115,111 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchAfterInstall}"; Flags
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--updated {#MyAppVersion}"; Flags: nowait skipifnotsilent runascurrentuser
 
 [Code]
+var
+  WasDpiEngineRunning: Boolean;
+  WasProxiFyreRunning: Boolean;
+  WasDnsCryptRunning: Boolean;
+  WasVpnRunning: Boolean;
+
+function IsServiceRunning(ServiceName: String): Boolean;
+var
+  ResultCode: Integer;
+  TmpFile: String;
+  Content: AnsiString;
+begin
+  Result := False;
+  TmpFile := ExpandConstant('{tmp}\svc_' + ServiceName + '.txt');
+  DeleteFile(TmpFile);
+  if Exec(ExpandConstant('{cmd}'), '/C sc.exe query "' + ServiceName + '" > "' + TmpFile + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    if LoadStringFromFile(TmpFile, Content) then
+    begin
+      Result := Pos('RUNNING', Uppercase(String(Content))) > 0;
+    end;
+  end;
+  DeleteFile(TmpFile);
+end;
+
+procedure StopServiceQuiet(ServiceName: String);
+var
+  ResultCode: Integer;
+  I: Integer;
+begin
+  Exec('sc.exe', 'stop "' + ServiceName + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  for I := 1 to 10 do
+  begin
+    if not IsServiceRunning(ServiceName) then
+      Break;
+    Sleep(250);
+  end;
+end;
+
 procedure StopAndDeleteService(ServiceName: String);
 var
   ResultCode: Integer;
 begin
-  Exec('sc.exe', 'stop ' + ServiceName, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(300);
-  Exec('sc.exe', 'delete ' + ServiceName, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  StopServiceQuiet(ServiceName);
+  Exec('sc.exe', 'delete "' + ServiceName + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
-var
-  ResultCode: Integer;
 begin
   Result := '';
-  // Pause 24/7 RyanVPN service cleanly before replacing RyanPrivacy.exe binaries
-  Exec('sc.exe', 'stop RyanPrivacyVpn', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(500);
+  // Snapshot which RyanPrivacy-owned services were running BEFORE install, then stop ALL of them cleanly
+  // so Inno Setup NEVER hits locked-file errors when updating in-place binaries under {app}\res\... !
+  WasProxiFyreRunning := IsServiceRunning('ProxiFyreService');
+  WasDpiEngineRunning := IsServiceRunning('RyanDpiEngine');
+  WasDnsCryptRunning := IsServiceRunning('dnscrypt-proxy');
+  WasVpnRunning := IsServiceRunning('RyanPrivacyVpn');
+
+  // Stop router BEFORE local SOCKS engine, plus DNS and VPN services cleanly
+  if WasProxiFyreRunning then StopServiceQuiet('ProxiFyreService');
+  if WasDpiEngineRunning then StopServiceQuiet('RyanDpiEngine');
+  if WasDnsCryptRunning then StopServiceQuiet('dnscrypt-proxy');
+  if WasVpnRunning then StopServiceQuiet('RyanPrivacyVpn');
+  Sleep(400);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
   LegacyDir: String;
+  LegacyStartMenu: String;
   AppDir: String;
 begin
   if CurStep = ssPostInstall then
   begin
-    // Remove stale legacy GUI executables from C:\Program Files\RyanDPI\ when migrating to C:\Program Files\RyanPrivacy\
-    // so Windows Restart Manager or old shortcuts can NEVER relaunch an outdated v4.4.0 binary in an update loop!
+    // 1. Run native RyanPrivacy --post-install-fix FIRST:
+    //    - Protects {app}\res\proxifyre natively via .NET DirectorySecurity (removes CREATOR OWNER S-1-3-0 so ProxiFyre starts cleanly!)
+    //    - Migrates any existing RyanPrivacy service binPaths cleanly to {app}\res\...
+    //    - If RyanDPI was active (or partially active) before install, starts dnscrypt-proxy + RyanDpiEngine + ProxiFyreService cleanly!
+    if FileExists(ExpandConstant('{app}\{#MyAppExeName}')) then
+    begin
+      if WasDpiEngineRunning or WasProxiFyreRunning then
+        Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--post-install-fix --restart-dpi', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode)
+      else
+        Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--post-install-fix', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    end;
+
+    // 2. Clean up stale legacy C:\Program Files\RyanDPI\ directory & legacy Start Menu\Programs\RyanDPI\ clutter
     LegacyDir := ExpandConstant('{autopf}\RyanDPI');
     AppDir := ExpandConstant('{app}');
     if DirExists(LegacyDir) and (CompareText(LegacyDir, AppDir) <> 0) then
     begin
-      DeleteFile(LegacyDir + '\RyanPrivacy.exe');
-      DeleteFile(LegacyDir + '\RyanPrivacy.dll');
-      DeleteFile(LegacyDir + '\RyanPrivacy.deps.json');
-      DeleteFile(LegacyDir + '\RyanPrivacy.runtimeconfig.json');
-      DeleteFile(LegacyDir + '\RyanDPI.exe');
-      DeleteFile(LegacyDir + '\RyanDPI.dll');
-      DeleteFile(LegacyDir + '\RyanDPI.deps.json');
-      DeleteFile(LegacyDir + '\RyanDPI.runtimeconfig.json');
+      DelTree(LegacyDir, True, True, True);
     end;
 
-    // Flush Windows Explorer shell icon cache so Taskbar, Desktop & Start Menu show the latest icon immediately
+    LegacyStartMenu := ExpandConstant('{commonprograms}\RyanDPI');
+    if DirExists(LegacyStartMenu) then
+    begin
+      DelTree(LegacyStartMenu, True, True, True);
+    end;
+
+    // 3. Cleanly restart 24/7 RyanVPN service if it was running before the upgrade
+    if WasVpnRunning then
+      Exec('sc.exe', 'start "RyanPrivacyVpn"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
+    // 4. Flush Windows Explorer shell icon cache so Taskbar, Desktop & Start Menu show the latest icon immediately
     Exec(ExpandConstant('{sys}\ie4uinit.exe'), '-show', '', SW_HIDE, ewNoWait, ResultCode);
   end;
 end;
