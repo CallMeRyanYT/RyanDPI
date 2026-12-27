@@ -418,6 +418,15 @@ namespace RyanPrivacy.Tests
             // Rate-limit web redirect URL tag extractor
             Assert.Equal("v4.1.1", AutoUpdateService.ExtractTagFromReleaseUrl("https://github.com/CallMeRyanYT/RyanDPI/releases/tag/v4.1.1"));
             Assert.Null(AutoUpdateService.ExtractTagFromReleaseUrl("https://github.com/CallMeRyanYT/RyanDPI/releases"));
+
+            // Anti-file-lock & anti-legacy-relaunch guards
+            var dir1 = AutoUpdateService.BuildUniqueUpdateStagingDir(@"C:\Temp\RyanPrivacy-Update", "4.4.2");
+            var dir2 = AutoUpdateService.BuildUniqueUpdateStagingDir(@"C:\Temp\RyanPrivacy-Update", "4.4.2");
+            Assert.NotEqual(dir1, dir2);
+            var innoArgs = AutoUpdateService.BuildInnoSilentUpdateArgs();
+            Assert.Contains("/VERYSILENT", innoArgs);
+            Assert.Contains("/CLOSEAPPLICATIONS", innoArgs);
+            Assert.DoesNotContain("/RESTARTAPPLICATIONS", innoArgs);
         }
 
         // ==================== HARDENING: ROBLOX TLS FAILOVER, LAN GATE, BACKOFF, FIREWALL DIFF & MODE C ====================

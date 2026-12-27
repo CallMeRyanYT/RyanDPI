@@ -3,7 +3,7 @@
 
 #define MyAppName "RyanPrivacy"
 #ifndef MyAppVersion
-  #define MyAppVersion "4.4.1"
+  #define MyAppVersion "4.4.2"
 #endif
 #define MyAppPublisher "RyanPrivacy"
 #define MyAppURL "https://github.com/CallMeRyanYT/RyanDPI"
@@ -109,6 +109,8 @@ Root: HKLM; Subkey: "SOFTWARE\RyanDPI"; ValueType: string; ValueName: "Version";
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchAfterInstall}"; Flags: nowait postinstall skipifsilent runascurrentuser
+; During /VERYSILENT auto-updates, explicitly launch the newly installed RyanPrivacy.exe (never rely on Windows Restart Manager!)
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--updated {#MyAppVersion}"; Flags: nowait skipifnotsilent runascurrentuser
 
 [Code]
 procedure StopAndDeleteService(ServiceName: String);
@@ -133,9 +135,27 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
+  LegacyDir: String;
+  AppDir: String;
 begin
   if CurStep = ssPostInstall then
   begin
+    // Remove stale legacy GUI executables from C:\Program Files\RyanDPI\ when migrating to C:\Program Files\RyanPrivacy\
+    // so Windows Restart Manager or old shortcuts can NEVER relaunch an outdated v4.4.0 binary in an update loop!
+    LegacyDir := ExpandConstant('{autopf}\RyanDPI');
+    AppDir := ExpandConstant('{app}');
+    if DirExists(LegacyDir) and (CompareText(LegacyDir, AppDir) <> 0) then
+    begin
+      DeleteFile(LegacyDir + '\RyanPrivacy.exe');
+      DeleteFile(LegacyDir + '\RyanPrivacy.dll');
+      DeleteFile(LegacyDir + '\RyanPrivacy.deps.json');
+      DeleteFile(LegacyDir + '\RyanPrivacy.runtimeconfig.json');
+      DeleteFile(LegacyDir + '\RyanDPI.exe');
+      DeleteFile(LegacyDir + '\RyanDPI.dll');
+      DeleteFile(LegacyDir + '\RyanDPI.deps.json');
+      DeleteFile(LegacyDir + '\RyanDPI.runtimeconfig.json');
+    end;
+
     // Flush Windows Explorer shell icon cache so Taskbar, Desktop & Start Menu show the latest icon immediately
     Exec(ExpandConstant('{sys}\ie4uinit.exe'), '-show', '', SW_HIDE, ewNoWait, ResultCode);
   end;

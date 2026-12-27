@@ -685,21 +685,23 @@ namespace RyanDPI.Services
                 return (false, null, "Blocked untrusted download host.");
             }
 
-            var updateDir = Path.Combine(Path.GetTempPath(), "RyanPrivacy-Update");
+            var updateRootDir = Path.Combine(Path.GetTempPath(), "RyanPrivacy-Update");
             try
             {
-                if (Directory.Exists(updateDir))
-                {
-                    try { Directory.Delete(updateDir, recursive: true); } catch { }
-                }
+                Directory.CreateDirectory(updateRootDir);
+                // Best-effort cleanup of stale older download runs (silently skip any still-running/AV-locked file!)
+                CleanupOldUpdateStagingDirs(updateRootDir);
+
+                var safeVer = (update.LatestVersion?.ToString() ?? "latest").Replace("..", "").Trim();
+                var updateDir = BuildUniqueUpdateStagingDir(updateRootDir, safeVer);
                 Directory.CreateDirectory(updateDir);
 
                 var safeName = Path.GetFileName(update.AssetName);
                 if (string.IsNullOrWhiteSpace(safeName))
                 {
                     safeName = update.InstallMode == UpdateInstallMode.Installer
-                        ? $"RyanDPI-Setup-{update.LatestVersion}.exe"
-                        : $"RyanDPI-Portable-{update.LatestVersion}.zip";
+                        ? $"RyanPrivacy-Setup-Windows-{safeVer}.exe"
+                        : $"RyanPrivacy-Portable-Windows-{safeVer}.zip";
                 }
 
                 var partPath = Path.Combine(updateDir, safeName + ".part");
@@ -842,9 +844,39 @@ namespace RyanDPI.Services
             }
         }
 
+        public static string BuildUniqueUpdateStagingDir(string rootDir, string versionLabel)
+        {
+            var cleanVer = string.IsNullOrWhiteSpace(versionLabel) ? "update" : versionLabel.Trim();
+            return Path.Combine(rootDir, $"{cleanVer}-{Guid.NewGuid():N}");
+        }
+
+        /// <summary>
+        /// Silent Inno Setup arguments for auto-updates.
+        /// Deliberately omits /RESTARTAPPLICATIONS so Windows Restart Manager never relaunches an older
+        /// binary from a legacy install folder; Inno Setup's [Run] skipifnotsilent launches the new binary directly.
+        /// </summary>
+        public static string[] BuildInnoSilentUpdateArgs() =>
+            new[] { "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/SP-" };
+
+        private static void CleanupOldUpdateStagingDirs(string updateRootDir)
+        {
+            try
+            {
+                foreach (var f in Directory.GetFiles(updateRootDir))
+                {
+                    try { File.Delete(f); } catch { }
+                }
+                foreach (var d in Directory.GetDirectories(updateRootDir))
+                {
+                    try { Directory.Delete(d, recursive: true); } catch { }
+                }
+            }
+            catch { }
+        }
+
         /// <summary>
         /// Launches the verified update cleanly WITHOUT PowerShell AND WITHOUT copying the running EXE into %TEMP%:
-        ///   - Installer mode: runs the SHA-256 verified Inno Setup installer directly with /VERYSILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS.
+        ///   - Installer mode: runs the SHA-256 verified Inno Setup installer directly with /VERYSILENT /CLOSEAPPLICATIONS (Inno [Run] relaunches the new version cleanly).
         ///   - Portable ZIP mode: extracts the SHA-256 verified ZIP into a sibling versioned folder (RyanPrivacy-vX.Y.Z) and launches it directly.
         /// </summary>
         public bool LaunchUpdaterAndPrepareExit(UpdateCheckResult update, string downloadedFilePath)
@@ -865,7 +897,7 @@ namespace RyanDPI.Services
                         UseShellExecute = true,
                         WorkingDirectory = Path.GetDirectoryName(downloadedFilePath) ?? Path.GetTempPath()
                     };
-                    foreach (var a in new[] { "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS", "/SP-" })
+                    foreach (var a in BuildInnoSilentUpdateArgs())
                         psi.ArgumentList.Add(a);
 
                     var proc = Process.Start(psi);

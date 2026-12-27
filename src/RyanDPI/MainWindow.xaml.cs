@@ -22,6 +22,7 @@ namespace RyanDPI
         private RyanDpiSettings _settings;
         private RyanDpiStatus? _currentStatus;
         private bool _isBusy;
+        private bool _isUpdateRunning;
         private bool _isUpdatingLanguage;
         private bool _lastNoticeIsSuccess = true;
         private List<SelfTestCheckResult> _lastSelfTestRaw = new();
@@ -1914,117 +1915,125 @@ namespace RyanDPI
         private async Task CheckAndApplyUpdateAsync(bool isManualCheck)
         {
             var ct = _windowCts.Token;
-            if (ct.IsCancellationRequested) return;
-
-            if (isManualCheck)
-            {
-                SetBusy(true, showProgressCard: false);
-                BtnCheckUpdates.Content = LocalizationService.T("Btn_Checking");
-            }
-
-            UpdateCheckResult check;
-            try
-            {
-                LogService.Info("Checking GitHub Releases for RyanPrivacy updates...");
-                check = await _updater.CheckForUpdateAsync(
-                    dismissedVersion: isManualCheck ? null : _settings.DismissedUpdateVersion,
-                    ct: ct);
-            }
-            catch
-            {
-                if (isManualCheck)
-                {
-                    BtnCheckUpdates.Content = LocalizationService.T("Btn_CheckUpdates");
-                    SetBusy(false);
-                }
-                return;
-            }
-
-            if (ct.IsCancellationRequested) return;
-
-            if (!check.Success)
-            {
-                LogService.Warn($"Update check skipped: {check.ErrorMessage}");
-                if (isManualCheck)
-                {
-                    BtnCheckUpdates.Content = LocalizationService.T("Btn_CheckUpdates");
-                    SetBusy(false);
-                    ShowNotice(LocalizationService.Tf("Update_CheckFailed", check.ErrorMessage ?? ""), isSuccess: false);
-                    NavHome.IsChecked = true;
-                }
-                return;
-            }
-
-            if (!check.UpdateAvailable)
-            {
-                LogService.Info($"RyanDPI v{check.CurrentVersion} is up to date.");
-                if (isManualCheck)
-                {
-                    BtnCheckUpdates.Content = LocalizationService.T("Btn_CheckUpdates");
-                    SetBusy(false);
-                    ShowNotice(LocalizationService.Tf("Update_UpToDate", check.CurrentVersion), isSuccess: true);
-                    NavHome.IsChecked = true;
-                }
-                return;
-            }
-
-            // If user already started an install/uninstall during silent startup check, don't interrupt it
-            if (!isManualCheck && _isBusy)
-            {
-                LogService.Info($"Update v{check.LatestVersion} available, deferring while another task is running.");
-                return;
-            }
-
-            LogService.Info($"New RyanDPI update detected: v{check.CurrentVersion} -> v{check.LatestVersion} ({check.AssetName}, mode={check.InstallMode}).");
-
-            NavHome.IsChecked = true;
-            PanelNotice.Visibility = Visibility.Collapsed;
-            SetBusy(true, showProgressCard: true);
-            BtnCheckUpdates.Content = LocalizationService.T("Btn_Updating");
-            TxtProgressTitle.Text = LocalizationService.Tf("Update_UpdatingTitle", check.LatestVersion!);
-            TxtProgressStep.Text = LocalizationService.T("Update_StartingStep");
-            TxtProgressDetail.Text = LocalizationService.Tf("Update_StartingDetail", check.LatestVersion!);
-            ProgressInstall.Value = 5;
-
-            var progress = new Progress<UpdateProgress>(u =>
-            {
-                TxtProgressTitle.Text = u.Title;
-                TxtProgressStep.Text = u.StepLabel;
-                TxtProgressDetail.Text = u.Detail;
-                ProgressInstall.Value = u.Percent;
-            });
+            if (ct.IsCancellationRequested || _isUpdateRunning) return;
+            _isUpdateRunning = true;
 
             try
             {
-                var (ok, filePath, err) = await _updater.DownloadAndVerifyUpdateAsync(check, progress, ct);
-                if (!ok || string.IsNullOrWhiteSpace(filePath))
+                if (isManualCheck)
                 {
-                    LogService.Error($"Auto-update download failed: {err}");
-                    ShowNotice(LocalizationService.Tf("Update_Failed", check.LatestVersion!, err ?? ""), isSuccess: false);
+                    SetBusy(true, showProgressCard: false);
+                    BtnCheckUpdates.Content = LocalizationService.T("Btn_Checking");
+                }
+
+                UpdateCheckResult check;
+                try
+                {
+                    LogService.Info("Checking GitHub Releases for RyanPrivacy updates...");
+                    check = await _updater.CheckForUpdateAsync(
+                        dismissedVersion: isManualCheck ? null : _settings.DismissedUpdateVersion,
+                        ct: ct);
+                }
+                catch
+                {
+                    if (isManualCheck)
+                    {
+                        BtnCheckUpdates.Content = LocalizationService.T("Btn_CheckUpdates");
+                        SetBusy(false);
+                    }
                     return;
                 }
 
-                var launched = _updater.LaunchUpdaterAndPrepareExit(check, filePath);
-                if (!launched)
+                if (ct.IsCancellationRequested) return;
+
+                if (!check.Success)
                 {
-                    ShowNotice(LocalizationService.Tf("Update_LaunchFailed", check.LatestVersion!), isSuccess: false);
+                    LogService.Warn($"Update check skipped: {check.ErrorMessage}");
+                    if (isManualCheck)
+                    {
+                        BtnCheckUpdates.Content = LocalizationService.T("Btn_CheckUpdates");
+                        SetBusy(false);
+                        ShowNotice(LocalizationService.Tf("Update_CheckFailed", check.ErrorMessage ?? ""), isSuccess: false);
+                        NavHome.IsChecked = true;
+                    }
                     return;
                 }
 
-                // Exit immediately so the detached updater applies the update and relaunches the new version
-                Application.Current.Shutdown();
-            }
-            catch (OperationCanceledException)
-            {
-                // Window closed during download
+                if (!check.UpdateAvailable)
+                {
+                    LogService.Info($"RyanDPI v{check.CurrentVersion} is up to date.");
+                    if (isManualCheck)
+                    {
+                        BtnCheckUpdates.Content = LocalizationService.T("Btn_CheckUpdates");
+                        SetBusy(false);
+                        ShowNotice(LocalizationService.Tf("Update_UpToDate", check.CurrentVersion), isSuccess: true);
+                        NavHome.IsChecked = true;
+                    }
+                    return;
+                }
+
+                // If user already started an install/uninstall during silent startup check, don't interrupt it
+                if (!isManualCheck && _isBusy)
+                {
+                    LogService.Info($"Update v{check.LatestVersion} available, deferring while another task is running.");
+                    return;
+                }
+
+                LogService.Info($"New RyanDPI update detected: v{check.CurrentVersion} -> v{check.LatestVersion} ({check.AssetName}, mode={check.InstallMode}).");
+
+                NavHome.IsChecked = true;
+                PanelNotice.Visibility = Visibility.Collapsed;
+                SetBusy(true, showProgressCard: true);
+                BtnCheckUpdates.Content = LocalizationService.T("Btn_Updating");
+                TxtProgressTitle.Text = LocalizationService.Tf("Update_UpdatingTitle", check.LatestVersion!);
+                TxtProgressStep.Text = LocalizationService.T("Update_StartingStep");
+                TxtProgressDetail.Text = LocalizationService.Tf("Update_StartingDetail", check.LatestVersion!);
+                ProgressInstall.Value = 5;
+
+                var progress = new Progress<UpdateProgress>(u =>
+                {
+                    TxtProgressTitle.Text = u.Title;
+                    TxtProgressStep.Text = u.StepLabel;
+                    TxtProgressDetail.Text = u.Detail;
+                    ProgressInstall.Value = u.Percent;
+                });
+
+                try
+                {
+                    var (ok, filePath, err) = await _updater.DownloadAndVerifyUpdateAsync(check, progress, ct);
+                    if (!ok || string.IsNullOrWhiteSpace(filePath))
+                    {
+                        LogService.Error($"Auto-update download failed: {err}");
+                        ShowNotice(LocalizationService.Tf("Update_Failed", check.LatestVersion!, err ?? ""), isSuccess: false);
+                        return;
+                    }
+
+                    var launched = _updater.LaunchUpdaterAndPrepareExit(check, filePath);
+                    if (!launched)
+                    {
+                        ShowNotice(LocalizationService.Tf("Update_LaunchFailed", check.LatestVersion!), isSuccess: false);
+                        return;
+                    }
+
+                    // Exit immediately so the detached updater applies the update and relaunches the new version
+                    Application.Current.Shutdown();
+                }
+                catch (OperationCanceledException)
+                {
+                    // Window closed during download
+                }
+                finally
+                {
+                    if (!ct.IsCancellationRequested)
+                    {
+                        BtnCheckUpdates.Content = LocalizationService.T("Btn_CheckUpdates");
+                        SetBusy(false);
+                    }
+                }
             }
             finally
             {
-                if (!ct.IsCancellationRequested)
-                {
-                    BtnCheckUpdates.Content = LocalizationService.T("Btn_CheckUpdates");
-                    SetBusy(false);
-                }
+                _isUpdateRunning = false;
             }
         }
 
