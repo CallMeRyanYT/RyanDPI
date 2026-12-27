@@ -17,6 +17,8 @@ class UsqueProcessManager(private val context: Context) {
     private val running = AtomicBoolean(false)
     @Volatile
     private var process: Process? = null
+    @Volatile
+    private var lastListenPort: Int = -1
     private var monitorThread: Thread? = null
 
     fun resolveBinaryFile(): File = File(context.applicationInfo.nativeLibraryDir, "libusque.so")
@@ -93,6 +95,7 @@ class UsqueProcessManager(private val context: Context) {
             val proc = pb.start()
 
             process = proc
+            lastListenPort = listenPort
             running.set(true)
 
             monitorThread = Thread({
@@ -141,18 +144,49 @@ class UsqueProcessManager(private val context: Context) {
         return running.get() && isAlive(p)
     }
 
+    fun isHealthy(port: Int = lastListenPort): Boolean {
+        if (!isRunning()) return false
+        if (port <= 0) return true
+        return isPortListening(port, 250)
+    }
+
     fun stop() {
         running.set(false)
         val p = process
+        val port = lastListenPort
         process = null
         if (p != null) {
             runCatching { p.destroy() }
             runCatching {
-                Thread.sleep(100)
-                if (isAlive(p)) p.destroyForcibly()
+                if (!p.waitFor(900, TimeUnit.MILLISECONDS)) {
+                    p.destroyForcibly()
+                    p.waitFor(500, TimeUnit.MILLISECONDS)
+                }
             }
         }
+        if (port > 0) {
+            waitUntilPortReleased(port, timeoutMs = 1200L)
+        }
         monitorThread = null
+    }
+
+    private fun isPortListening(port: Int, timeoutMs: Int): Boolean {
+        return try {
+            Socket().use { s ->
+                s.connect(InetSocketAddress("127.0.0.1", port), timeoutMs)
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun waitUntilPortReleased(port: Int, timeoutMs: Long) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (!isPortListening(port, 120)) return
+            runCatching { Thread.sleep(50) }
+        }
     }
 
     private fun isAlive(p: Process): Boolean {

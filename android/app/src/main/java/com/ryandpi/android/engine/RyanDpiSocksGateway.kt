@@ -65,10 +65,11 @@ class RyanDpiSocksGateway(
     private val activeUdpSessions = ConcurrentHashMap.newKeySet<UdpRelaySession>()
 
     // Transient short-lived handshake workers only (handshake takes <0.5ms on loopback, then hands off to NIO Selector)
+    // CallerRunsPolicy prevents Dropped/RejectedExecution bursts when dozens of apps wake simultaneously on Wi-Fi reconnect.
     private val handshakeExecutor: ExecutorService = ThreadPoolExecutor(
-        0, 32, 15L, TimeUnit.SECONDS, LinkedBlockingQueue(256),
+        0, 32, 15L, TimeUnit.SECONDS, LinkedBlockingQueue(512),
         { r -> Thread(r, "ryandpi-hs").apply { isDaemon = true } },
-        ThreadPoolExecutor.AbortPolicy()
+        ThreadPoolExecutor.CallerRunsPolicy()
     ).apply { allowCoreThreadTimeOut(true) }
 
     // Bounded DoH network lookup pool (only hit on DNS cache misses)
@@ -106,11 +107,18 @@ class RyanDpiSocksGateway(
         }
 
         acceptThread = Thread({
-            while (running.get()) {
+            while (running.get() && ssc.isOpen) {
                 val client = try {
                     ssc.accept()
                 } catch (_: IOException) {
-                    break
+                    if (!running.get() || !ssc.isOpen) break
+                    // Transient accept error (e.g. client reset or temporary EMFILE): NEVER kill the gateway!
+                    runCatching { Thread.sleep(50) }
+                    continue
+                } catch (_: Throwable) {
+                    if (!running.get() || !ssc.isOpen) break
+                    runCatching { Thread.sleep(50) }
+                    continue
                 }
                 if (client == null) continue
                 configureTcpChannel(client, blocking = true)
@@ -154,6 +162,36 @@ class RyanDpiSocksGateway(
         runCatching { dohResolver.close() }
     }
 
+    fun isHealthy(): Boolean {
+        if (!running.get()) return false
+        val ssc = serverChannel ?: return false
+        if (!ssc.isOpen) return false
+        if (acceptThread?.isAlive != true) return false
+        if (tcpRelayThread?.isAlive != true) return false
+        if (udpRelayThread?.isAlive != true) return false
+        return true
+    }
+
+    /**
+     * Called on physical Wi-Fi <-> Cellular handoff or Wi-Fi IP change.
+     * Flushes stale TCP/UDP relay sockets bound to the previous dead interface so apps immediately
+     * reconnect on the new interface instead of hanging for up to 180 seconds.
+     */
+    fun onNetworkChanged() {
+        dohResolver.onNetworkChanged()
+        for (pair in activeTcpPairs) {
+            pair.close()
+        }
+        for (sess in activeUdpSessions) {
+            // Drop stale upstream UDP relays bound to the old physical interface while keeping local DNS sessions responsive
+            if (sess.upUdp != null || sess.upCtrl != null) {
+                sess.close()
+            }
+        }
+        runCatching { tcpSelector?.wakeup() }
+        runCatching { udpSelector?.wakeup() }
+    }
+
     /**
      * Aggressively sweeps idle TCP/UDP relay sessions when Android signals memory pressure (onTrimMemory).
      */
@@ -177,6 +215,7 @@ class RyanDpiSocksGateway(
     private fun configureTcpChannel(ch: SocketChannel, blocking: Boolean) {
         runCatching { ch.configureBlocking(blocking) }
         runCatching { ch.setOption(StandardSocketOptions.TCP_NODELAY, true) }
+        runCatching { ch.setOption(StandardSocketOptions.SO_KEEPALIVE, true) }
         runCatching { ch.setOption(StandardSocketOptions.SO_RCVBUF, 65536) }
         runCatching { ch.setOption(StandardSocketOptions.SO_SNDBUF, 65536) }
         if (blocking) {
@@ -458,8 +497,9 @@ class RyanDpiSocksGateway(
 
             val readyCount = try {
                 sel.select(5_000L)
-            } catch (_: Exception) {
-                if (!running.get()) break
+            } catch (_: Throwable) {
+                if (!running.get() || !sel.isOpen) break
+                runCatching { Thread.sleep(25) }
                 continue
             }
 
@@ -676,8 +716,9 @@ class RyanDpiSocksGateway(
 
             val readyCount = try {
                 sel.select(5_000L)
-            } catch (_: Exception) {
-                if (!running.get()) break
+            } catch (_: Throwable) {
+                if (!running.get() || !sel.isOpen) break
+                runCatching { Thread.sleep(25) }
                 continue
             }
 

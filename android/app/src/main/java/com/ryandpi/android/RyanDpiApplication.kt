@@ -17,8 +17,8 @@ class RyanDpiApplication : Application() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
-            // Keep UI memory footprint lean so Android LMKD never kills background apps like YouTube Shorts
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+            // Keep UI memory footprint lean when backgrounded so Android LMKD never kills media apps
             System.gc()
         }
     }

@@ -11,7 +11,11 @@ import com.ryandpi.android.engine.RyanDpiSocksGateway
 import com.ryandpi.android.network.DpiStrategyScanner
 import com.ryandpi.android.network.SelfTestEngine
 import com.ryandpi.android.network.UpdateChecker
+import com.ryandpi.android.service.CrashRecoveryPolicy
+import com.ryandpi.android.service.TProxyConfigBuilder
+import com.ryandpi.android.service.VpnRoutePlanner
 import com.ryandpi.android.ui.StringsRepository
+import com.ryandpi.android.vpn.ActiveTunnelEngineMode
 import com.ryandpi.android.vpn.AmneziaWgParams
 import com.ryandpi.android.vpn.AmneziaWgUdpObfuscatorProxy
 import com.ryandpi.android.vpn.VpnConfigParser
@@ -599,7 +603,7 @@ class RyanDpiAndroidTests {
         assertEquals(BypassProfile.TURKEY_BTK, trPreset.bypassProfile)
         assertFalse(trPreset.udpBypass)
         assertFalse(trPreset.showLiveTrafficNotification)
-        assertTrue(trPreset.buildCiadpiArgList().contains("256"))
+        assertTrue(trPreset.buildCiadpiArgList().contains("512"))
         assertTrue(trPreset.buildCiadpiArgList().contains("16384"))
 
         val ruPreset = RyanDpiSettings().withRegionPreset(RegionPreset.RUSSIA)
@@ -624,5 +628,230 @@ class RyanDpiAndroidTests {
         assertEquals("1.2.3.4", ep!!.host)
         assertEquals(1080, ep.port)
         assertNull(RyanDpiSettings.parseSocksEndpoint("bad-endpoint"))
+    }
+
+    @Test
+    fun vpnRoutePlannerExcludesLanAndPreservesVirtualDnsAndPublicInternet() {
+        val withDns = VpnRoutePlanner.computePublicIpv4Routes(includeVirtualDnsSubnet = true)
+        val withoutDns = VpnRoutePlanner.computePublicIpv4Routes(includeVirtualDnsSubnet = false)
+
+        // Compact non-empty CIDR set
+        assertTrue("Expected compact public IPv4 route list, got ${withDns.size}", withDns.size in 15..50)
+
+        // Private Wi-Fi LAN, link-local, loopback, mDNS/multicast, and broadcast MUST stay off tun0
+        val mustExclude = listOf(
+            "0.0.0.0", "10.0.0.1", "10.1.2.3", "127.0.0.1",
+            "169.254.1.1", "172.16.0.1", "172.31.255.254",
+            "192.168.0.1", "192.168.1.1", "192.168.43.128",
+            "224.0.0.251", "239.255.255.250", "255.255.255.255"
+        )
+        for (ip in mustExclude) {
+            assertFalse("LAN/local IP $ip must NOT be routed into tun0", VpnRoutePlanner.ipMatchesAnyRoute(ip, withDns))
+            assertFalse("LAN/local IP $ip must NOT be routed into tun0 (public-only)", VpnRoutePlanner.ipMatchesAnyRoute(ip, withoutDns))
+        }
+
+        // Virtual Encrypted DoH DNS (10.10.10.1 / 10.10.10.2) MUST enter tun0 when DoH is active
+        assertTrue(VpnRoutePlanner.ipMatchesAnyRoute(RyanDpiSettings.VIRTUAL_TUN_IPV4, withDns))
+        assertTrue(VpnRoutePlanner.ipMatchesAnyRoute(RyanDpiSettings.VIRTUAL_DNS_IPV4, withDns))
+        assertFalse(VpnRoutePlanner.ipMatchesAnyRoute(RyanDpiSettings.VIRTUAL_DNS_IPV4, withoutDns))
+
+        // Public internet IPs (Cloudflare, Google, Discord, Roblox, YouTube) MUST enter tun0
+        val mustInclude = listOf(
+            "1.1.1.1", "8.8.8.8", "9.9.9.9", "162.159.128.233",
+            "128.116.13.3", "142.250.185.78", "104.16.0.1", "89.39.107.185"
+        )
+        for (ip in mustInclude) {
+            assertTrue("Public IP $ip MUST be routed into tun0", VpnRoutePlanner.ipMatchesAnyRoute(ip, withDns))
+            assertTrue("Public IP $ip MUST be routed into tun0 (public-only)", VpnRoutePlanner.ipMatchesAnyRoute(ip, withoutDns))
+        }
+
+        // IPv6 route must only cover global unicast 2000::/3 (never ::/0 which swallows fe80:: Wi-Fi RA/NDP)
+        assertEquals("2000::", VpnRoutePlanner.GLOBAL_UNICAST_IPV6_ROUTE.address)
+        assertEquals(3, VpnRoutePlanner.GLOBAL_UNICAST_IPV6_ROUTE.prefixLength)
+    }
+
+    @Test
+    fun tproxyConfigBuilderEnforcesSafeArm64FiberStackAndTimeouts() {
+        val dpiYaml = TProxyConfigBuilder.buildYaml(
+            settings = RyanDpiSettings(activeEngineMode = ActiveTunnelEngineMode.DPI_BYPASS),
+            socksHost = "127.0.0.1",
+            socksPort = 1080
+        )
+        assertTrue("DPI MTU must be 1400", dpiYaml.contains("mtu: 1400"))
+        assertTrue("task-stack-size must be safe 86016 (regression guard against 24576 SIGSEGV!)", dpiYaml.contains("task-stack-size: 86016"))
+        assertFalse("Never regress to 24576 fiber stack", dpiYaml.contains("task-stack-size: 24576"))
+        assertTrue(dpiYaml.contains("tcp-buffer-size: 65536"))
+        assertTrue(dpiYaml.contains("udp-recv-buffer-size: 65536"))
+        assertTrue(dpiYaml.contains("connect-timeout: 10000"))
+        assertTrue(dpiYaml.contains("udp-read-write-timeout: 60000"))
+
+        val vpnYaml = TProxyConfigBuilder.buildYaml(
+            settings = RyanDpiSettings(activeEngineMode = ActiveTunnelEngineMode.RYAN_VPN),
+            socksHost = "127.0.0.1",
+            socksPort = 1089
+        )
+        assertTrue("RyanVPN MTU must be 1280", vpnYaml.contains("mtu: 1280"))
+        assertTrue(vpnYaml.contains("port: 1089"))
+        assertTrue(vpnYaml.contains("task-stack-size: 86016"))
+    }
+
+    @Test
+    fun crashRecoveryPolicyUsesBoundedBackoffResetsAfterStabilityAndClassifiesFatalErrors() {
+        val policy = CrashRecoveryPolicy(stableResetMs = 60_000L)
+        assertEquals(500L, policy.recordFailureAndNextBackoffMs(1_000L))
+        assertEquals(1500L, policy.recordFailureAndNextBackoffMs(2_000L))
+        assertEquals(3000L, policy.recordFailureAndNextBackoffMs(4_000L))
+        assertEquals(8000L, policy.recordFailureAndNextBackoffMs(8_000L))
+        assertEquals(15000L, policy.recordFailureAndNextBackoffMs(17_000L))
+        assertEquals(30000L, policy.recordFailureAndNextBackoffMs(33_000L))
+        assertEquals("Backoff must cap at 30s and never give up permanently", 30000L, policy.recordFailureAndNextBackoffMs(40_000L))
+
+        // After >=60s without failure, backoff resets cleanly to 500ms
+        policy.recordHealthy(105_000L)
+        assertEquals(0, policy.getConsecutiveFailures())
+        assertEquals(500L, policy.recordFailureAndNextBackoffMs(106_000L))
+
+        // Fatal vs transient startup classification
+        assertTrue(CrashRecoveryPolicy.isFatalStartupError("VPN permission not granted. Open RyanPrivacy."))
+        assertTrue(CrashRecoveryPolicy.isFatalStartupError("Native DPI binary not found at /data/app/..."))
+        assertTrue(CrashRecoveryPolicy.isFatalStartupError("No RyanVPN profile selected."))
+        assertTrue(CrashRecoveryPolicy.isFatalStartupError("Invalid Custom SOCKS5 endpoint."))
+        assertFalse(CrashRecoveryPolicy.isFatalStartupError("ciadpi failed to listen on 127.0.0.1:1081"))
+        assertFalse(CrashRecoveryPolicy.isFatalStartupError("Encrypted DoH gateway failed to start: Address already in use"))
+    }
+
+    @Test
+    fun dohResolverSuppressesAaaaWhenIpv6DisabledAndHandlesNetworkChange() {
+        val resolver = DohDnsResolver(
+            endpoints = listOf(DohProvider.CLOUDFLARE.endpointUrl),
+            suppressAaaa = true
+        )
+        try {
+            // Build an AAAA (qtype=28) query for discord.com
+            val aQuery = SelfTestEngine.buildDnsAQuery("discord.com")
+            val aaaaQuery = aQuery.copyOf()
+            aaaaQuery[aaaaQuery.size - 4] = 0x00
+            aaaaQuery[aaaaQuery.size - 3] = 28.toByte()
+            aaaaQuery[0] = 0x3C
+            aaaaQuery[1] = 0xC3.toByte()
+
+            assertTrue(resolver.isAaaaQuery(aaaaQuery))
+            val t0 = System.nanoTime()
+            val resp = resolver.lookupCached(aaaaQuery)
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            assertNotNull("AAAA query must be answered inline with clean NODATA when IPv6 is disabled", resp)
+            assertEquals(0x3C.toByte(), resp!![0])
+            assertEquals(0xC3.toByte(), resp[1])
+            assertEquals("RCODE must be 0 (NOERROR)", 0, resp[3].toInt() and 0x0F)
+            assertEquals("ANCOUNT must be 0 (NODATA)", 0, ((resp[6].toInt() and 0xFF) shl 8) or (resp[7].toInt() and 0xFF))
+            assertTrue("Inline AAAA NODATA must take <15ms, got ${elapsedMs}ms", elapsedMs < 15L)
+
+            // onNetworkChanged must cleanly evict pools & clear in-flight state without throwing
+            resolver.onNetworkChanged()
+        } finally {
+            resolver.close()
+        }
+    }
+
+    @Test
+    fun settingsCrossProcessJsonRoundTripPreservesAllFields() {
+        val original = RyanDpiSettings(
+            isDarkTheme = false,
+            language = "tr",
+            regionConfigured = true,
+            region = RegionPreset.TURKEY,
+            brazilTunnel = BrazilTunnelMode.CUSTOM_SOCKS5,
+            brazilIncludeBrowsers = true,
+            customSocksEndpoint = "1.2.3.4:1080",
+            customSocksUsername = "user1",
+            customSocksPassword = "pw1",
+            dnsMode = DnsMode.ENCRYPTED_DOH,
+            dohProvider = DohProvider.QUAD9,
+            bypassProfile = BypassProfile.CUSTOM,
+            customStrategyArgs = "--tlsrec 1+s --split 1",
+            udpBypass = true,
+            discordScreenShareSafeMode = true,
+            ipv6Enabled = true,
+            permanentAlwaysOn = true,
+            showLiveTrafficNotification = true,
+            autoStartOnBoot = true,
+            autoCheckUpdates = false,
+            splitTunnelMode = com.ryandpi.android.engine.SplitTunnelMode.ONLY_SELECTED,
+            excludedPackages = setOf("com.bank.app", "com.game.fps"),
+            selectedOnlyPackages = setOf("com.discord", "com.discord.phoenix"),
+            activeEngineMode = ActiveTunnelEngineMode.RYAN_VPN,
+            activeStrategyLabel = "TR Zero-Lag (24ms)"
+        )
+        val json = RyanDpiSettings.toJsonObject(original)
+        val restored = RyanDpiSettings.fromJsonObject(JSONObject(json.toString()))
+        assertEquals(original, restored)
+    }
+
+    @Test
+    fun socksGatewayHealthAndNetworkChangeFlushWorkCleanly() {
+        val mockUpstream = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val mockThread = Thread {
+            while (!mockUpstream.isClosed) {
+                val s = try { mockUpstream.accept() } catch (_: Exception) { break }
+                Thread {
+                    s.use { sock ->
+                        runCatching {
+                            val inp = DataInputStream(sock.getInputStream())
+                            val out = sock.getOutputStream()
+                            inp.readUnsignedByte()
+                            inp.readFully(ByteArray(inp.readUnsignedByte()))
+                            out.write(byteArrayOf(0x05, 0x00)); out.flush()
+                            inp.readUnsignedByte(); inp.readUnsignedByte(); inp.readUnsignedByte()
+                            val atyp = inp.readUnsignedByte()
+                            when (atyp) {
+                                0x01 -> inp.readFully(ByteArray(4))
+                                0x04 -> inp.readFully(ByteArray(16))
+                                0x03 -> inp.readFully(ByteArray(inp.readUnsignedByte()))
+                            }
+                            inp.readUnsignedShort()
+                            out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80)); out.flush()
+                            val buf = ByteArray(1024)
+                            while (true) {
+                                val n = inp.read(buf)
+                                if (n <= 0) break
+                                out.write(buf, 0, n); out.flush()
+                            }
+                        }
+                    }
+                }.start()
+            }
+        }.apply { isDaemon = true; start() }
+
+        val resolver = DohDnsResolver(listOf(DohProvider.CLOUDFLARE.endpointUrl))
+        val gateway = RyanDpiSocksGateway(0, mockUpstream.localPort, resolver)
+        assertFalse(gateway.isHealthy())
+        gateway.start()
+        try {
+            assertTrue("Gateway must report healthy while running", gateway.isHealthy())
+            gateway.onNetworkChanged()
+            assertTrue("Gateway must remain healthy immediately after onNetworkChanged()", gateway.isHealthy())
+
+            // Fresh TCP connection immediately after onNetworkChanged() must succeed cleanly
+            Socket("127.0.0.1", gateway.boundPort).use { sock ->
+                sock.soTimeout = 3000
+                val out = sock.getOutputStream()
+                val inp = DataInputStream(sock.getInputStream())
+                out.write(byteArrayOf(0x05, 0x01, 0x00)); out.flush()
+                assertEquals(0x05, inp.readUnsignedByte())
+                assertEquals(0x00, inp.readUnsignedByte())
+                out.write(byteArrayOf(0x05, 0x01, 0x00, 0x01, 1, 1, 1, 1, 0x01, 0xBB.toByte())); out.flush()
+                assertEquals(0x05, inp.readUnsignedByte())
+                assertEquals(0x00, inp.readUnsignedByte())
+                inp.readFully(ByteArray(8))
+                out.write("OK".toByteArray()); out.flush()
+                val echo = ByteArray(2)
+                inp.readFully(echo)
+                assertEquals("OK", String(echo))
+            }
+        } finally {
+            gateway.stop()
+            assertFalse("Gateway must report unhealthy after stop()", gateway.isHealthy())
+            runCatching { mockUpstream.close() }
+        }
     }
 }

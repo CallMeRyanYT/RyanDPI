@@ -207,6 +207,7 @@ fun RyanDpiMainScreen(
                     settings = settings,
                     vpnState = vpnState,
                     strings = s,
+                    isBatteryUnrestricted = isBatteryUnrestricted,
                     selfTestResults = selfTestResults,
                     isTesting = isTesting,
                     strategyScanResults = strategyScanResults,
@@ -216,6 +217,7 @@ fun RyanDpiMainScreen(
                     updateDownloadPct = updateDownloadPct,
                     updateStatusMsg = updateStatusMsg,
                     onToggleConnection = onToggleConnection,
+                    onRequestBatteryWhitelist = onRequestBatteryWhitelist,
                     onRunSelfTest = onRunSelfTest,
                     onRunStrategyScan = onRunStrategyScan,
                     onStartUpdateDownload = onStartUpdateDownload,
@@ -487,6 +489,7 @@ private fun HomeTab(
     settings: RyanDpiSettings,
     vpnState: VpnUiState,
     strings: AppStrings,
+    isBatteryUnrestricted: Boolean,
     selfTestResults: List<SelfTestItem>,
     isTesting: Boolean,
     strategyScanResults: List<StrategyScanEntry>,
@@ -496,6 +499,7 @@ private fun HomeTab(
     updateDownloadPct: Int?,
     updateStatusMsg: String?,
     onToggleConnection: () -> Unit,
+    onRequestBatteryWhitelist: () -> Unit,
     onRunSelfTest: () -> Unit,
     onRunStrategyScan: () -> Unit,
     onStartUpdateDownload: (AndroidUpdateInfo) -> Unit,
@@ -512,6 +516,59 @@ private fun HomeTab(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // One-Tap Battery Optimization Banner (prevents Samsung/Xiaomi/OnePlus/Pixel OEM killer from dropping VPN)
+        if (!isBatteryUnrestricted) {
+            Surface(
+                onClick = onRequestBatteryWhitelist,
+                shape = RoundedCornerShape(14.dp),
+                color = c.bgCard,
+                border = BorderStroke(1.dp, c.warning.copy(alpha = 0.65f))
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 13.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.BatteryChargingFull,
+                        contentDescription = null,
+                        tint = c.warning,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = strings.batteryRestrictedLabel,
+                            color = c.warning,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Tap to allow Unrestricted background mode so Android never kills RyanPrivacy.",
+                            color = c.textSecondary,
+                            fontSize = 11.sp,
+                            lineHeight = 14.5.sp
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(c.warning.copy(alpha = 0.16f))
+                            .border(1.dp, c.warning.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 9.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = "Fix",
+                            color = c.warning,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                }
+            }
+        }
+
         // Optional GitHub Update Banner
         if (updateInfo != null && updateInfo.updateAvailable) {
             Surface(

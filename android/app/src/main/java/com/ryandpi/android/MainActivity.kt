@@ -492,7 +492,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onOpenGithub = {
                         runCatching {
-                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/CallMeRyanYT/RyanDPI")))
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/CallMeRyanYT/RyanPrivacy")))
                         }
                     },
                     onLoadInstalledApps = {

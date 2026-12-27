@@ -26,7 +26,7 @@ class BootReceiver : BroadcastReceiver() {
         val userWants = RyanDpiSettings.getUserWantsConnected(context)
 
         val shouldStart = when {
-            isRevive -> settings.permanentAlwaysOn && userWants
+            isRevive -> userWants
             isUpdate -> settings.permanentAlwaysOn || settings.autoStartOnBoot || userWants
             isBoot -> settings.permanentAlwaysOn || settings.autoStartOnBoot
             else -> false
@@ -35,8 +35,9 @@ class BootReceiver : BroadcastReceiver() {
 
         // Only auto-start if the user has already granted Android VPN permission
         if (VpnService.prepare(context) == null) {
-            LogRepository.info("Auto-starting RyanDPI ($action, permanent=${settings.permanentAlwaysOn}).")
+            LogRepository.info("Auto-starting RyanPrivacy ($action, permanent=${settings.permanentAlwaysOn}).")
             runCatching { RyanDpiVpnService.startService(context) }
+                .onFailure { err -> LogRepository.warn("Auto-start deferred by Android OS: ${err.message}") }
         } else {
             LogRepository.warn("Auto-start skipped: Android VPN permission requires user confirmation.")
         }

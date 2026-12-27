@@ -14,8 +14,10 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -57,6 +59,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 class RyanDpiVpnService : VpnService() {
@@ -68,11 +71,14 @@ class RyanDpiVpnService : VpnService() {
         const val ACTION_STOP = "com.ryandpi.android.action.STOP"
         const val ACTION_RESTART = "com.ryandpi.android.action.RESTART"
         const val EXTRA_VPN_PROFILE_ID = "com.ryandpi.android.extra.VPN_PROFILE_ID"
+        private const val EXTRA_STARTED_AS_FGS = "com.ryandpi.android.extra.STARTED_AS_FGS"
 
         private const val NOTIFICATION_CHANNEL_ID = "ryandpi_vpn_tunnel"
         private const val NOTIFICATION_ID = 1080
         private const val FOREGROUND_STATS_INTERVAL_MS = 1500L
         private const val BACKGROUND_NOTIF_INTERVAL_MS = 5000L
+        private const val HEALTH_WATCHDOG_INTERVAL_MS = 15_000L
+        private const val NETWORK_HANDOFF_DEBOUNCE_MS = 600L
 
         private val DISCORD_PACKAGES = listOf(
             "com.discord",
@@ -120,7 +126,15 @@ class RyanDpiVpnService : VpnService() {
         fun stopService(context: Context) {
             RyanDpiSettings.setUserWantsConnected(context, false)
             val intent = Intent(context, RyanDpiVpnService::class.java).setAction(ACTION_STOP)
-            context.startService(intent)
+            try {
+                context.startService(intent)
+            } catch (_: IllegalStateException) {
+                // Android 8+ background start restriction: deliver stop cleanly via FGS with immediate stopSelf()
+                intent.putExtra(EXTRA_STARTED_AS_FGS, true)
+                runCatching { ContextCompat.startForegroundService(context, intent) }
+            } catch (_: Exception) {
+                // Service not running
+            }
         }
 
         fun restartService(context: Context) {
@@ -150,8 +164,7 @@ class RyanDpiVpnService : VpnService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lifecycleLock = Any()
     private val recoveringChild = AtomicBoolean(false)
-    private var childCrashWindowStartMs: Long = 0L
-    private var childCrashCountInWindow: Int = 0
+    private val crashRecoveryPolicy = CrashRecoveryPolicy()
 
     private var ciadpiManager: CiadpiProcessManager? = null
     private var usqueManager: UsqueProcessManager? = null
@@ -161,13 +174,19 @@ class RyanDpiVpnService : VpnService() {
     private var dohResolver: DohDnsResolver? = null
     private var tunInterface: ParcelFileDescriptor? = null
     private var statsJob: Job? = null
+    private var watchdogJob: Job? = null
+    private var networkChangeJob: Job? = null
+    private var retryStartJob: Job? = null
     private var activeSettings: RyanDpiSettings? = null
 
     private val screenInteractiveFlow = MutableStateFlow(true)
     private var screenReceiverRegistered: Boolean = false
     private var uiVisibilityReceiverRegistered: Boolean = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
-    private var lastNetworkHandle: Long = -1L
+    private val physicalNetworks = ConcurrentHashMap<Long, Network>()
+    @Volatile private var activePhysicalHandle: Long = -1L
+    @Volatile private var activePhysicalTransport: String = ""
+    @Volatile private var activePhysicalLinkSig: String = ""
     private var lastNotifSummary: String = ""
     private var reconnectCount: Int = 0
 
@@ -221,11 +240,10 @@ class RyanDpiVpnService : VpnService() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        val aggressive = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
-        socksGateway?.trimMemory(aggressive)
-        dohResolver?.trimMemory(aggressive)
-        if (aggressive) {
-            System.gc()
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+            val aggressive = level > ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+            socksGateway?.trimMemory(aggressive)
+            dohResolver?.trimMemory(aggressive)
         }
     }
 
@@ -233,10 +251,17 @@ class RyanDpiVpnService : VpnService() {
         when (intent?.action) {
             ACTION_STOP -> {
                 RyanDpiSettings.setUserWantsConnected(this, false)
+                retryStartJob?.cancel()
+                retryStartJob = null
+                if (intent.getBooleanExtra(EXTRA_STARTED_AS_FGS, false)) {
+                    promoteToForeground(connecting = false)
+                }
                 serviceScope.launch { stopTunnel(stopSelfService = true) }
             }
             ACTION_RESTART -> {
                 RyanDpiSettings.setUserWantsConnected(this, true)
+                retryStartJob?.cancel()
+                retryStartJob = null
                 promoteToForeground(connecting = true)
                 serviceScope.launch {
                     stopTunnel(stopSelfService = false)
@@ -248,6 +273,8 @@ class RyanDpiVpnService : VpnService() {
                 val cur = RyanDpiSettings.load(this)
                 RyanDpiSettings.save(this, cur.copy(activeEngineMode = ActiveTunnelEngineMode.DPI_BYPASS))
                 RyanDpiSettings.setUserWantsConnected(this, true)
+                retryStartJob?.cancel()
+                retryStartJob = null
                 promoteToForeground(connecting = true)
                 serviceScope.launch {
                     stopTunnel(stopSelfService = false)
@@ -261,6 +288,8 @@ class RyanDpiVpnService : VpnService() {
                 val cur = RyanDpiSettings.load(this)
                 RyanDpiSettings.save(this, cur.copy(activeEngineMode = ActiveTunnelEngineMode.RYAN_VPN))
                 RyanDpiSettings.setUserWantsConnected(this, true)
+                retryStartJob?.cancel()
+                retryStartJob = null
                 promoteToForeground(connecting = true)
                 serviceScope.launch {
                     stopTunnel(stopSelfService = false)
@@ -268,10 +297,23 @@ class RyanDpiVpnService : VpnService() {
                     startTunnel()
                 }
             }
-            ACTION_START, SERVICE_INTERFACE, null -> {
+            ACTION_START, SERVICE_INTERFACE -> {
                 RyanDpiSettings.setUserWantsConnected(this, true)
+                retryStartJob?.cancel()
+                retryStartJob = null
                 promoteToForeground(connecting = true)
                 serviceScope.launch { startTunnel() }
+            }
+            null -> {
+                // START_STICKY OS revival after process kill: ONLY reconnect if user actually wanted VPN active!
+                if (RyanDpiSettings.getUserWantsConnected(this) && VpnService.prepare(this) == null) {
+                    LogRepository.info("Android restarted :vpn service (START_STICKY) — restoring tunnel seamlessly.")
+                    promoteToForeground(connecting = true)
+                    serviceScope.launch { startTunnel() }
+                } else {
+                    stopForegroundCompat()
+                    stopSelf()
+                }
             }
         }
         return START_STICKY
@@ -279,9 +321,9 @@ class RyanDpiVpnService : VpnService() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val settings = RyanDpiSettings.load(this)
-        if (settings.permanentAlwaysOn && RyanDpiSettings.getUserWantsConnected(this)) {
-            LogRepository.info("App swiped from Recents — Permanent Always-On keeping RyanDPI active!")
-            schedulePermanentRevive(delayMs = 1200L)
+        if (RyanDpiSettings.getUserWantsConnected(this) && settings.permanentAlwaysOn) {
+            LogRepository.info("App swiped from Recents — Permanent Always-On keeping RyanPrivacy active!")
+            schedulePermanentRevive(delayMs = 1500L)
         }
         super.onTaskRemoved(rootIntent)
     }
@@ -289,13 +331,14 @@ class RyanDpiVpnService : VpnService() {
     override fun onRevoke() {
         LogRepository.warn("VPN permission revoked by system or another VPN app.")
         RyanDpiSettings.setUserWantsConnected(this, false)
+        retryStartJob?.cancel()
+        retryStartJob = null
         serviceScope.launch { stopTunnel(stopSelfService = true) }
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        val settings = RyanDpiSettings.load(this)
-        val shouldRevive = settings.permanentAlwaysOn && RyanDpiSettings.getUserWantsConnected(this)
+        val shouldRevive = RyanDpiSettings.getUserWantsConnected(this)
         unregisterNetworkWatcher()
         if (screenReceiverRegistered) {
             runCatching { unregisterReceiver(screenReceiver) }
@@ -309,26 +352,18 @@ class RyanDpiVpnService : VpnService() {
         stopTunnelSync()
         serviceScope.cancel()
         if (shouldRevive && VpnService.prepare(this) == null) {
-            LogRepository.warn("Service destroyed by OS under Permanent Always-On — scheduling immediate revive.")
-            schedulePermanentRevive(delayMs = 1500L)
+            LogRepository.warn("Service destroyed unexpectedly by OS while active — scheduling automatic revive.")
+            schedulePermanentRevive(delayMs = 2000L)
         }
         super.onDestroy()
     }
 
     private fun schedulePermanentRevive(delayMs: Long) {
-        // Rate-limit automatic revives (max 3 per 60s) so a persistent OS restriction never drains battery
-        val prefs = getSharedPreferences("ryandpi_revive_guard", Context.MODE_PRIVATE)
-        val now = System.currentTimeMillis()
-        val windowStart = prefs.getLong("window_start", 0L)
-        val count = if (now - windowStart > 60_000L) 0 else prefs.getInt("count", 0)
-        if (count >= 3) {
-            LogRepository.warn("Permanent Always-On revive throttled (3 attempts in 60s); waiting for user or boot.")
+        // Cross-process atomic rate-limit (max 5 attempts per 2 min) so OEM restrictions never drain battery
+        if (!RyanDpiSettings.checkAndRecordReviveAttempt(this, maxAttempts = 5, windowMs = 120_000L)) {
+            LogRepository.warn("Automatic revive throttled (5 attempts in 2 min); waiting for user or network/boot.")
             return
         }
-        prefs.edit()
-            .putLong("window_start", if (count == 0) now else windowStart)
-            .putInt("count", count + 1)
-            .apply()
 
         runCatching {
             val reviveIntent = Intent(this, BootReceiver::class.java).setAction(BootReceiver.ACTION_REVIVE)
@@ -339,12 +374,43 @@ class RyanDpiVpnService : VpnService() {
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
             val am = getSystemService(AlarmManager::class.java)
-            am?.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + delayMs, pi)
+            val triggerAt = SystemClock.elapsedRealtime() + delayMs
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                am?.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            } else {
+                am?.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+            }
         }
     }
 
     private fun failStartupAndStop(err: String, engineMode: ActiveTunnelEngineMode = ActiveTunnelEngineMode.DPI_BYPASS) {
-        // Clear userWantsConnected on fatal config/binary/permission error so Permanent Always-On never loops
+        val isFatal = CrashRecoveryPolicy.isFatalStartupError(err) || VpnService.prepare(this) != null
+        val userWants = RyanDpiSettings.getUserWantsConnected(this)
+
+        if (!isFatal && userWants) {
+            val backoffMs = crashRecoveryPolicy.recordFailureAndNextBackoffMs(SystemClock.elapsedRealtime())
+            LogRepository.warn("Transient startup issue: $err — retrying automatically in ${backoffMs}ms (keeping VPN alive).")
+            stopTunnelLocked()
+            val cfg = activeSettings ?: RyanDpiSettings.load(this)
+            VpnStateHolder.setConnecting(
+                cfg.dnsMode,
+                cfg.bypassProfile,
+                engineMode = engineMode,
+                vpnProfileName = activeVpnProfile?.displayName.orEmpty()
+            )
+            VpnProcessIpc.writeAndBroadcastState(this, VpnStateHolder.state.value, broadcastNow = true)
+            promoteToForeground(connecting = true, settings = cfg, statusOverride = "Retrying engine in ${backoffMs / 1000.0}s...")
+            retryStartJob?.cancel()
+            retryStartJob = serviceScope.launch {
+                delay(backoffMs)
+                if (RyanDpiSettings.getUserWantsConnected(this@RyanDpiVpnService)) {
+                    startTunnel()
+                }
+            }
+            return
+        }
+
+        // Fatal config/binary/permission error: clear userWantsConnected so we never loop
         RyanDpiSettings.setUserWantsConnected(this, false)
         LogRepository.error(err)
         stopTunnelLocked()
@@ -451,7 +517,8 @@ class RyanDpiVpnService : VpnService() {
                     try {
                         val resolver = DohDnsResolver(
                             endpoints = settings.orderedDohEndpoints(),
-                            fallbackSocksPort = ciadpiPort
+                            fallbackSocksPort = ciadpiPort,
+                            suppressAaaa = !settings.ipv6Enabled
                         )
                         val gateway = RyanDpiSocksGateway(
                             listenPort = RyanDpiSettings.GATEWAY_PORT,
@@ -468,7 +535,7 @@ class RyanDpiVpnService : VpnService() {
                 }
             }
 
-            // Build Android local VpnService TUN
+            // Build Android local VpnService TUN (with LAN/multicast exclusions so Wi-Fi never breaks)
             val tun = try {
                 buildTunInterface(settings)
             } catch (e: Exception) {
@@ -477,15 +544,18 @@ class RyanDpiVpnService : VpnService() {
             }
 
             if (tun == null) {
-                failStartupAndStop("VPN permission not granted. Open RyanDPI and tap Connect to approve.")
+                failStartupAndStop("VPN permission not granted. Open RyanPrivacy and tap Connect to approve.")
                 return
             }
             tunInterface = tun
 
+            // Bind VPN explicitly to the best active physical network (Wi-Fi / 5G) immediately
+            val initialPhysical = applyBestUnderlyingNetwork()
+
             val configFile = File(cacheDir, "ryandpi-tproxy.yml")
             try {
                 configFile.writeText(
-                    buildTProxyConfigYaml(settings, socksHost, socksPort, socksUser, socksPass),
+                    TProxyConfigBuilder.buildYaml(settings, socksHost, socksPort, socksUser, socksPass),
                     Charsets.UTF_8
                 )
                 TProxyService.TProxyStartService(configFile.absolutePath, tun.fd)
@@ -494,7 +564,13 @@ class RyanDpiVpnService : VpnService() {
                 return
             }
 
-            val netLabel = detectCurrentNetworkLabel()
+            crashRecoveryPolicy.reset()
+            val cm = getSystemService(ConnectivityManager::class.java)
+            val netLabel = if (cm != null && initialPhysical != null) {
+                describeTransport(cm.getNetworkCapabilities(initialPhysical))
+            } else {
+                detectCurrentNetworkLabel()
+            }
             lastNotifSummary = ""
             val mem = VpnProcessIpc.readCurrentProcessMemoryMb()
             VpnStateHolder.setConnected(
@@ -524,6 +600,7 @@ class RyanDpiVpnService : VpnService() {
             LogRepository.info("RyanPrivacy active! Mode: $modeLabel${if (settings.permanentAlwaysOn) " [Permanent Always-On]" else ""}")
 
             startScreenAwareStatsLoop()
+            startHealthWatchdogLoop()
         }
     }
 
@@ -531,68 +608,40 @@ class RyanDpiVpnService : VpnService() {
         if (!recoveringChild.compareAndSet(false, true)) return
         serviceScope.launch {
             try {
-                if (VpnStateHolder.state.value.status != VpnStatus.CONNECTED) return@launch
-                val now = SystemClock.elapsedRealtime()
-                if (now - childCrashWindowStartMs > 60_000L) {
-                    childCrashWindowStartMs = now
-                    childCrashCountInWindow = 0
-                }
-                childCrashCountInWindow++
-                if (childCrashCountInWindow > 3) {
-                    LogRepository.error("$engineName crashed repeatedly (3x in 60s) — stopping to prevent CPU/battery drain.")
-                    synchronized(lifecycleLock) {
-                        stopTunnelLocked()
-                        VpnStateHolder.setError("$engineName stopped repeatedly. Check strategy settings.")
-                        refreshQuickTile()
-                        stopForegroundCompat()
-                        stopSelf()
+                while (
+                    isActive &&
+                    VpnStateHolder.state.value.status == VpnStatus.CONNECTED &&
+                    RyanDpiSettings.getUserWantsConnected(this@RyanDpiVpnService)
+                ) {
+                    val backoffMs = crashRecoveryPolicy.recordFailureAndNextBackoffMs(SystemClock.elapsedRealtime())
+                    val attempt = crashRecoveryPolicy.getConsecutiveFailures()
+                    LogRepository.warn("$engineName exited unexpectedly — keeping VPN alive, recovery attempt #$attempt in ${backoffMs}ms...")
+                    val cfg = activeSettings ?: RyanDpiSettings.load(this@RyanDpiVpnService)
+                    updateNotificationStatus(cfg, "Reconnecting $engineName...")
+
+                    delay(backoffMs)
+
+                    if (!isActive ||
+                        VpnStateHolder.state.value.status != VpnStatus.CONNECTED ||
+                        !RyanDpiSettings.getUserWantsConnected(this@RyanDpiVpnService)
+                    ) {
+                        return@launch
                     }
-                    return@launch
-                }
-                val backoffMs = when (childCrashCountInWindow) {
-                    1 -> 350L
-                    2 -> 1200L
-                    else -> 3000L
-                }
-                LogRepository.warn("$engineName exited unexpectedly — recovery attempt #$childCrashCountInWindow in ${backoffMs}ms...")
-                delay(backoffMs)
-                val settings = activeSettings ?: RyanDpiSettings.load(this@RyanDpiVpnService)
-                synchronized(lifecycleLock) {
-                    if (VpnStateHolder.state.value.status != VpnStatus.CONNECTED) return@synchronized
-                    val ok = when (engineName) {
-                        "sing-box" -> {
-                            val sbMgr = singBoxManager ?: return@synchronized
-                            val prof = activeVpnProfile ?: return@synchronized
-                            sbMgr.start(prof, RyanDpiSettings.SINGBOX_SOCKS_PORT) {
-                                handleChildProcessCrash("sing-box")
-                            }.isSuccess
-                        }
-                        "WARP MASQUE" -> {
-                            val uMgr = usqueManager ?: return@synchronized
-                            uMgr.start(RyanDpiSettings.USQUE_SOCKS_PORT) {
-                                handleChildProcessCrash("WARP MASQUE")
-                            }.isSuccess
-                        }
-                        else -> {
-                            val cMgr = ciadpiManager ?: return@synchronized
-                            cMgr.start(settings, settings.activeCiadpiPort()) {
-                                handleChildProcessCrash("ciadpi")
-                            }.isSuccess
-                        }
+
+                    val ok = synchronized(lifecycleLock) {
+                        if (VpnStateHolder.state.value.status != VpnStatus.CONNECTED) return@synchronized false
+                        restartActiveChildEngineLocked(engineName, cfg)
                     }
-                    if (!ok && !settings.permanentAlwaysOn) {
-                        LogRepository.error("$engineName automatic recovery failed. Disconnecting cleanly.")
-                        stopTunnelLocked()
-                        VpnStateHolder.setError("$engineName engine stopped unexpectedly.")
-                        refreshQuickTile()
-                        stopForegroundCompat()
-                        stopSelf()
-                    } else if (!ok) {
-                        LogRepository.warn("Permanent Always-On: retrying full tunnel restart in 3s...")
-                        schedulePermanentRevive(delayMs = 3000L)
-                    } else {
+                    if (ok) {
                         reconnectCount++
                         LogRepository.info("$engineName recovered seamlessly without dropping VPN (reconnect #$reconnectCount)!")
+                        updateNotificationStatus(cfg, null)
+                        VpnProcessIpc.writeAndBroadcastState(
+                            this@RyanDpiVpnService,
+                            VpnStateHolder.state.value.copy(reconnectCount = reconnectCount),
+                            broadcastNow = true
+                        )
+                        return@launch
                     }
                 }
             } finally {
@@ -601,15 +650,142 @@ class RyanDpiVpnService : VpnService() {
         }
     }
 
+    private fun restartActiveChildEngineLocked(engineName: String, settings: RyanDpiSettings): Boolean {
+        return when (engineName) {
+            "sing-box" -> {
+                val sbMgr = singBoxManager ?: return false
+                val prof = activeVpnProfile ?: return false
+                sbMgr.start(prof, RyanDpiSettings.SINGBOX_SOCKS_PORT) {
+                    handleChildProcessCrash("sing-box")
+                }.isSuccess
+            }
+            "WARP MASQUE" -> {
+                val uMgr = usqueManager ?: return false
+                uMgr.start(RyanDpiSettings.USQUE_SOCKS_PORT) {
+                    handleChildProcessCrash("WARP MASQUE")
+                }.isSuccess
+            }
+            else -> {
+                val cMgr = ciadpiManager ?: return false
+                val ok = cMgr.start(settings, settings.activeCiadpiPort()) {
+                    handleChildProcessCrash("ciadpi")
+                }.isSuccess
+                if (ok && settings.dnsMode == DnsMode.ENCRYPTED_DOH && socksGateway?.isHealthy() == false) {
+                    rebuildSocksGatewayLocked(settings)
+                }
+                ok
+            }
+        }
+    }
+
+    private fun rebuildSocksGatewayLocked(settings: RyanDpiSettings) {
+        runCatching { socksGateway?.stop() }
+        socksGateway = null
+        dohResolver = null
+        runCatching {
+            val ciadpiPort = settings.activeCiadpiPort()
+            val resolver = DohDnsResolver(
+                endpoints = settings.orderedDohEndpoints(),
+                fallbackSocksPort = ciadpiPort,
+                suppressAaaa = !settings.ipv6Enabled
+            )
+            val gateway = RyanDpiSocksGateway(
+                listenPort = RyanDpiSettings.GATEWAY_PORT,
+                upstreamCiadpiPort = ciadpiPort,
+                dohResolver = resolver
+            )
+            gateway.start()
+            dohResolver = resolver
+            socksGateway = gateway
+            LogRepository.info("Rebuilt NIO DoH SOCKS5 Gateway seamlessly without dropping VPN.")
+        }.onFailure { err ->
+            LogRepository.warn("Failed to rebuild SOCKS5 Gateway: ${err.message}")
+        }
+    }
+
+    private fun describeTransport(caps: NetworkCapabilities?): String {
+        if (caps == null) return ""
+        return when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "5G/4G"
+            else -> ""
+        }
+    }
+
+    private fun buildLinkSignature(cm: ConnectivityManager, network: Network): String {
+        return runCatching {
+            val lp = cm.getLinkProperties(network) ?: return ""
+            val ips = lp.linkAddresses
+                .mapNotNull { it.address?.hostAddress?.substringBefore('%') }
+                .filter { !it.startsWith("fe80", ignoreCase = true) }
+                .sorted()
+            val iface = lp.interfaceName.orEmpty()
+            "$iface:${ips.joinToString(",")}"
+        }.getOrDefault("")
+    }
+
+    private fun selectBestPhysicalNetwork(cm: ConnectivityManager): Network? {
+        val candidates = ArrayList<Network>()
+        if (physicalNetworks.isNotEmpty()) {
+            candidates.addAll(physicalNetworks.values)
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching {
+                for (n in cm.allNetworks) {
+                    val c = cm.getNetworkCapabilities(n) ?: continue
+                    if (c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    ) {
+                        candidates.add(n)
+                    }
+                }
+            }
+        }
+        var best: Network? = null
+        var bestScore = Int.MIN_VALUE
+        for (n in candidates) {
+            val caps = runCatching { cm.getNetworkCapabilities(n) }.getOrNull() ?: continue
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            ) continue
+            var score = 0
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) score += 100
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) score += 30
+            else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) score += 20
+            else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) score += 10
+            if (score > bestScore) {
+                bestScore = score
+                best = n
+            }
+        }
+        return best
+    }
+
+    private fun applyBestUnderlyingNetwork(): Network? {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return null
+        val best = selectBestPhysicalNetwork(cm)
+        runCatching {
+            if (best != null) {
+                setUnderlyingNetworks(arrayOf(best))
+                activePhysicalHandle = best.networkHandle
+                activePhysicalTransport = describeTransport(cm.getNetworkCapabilities(best))
+                activePhysicalLinkSig = buildLinkSignature(cm, best)
+            } else {
+                setUnderlyingNetworks(null)
+            }
+        }
+        return best
+    }
+
     private fun detectCurrentNetworkLabel(): String {
         return runCatching {
             val cm = getSystemService(ConnectivityManager::class.java) ?: return ""
-            val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return ""
-            when {
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "5G/4G"
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
-                else -> ""
+            val best = selectBestPhysicalNetwork(cm)
+            if (best != null) {
+                describeTransport(cm.getNetworkCapabilities(best))
+            } else {
+                describeTransport(cm.getNetworkCapabilities(cm.activeNetwork))
             }
         }.getOrDefault("")
     }
@@ -618,52 +794,211 @@ class RyanDpiVpnService : VpnService() {
         unregisterNetworkWatcher()
         runCatching {
             val cm = getSystemService(ConnectivityManager::class.java) ?: return
-            lastNetworkHandle = cm.activeNetwork?.networkHandle ?: -1L
+            physicalNetworks.clear()
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    val handle = network.networkHandle
-                    val label = detectCurrentNetworkLabel()
-                    VpnStateHolder.updateNetworkLabel(label)
-                    if (lastNetworkHandle != -1L && handle != lastNetworkHandle) {
-                        lastNetworkHandle = handle
-                        LogRepository.info("Network switched ($label) — flushing stale DoH sockets & keeping RyanDPI active.")
-                        dohResolver?.onNetworkChanged()
-                        val cfg = activeSettings
-                        if (cfg?.region == RegionPreset.BRAZIL && cfg.brazilTunnel == BrazilTunnelMode.BUILTIN_WARP_MASQUE) {
-                            // Refresh WARP MASQUE UDP/HTTP3 socket binding cleanly on Wi-Fi <-> 5G handoff
-                            serviceScope.launch {
-                                delay(400)
-                                val uMgr = usqueManager
-                                if (uMgr != null && !uMgr.isRunning()) {
-                                    handleChildProcessCrash("WARP MASQUE")
-                                }
-                            }
-                        }
-                    } else {
-                        lastNetworkHandle = handle
-                    }
+                    physicalNetworks[network.networkHandle] = network
+                    schedulePhysicalNetworkReconcile()
+                }
+
+                override fun onLost(network: Network) {
+                    physicalNetworks.remove(network.networkHandle)
+                    schedulePhysicalNetworkReconcile()
                 }
 
                 override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                    val label = when {
-                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
-                        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "5G/4G"
-                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
-                        else -> ""
+                    if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    ) {
+                        physicalNetworks[network.networkHandle] = network
+                        if (network.networkHandle == activePhysicalHandle) {
+                            val label = describeTransport(caps)
+                            if (label.isNotEmpty() && label != activePhysicalTransport) {
+                                schedulePhysicalNetworkReconcile()
+                            }
+                        } else if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                            schedulePhysicalNetworkReconcile()
+                        }
                     }
-                    if (label.isNotEmpty()) VpnStateHolder.updateNetworkLabel(label)
+                }
+
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    if (network.networkHandle == activePhysicalHandle) {
+                        val nextSig = buildLinkSignature(cm, network)
+                        if (nextSig.isNotEmpty() && nextSig != activePhysicalLinkSig) {
+                            schedulePhysicalNetworkReconcile()
+                        }
+                    }
                 }
             }
-            cm.registerDefaultNetworkCallback(cb)
+            cm.registerNetworkCallback(req, cb)
             networkCallback = cb
         }
     }
 
+    private fun schedulePhysicalNetworkReconcile() {
+        networkChangeJob?.cancel()
+        networkChangeJob = serviceScope.launch {
+            delay(NETWORK_HANDOFF_DEBOUNCE_MS)
+            if (VpnStateHolder.state.value.status != VpnStatus.CONNECTED) return@launch
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return@launch
+            val best = selectBestPhysicalNetwork(cm)
+
+            if (best == null) {
+                // Temporarily offline (e.g. toggling Wi-Fi / airplane / tunnel): keep VPN alive and wait cleanly
+                activePhysicalHandle = -2L
+                activePhysicalLinkSig = ""
+                runCatching { setUnderlyingNetworks(null) }
+                VpnStateHolder.updateNetworkLabel("Offline (waiting)")
+                VpnProcessIpc.writeAndBroadcastState(this@RyanDpiVpnService, VpnStateHolder.state.value, broadcastNow = true)
+                return@launch
+            }
+
+            val newHandle = best.networkHandle
+            val newTransport = describeTransport(cm.getNetworkCapabilities(best))
+            val newLinkSig = buildLinkSignature(cm, best)
+            val prevHandle = activePhysicalHandle
+            val prevTransport = activePhysicalTransport
+            val prevLinkSig = activePhysicalLinkSig
+
+            // Always pin VPN underlying network to the best validated physical network
+            runCatching { setUnderlyingNetworks(arrayOf(best)) }
+            activePhysicalHandle = newHandle
+            activePhysicalTransport = newTransport
+            activePhysicalLinkSig = newLinkSig
+
+            if (newTransport.isNotEmpty()) {
+                VpnStateHolder.updateNetworkLabel(newTransport)
+            }
+
+            val wasOffline = prevHandle == -2L
+            val handleChanged = prevHandle > 0L && newHandle != prevHandle
+            val linkChanged = prevLinkSig.isNotEmpty() && newLinkSig.isNotEmpty() && newLinkSig != prevLinkSig
+            val transportChanged = prevTransport.isNotEmpty() && newTransport.isNotEmpty() && newTransport != prevTransport
+
+            if (wasOffline || handleChanged || linkChanged) {
+                LogRepository.info("Physical network handoff ($prevTransport -> $newTransport) — flushing dead sockets & refreshing engine without dropping VPN.")
+                val gw = socksGateway
+                if (gw != null) {
+                    gw.onNetworkChanged()
+                } else {
+                    dohResolver?.onNetworkChanged()
+                }
+
+                val cfg = activeSettings ?: RyanDpiSettings.load(this@RyanDpiVpnService)
+                synchronized(lifecycleLock) {
+                    if (VpnStateHolder.state.value.status != VpnStatus.CONNECTED) return@synchronized
+                    when {
+                        cfg.activeEngineMode == ActiveTunnelEngineMode.RYAN_VPN -> {
+                            // Rebind WireGuard / VLESS / Hysteria2 UDP/TCP sockets to the new interface
+                            val ok = restartActiveChildEngineLocked("sing-box", cfg)
+                            if (ok) reconnectCount++
+                        }
+                        cfg.region == RegionPreset.BRAZIL && cfg.brazilTunnel == BrazilTunnelMode.BUILTIN_WARP_MASQUE -> {
+                            // Rebind WARP MASQUE QUIC/UDP socket to the new interface
+                            val ok = restartActiveChildEngineLocked("WARP MASQUE", cfg)
+                            if (ok) reconnectCount++
+                        }
+                        else -> {
+                            // On Wi-Fi <-> Cellular transport change or stale engine: refresh ciadpi to clear old ISP's 24h strategy cache!
+                            val unhealthy = ciadpiManager?.isHealthy(cfg.activeCiadpiPort()) != true
+                            if (transportChanged || wasOffline || unhealthy) {
+                                val ok = restartActiveChildEngineLocked("ciadpi", cfg)
+                                if (ok) reconnectCount++
+                            }
+                            if (cfg.dnsMode == DnsMode.ENCRYPTED_DOH && socksGateway?.isHealthy() == false) {
+                                rebuildSocksGatewayLocked(cfg)
+                            }
+                        }
+                    }
+                }
+                updateNotificationStatus(cfg, null)
+                VpnProcessIpc.writeAndBroadcastState(
+                    this@RyanDpiVpnService,
+                    VpnStateHolder.state.value.copy(reconnectCount = reconnectCount),
+                    broadcastNow = true
+                )
+            }
+        }
+    }
+
     private fun unregisterNetworkWatcher() {
+        networkChangeJob?.cancel()
+        networkChangeJob = null
+        physicalNetworks.clear()
+        activePhysicalHandle = -1L
+        activePhysicalTransport = ""
+        activePhysicalLinkSig = ""
         val cb = networkCallback ?: return
         networkCallback = null
         runCatching {
             getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
+        }
+    }
+
+    /**
+     * Zero-battery-drain screen-aware health watchdog:
+     * - Completely suspended while screen is OFF (0 CPU wakeups).
+     * - While screen is ON, checks every 15s that ciadpi/sing-box/usque & NIO SOCKS5 gateway are alive
+     *   and accepting loopback connections; auto-recovers any silently wedged component without dropping the VPN icon!
+     */
+    private fun startHealthWatchdogLoop() {
+        watchdogJob?.cancel()
+        watchdogJob = serviceScope.launch {
+            while (isActive && VpnStateHolder.state.value.status == VpnStatus.CONNECTED) {
+                if (!screenInteractiveFlow.value) {
+                    screenInteractiveFlow.first { it }
+                    continue
+                }
+                delay(HEALTH_WATCHDOG_INTERVAL_MS)
+                if (!isActive || !screenInteractiveFlow.value) continue
+                if (VpnStateHolder.state.value.status != VpnStatus.CONNECTED) break
+                if (recoveringChild.get()) continue
+
+                val cfg = activeSettings ?: continue
+                var allHealthy = true
+
+                when {
+                    cfg.activeEngineMode == ActiveTunnelEngineMode.RYAN_VPN -> {
+                        if (singBoxManager?.isHealthy(RyanDpiSettings.SINGBOX_SOCKS_PORT) != true) {
+                            allHealthy = false
+                            LogRepository.warn("Watchdog detected stalled sing-box engine — recovering seamlessly.")
+                            handleChildProcessCrash("sing-box")
+                        }
+                    }
+                    cfg.region == RegionPreset.BRAZIL && cfg.brazilTunnel == BrazilTunnelMode.BUILTIN_WARP_MASQUE -> {
+                        if (usqueManager?.isHealthy(RyanDpiSettings.USQUE_SOCKS_PORT) != true) {
+                            allHealthy = false
+                            LogRepository.warn("Watchdog detected stalled WARP MASQUE engine — recovering seamlessly.")
+                            handleChildProcessCrash("WARP MASQUE")
+                        }
+                    }
+                    cfg.region != RegionPreset.BRAZIL -> {
+                        if (ciadpiManager?.isHealthy(cfg.activeCiadpiPort()) != true) {
+                            allHealthy = false
+                            LogRepository.warn("Watchdog detected stalled ciadpi engine — recovering seamlessly.")
+                            handleChildProcessCrash("ciadpi")
+                        } else if (cfg.dnsMode == DnsMode.ENCRYPTED_DOH && socksGateway?.isHealthy() == false) {
+                            allHealthy = false
+                            LogRepository.warn("Watchdog detected stalled DoH SOCKS5 gateway — rebuilding in place.")
+                            synchronized(lifecycleLock) {
+                                if (VpnStateHolder.state.value.status == VpnStatus.CONNECTED) {
+                                    rebuildSocksGatewayLocked(cfg)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (allHealthy) {
+                    crashRecoveryPolicy.recordHealthy(SystemClock.elapsedRealtime())
+                }
+            }
         }
     }
 
@@ -683,11 +1018,20 @@ class RyanDpiVpnService : VpnService() {
             .setConfigureIntent(openAppIntent)
             .setMtu(effectiveMtu)
             .addAddress(RyanDpiSettings.VIRTUAL_TUN_IPV4, 32)
-            .addRoute("0.0.0.0", 0)
+
+        // Route ALL public IPv4 through tun0 while bypassing local Wi-Fi LAN / link-local / mDNS / broadcast!
+        // Preserves 10.10.10.0/30 so virtual Encrypted DoH DNS (10.10.10.2) always enters tun0.
+        val includeVirtualDns = !isRyanVpn &&
+            settings.region != RegionPreset.BRAZIL &&
+            settings.dnsMode == DnsMode.ENCRYPTED_DOH
+        for (route in VpnRoutePlanner.computePublicIpv4Routes(includeVirtualDnsSubnet = includeVirtualDns)) {
+            builder.addRoute(route.address, route.prefixLength)
+        }
 
         if (settings.ipv6Enabled && !isRyanVpn && settings.region != RegionPreset.BRAZIL) {
             builder.addAddress(RyanDpiSettings.VIRTUAL_TUN_IPV6, 128)
-            builder.addRoute("::", 0)
+            val v6 = VpnRoutePlanner.GLOBAL_UNICAST_IPV6_ROUTE
+            builder.addRoute(v6.address, v6.prefixLength)
         }
 
         if (isRyanVpn || settings.region == RegionPreset.BRAZIL) {
@@ -763,51 +1107,6 @@ class RyanDpiVpnService : VpnService() {
             true
         } catch (_: Exception) {
             false
-        }
-    }
-
-    private fun buildTProxyConfigYaml(
-        settings: RyanDpiSettings,
-        socksHost: String,
-        socksPort: Int,
-        socksUser: String?,
-        socksPass: String?
-    ): String {
-        val isRyanVpn = settings.activeEngineMode == ActiveTunnelEngineMode.RYAN_VPN
-        val effectiveMtu = if (isRyanVpn) RyanDpiSettings.VPN_TUN_MTU else RyanDpiSettings.TUN_MTU
-        val ipv6Line = if (settings.ipv6Enabled && !isRyanVpn && settings.region != RegionPreset.BRAZIL) {
-            "  ipv6: '${RyanDpiSettings.VIRTUAL_TUN_IPV6}'\n"
-        } else {
-            ""
-        }
-        val escapedUser = socksUser?.replace("'", "''")
-        val escapedPass = socksPass?.replace("'", "''")
-
-        // Lean mobile memory buffers: cuts native RAM footprint while preserving full 5G/Wi-Fi throughput
-        return buildString {
-            append("tunnel:\n")
-            append("  name: tun0\n")
-            append("  mtu: $effectiveMtu\n")
-            append("  multi-queue: false\n")
-            append("  ipv4: ${RyanDpiSettings.VIRTUAL_TUN_IPV4}\n")
-            append(ipv6Line)
-            append("socks5:\n")
-            append("  port: $socksPort\n")
-            append("  address: '$socksHost'\n")
-            append("  udp: 'udp'\n")
-            if (!escapedUser.isNullOrBlank()) {
-                append("  username: '$escapedUser'\n")
-                append("  password: '${escapedPass ?: ""}'\n")
-            }
-            append("misc:\n")
-            append("  task-stack-size: 24576\n")
-            append("  tcp-buffer-size: 16384\n")
-            append("  udp-recv-buffer-size: 32768\n")
-            append("  connect-timeout: 5000\n")
-            append("  tcp-read-write-timeout: 180000\n")
-            append("  udp-read-write-timeout: 20000\n")
-            append("  log-file: null\n")
-            append("  log-level: error\n")
         }
     }
 
@@ -935,6 +1234,10 @@ class RyanDpiVpnService : VpnService() {
     private fun stopTunnelLocked() {
         statsJob?.cancel()
         statsJob = null
+        watchdogJob?.cancel()
+        watchdogJob = null
+        networkChangeJob?.cancel()
+        networkChangeJob = null
 
         runCatching { TProxyService.TProxyStopService() }
         runCatching { tunInterface?.close() }
@@ -972,8 +1275,12 @@ class RyanDpiVpnService : VpnService() {
         }
     }
 
-    private fun promoteToForeground(connecting: Boolean, settings: RyanDpiSettings? = null) {
-        val notification = buildNotification(connecting, settings)
+    private fun promoteToForeground(
+        connecting: Boolean,
+        settings: RyanDpiSettings? = null,
+        statusOverride: String? = null
+    ) {
+        val notification = buildNotification(connecting, settings, statusOverride = statusOverride)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NOTIFICATION_ID,
@@ -982,6 +1289,13 @@ class RyanDpiVpnService : VpnService() {
             )
         } else {
             startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun updateNotificationStatus(settings: RyanDpiSettings?, statusOverride: String?) {
+        runCatching {
+            val nm = getSystemService(NotificationManager::class.java) ?: return
+            nm.notify(NOTIFICATION_ID, buildNotification(connecting = false, settings = settings, statusOverride = statusOverride))
         }
     }
 
@@ -1002,7 +1316,8 @@ class RyanDpiVpnService : VpnService() {
         rxTotal: Long = 0L,
         txTotal: Long = 0L,
         dnsQueries: Long = 0L,
-        dnsCacheHits: Long = 0L
+        dnsCacheHits: Long = 0L,
+        statusOverride: String? = null
     ): Notification {
         val cfg = settings ?: RyanDpiSettings.load(this)
         val lang = cfg.language
@@ -1050,6 +1365,7 @@ class RyanDpiVpnService : VpnService() {
         }
 
         val text = when {
+            !statusOverride.isNullOrBlank() -> statusOverride
             connecting -> "Starting zero-lag engine..."
             cfg.showLiveTrafficNotification -> {
                 val totalPart = "↓ ${formatCompactBytes(rxTotal)}  ↑ ${formatCompactBytes(txTotal)}"

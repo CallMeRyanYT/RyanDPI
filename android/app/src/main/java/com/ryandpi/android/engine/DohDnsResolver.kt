@@ -24,7 +24,8 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class DohDnsResolver(
     private val endpoints: List<String>,
-    private val fallbackSocksPort: Int? = null
+    private val fallbackSocksPort: Int? = null,
+    private val suppressAaaa: Boolean = false
 ) {
     companion object {
         private val DNS_MESSAGE_MEDIA_TYPE = "application/dns-message".toMediaType()
@@ -83,6 +84,11 @@ class DohDnsResolver(
      */
     fun lookupCached(query: ByteArray): ByteArray? {
         if (query.size < 12) return null
+        if (suppressAaaa && isAaaaQuery(query)) {
+            totalQueries.incrementAndGet()
+            cacheHits.incrementAndGet()
+            return buildNoData(query)
+        }
         val cacheKey = extractCacheKey(query) ?: return null
         val now = System.currentTimeMillis()
         val cached = synchronized(cacheLock) {
@@ -108,6 +114,10 @@ class DohDnsResolver(
         if (query.size < 12) {
             return buildServFail(query)
         }
+        if (suppressAaaa && isAaaaQuery(query)) {
+            cacheHits.incrementAndGet()
+            return buildNoData(query)
+        }
 
         val cacheKey = extractCacheKey(query)
         if (cacheKey != null) {
@@ -128,7 +138,7 @@ class DohDnsResolver(
             val newFuture = CompletableFuture<ByteArray>()
             val existing = inFlight.putIfAbsent(cacheKey, newFuture)
             if (existing != null) {
-                val shared = runCatching { existing.get(4500L, TimeUnit.MILLISECONDS) }.getOrNull()
+                val shared = runCatching { existing.get(3000L, TimeUnit.MILLISECONDS) }.getOrNull()
                 if (shared != null && shared.size >= 12) {
                     return patchTransactionId(shared, query[0], query[1])
                 }
@@ -218,6 +228,11 @@ class DohDnsResolver(
 
     fun onNetworkChanged() {
         offlineCooldownUntilMs.set(0L)
+        // Unblock any coalesced queries waiting on sockets bound to the previous dead Wi-Fi/cellular interface
+        for ((key, fut) in inFlight.entries) {
+            inFlight.remove(key, fut)
+            runCatching { fut.cancel(false) }
+        }
         runCatching { directClient.connectionPool.evictAll() }
         runCatching { socksFallbackClient?.connectionPool?.evictAll() }
     }
@@ -333,6 +348,24 @@ class DohDnsResolver(
             idx += 1 + len
         }
         return null
+    }
+
+    internal fun isAaaaQuery(packet: ByteArray): Boolean {
+        val key = extractCacheKey(packet) ?: return false
+        return key.endsWith("|28|1")
+    }
+
+    internal fun buildNoData(query: ByteArray): ByteArray {
+        val size = query.size.coerceAtLeast(12)
+        val out = ByteArray(size)
+        if (query.isNotEmpty()) {
+            System.arraycopy(query, 0, out, 0, query.size.coerceAtMost(size))
+        }
+        // QR=1 (response), preserve RD, RA=1, RCODE=0 (NOERROR, 0 answers = clean NODATA)
+        out[2] = ((out[2].toInt() and 0x01) or 0x80).toByte()
+        out[3] = 0x80.toByte()
+        for (i in 6..11) out[i] = 0
+        return out
     }
 
     internal fun buildServFail(query: ByteArray): ByteArray {
