@@ -87,7 +87,9 @@ namespace RyanDPI
                 }
 
                 bool restartDpi = args.Any(a => a.Equals("--restart-dpi", StringComparison.OrdinalIgnoreCase));
-                if (restartDpi && (!settings.UsesKernelWinWsEngine || settings.StartWithWindows))
+                bool restartIfInstalled = args.Any(a => a.Equals("--restart-dpi-if-installed", StringComparison.OrdinalIgnoreCase));
+                bool dpiInstalled = ServiceControlHelper.QueryServiceState(RyanDpiEngineService.EngineServiceName) != ComponentState.NotInstalled;
+                if ((restartDpi || (restartIfInstalled && dpiInstalled)) && (!settings.UsesKernelWinWsEngine || settings.StartWithWindows))
                 {
                     var engine = new RyanDpiEngineService();
                     var startRes = engine.StartAsync(settings).GetAwaiter().GetResult();

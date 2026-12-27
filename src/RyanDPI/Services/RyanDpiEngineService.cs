@@ -448,6 +448,7 @@ namespace RyanDPI.Services
 
                 // Ensure any old RyanDpiNetworkWatch scheduled task from previous versions is removed cleanly
                 RemoveNetworkWatchTask();
+                NativeDnsFlush.Flush();
 
                 LogService.Info("=== RyanDPI installed and running smoothly across all applications ===");
                 return new OperationResult
@@ -698,8 +699,9 @@ namespace RyanDPI.Services
                         LogService.Info("Automatic ProxiFyreService self-repair succeeded!");
                     }
 
-                    // Apply minimal Harmony firewall check for non-WinWS modes
-                    ApplyQuicFallbackRule(settings);
+                    // Apply QUIC UDP/443 -> TCP/443 fallback + WireGuard Harmony rules and flush stale poisoned DNS cache
+                    await ConfigureFirewallRulesAsync(settings);
+                    NativeDnsFlush.Flush();
 
                     LogService.Info("RyanDPI services are now running.");
                     return new OperationResult { Success = true, Message = LocalizationService.T("Msg_Started") };
@@ -2467,12 +2469,96 @@ namespace RyanDPI.Services
         private const string QuicBlockRuleName = "RyanDPI Block QUIC UDP-443";
         private const string VmHarmonyWgRuleName = "RyanPrivacy VM-VPN Harmony WireGuard UDP";
 
+        private static List<string> DiscoverQuicFallbackTargetExecutables()
+        {
+            var found = new List<string>();
+            void AddIfExists(string path)
+            {
+                if (File.Exists(path) && !found.Contains(path, StringComparer.OrdinalIgnoreCase))
+                    found.Add(path);
+            }
+
+            var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            var pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+            var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+
+            // 1. Installed Discord & Discord Phoenix clients (forces HTTP/3 QUIC REST API POST/CDN onto TCP/443 -> ProxiFyre -> ciadpi
+            //    while keeping WebRTC Voice & Go Live Video UDP 50000-65535 100% direct & unblocked!)
+            foreach (var channel in new[] { "Discord", "DiscordPTB", "DiscordCanary", "DiscordDevelopment", "DiscordPhoenix" })
+            {
+                var root = Path.Combine(local, channel);
+                if (!Directory.Exists(root)) continue;
+                try
+                {
+                    foreach (var appDir in Directory.GetDirectories(root, "app-*"))
+                    {
+                        AddIfExists(Path.Combine(appDir, $"{channel}.exe"));
+                        AddIfExists(Path.Combine(appDir, "Discord.exe"));
+                        AddIfExists(Path.Combine(appDir, "discord-phoenix.exe"));
+                    }
+                    AddIfExists(Path.Combine(root, $"{channel}.exe"));
+                    AddIfExists(Path.Combine(root, "discord-phoenix.exe"));
+                }
+                catch { }
+            }
+
+            // 2. Installed browsers (forces YouTube, Roblox Web & Discord Web from blocked QUIC UDP/443 onto TCP/443 -> ProxiFyre -> ciadpi)
+            foreach (var c in new[]
+            {
+                Path.Combine(pf, @"Google\Chrome\Application\chrome.exe"),
+                Path.Combine(pf86, @"Google\Chrome\Application\chrome.exe"),
+                Path.Combine(local, @"Google\Chrome\Application\chrome.exe"),
+                Path.Combine(pf, @"Microsoft\Edge\Application\msedge.exe"),
+                Path.Combine(pf86, @"Microsoft\Edge\Application\msedge.exe"),
+                Path.Combine(pf, @"Mozilla Firefox\firefox.exe"),
+                Path.Combine(pf86, @"Mozilla Firefox\firefox.exe"),
+                Path.Combine(pf, @"BraveSoftware\Brave-Browser\Application\brave.exe"),
+                Path.Combine(local, @"BraveSoftware\Brave-Browser\Application\brave.exe"),
+                Path.Combine(local, @"Programs\Opera\opera.exe"),
+                Path.Combine(local, @"Programs\Opera GX\opera.exe"),
+                Path.Combine(local, @"Vivaldi\Application\vivaldi.exe"),
+                Path.Combine(local, @"Yandex\YandexBrowser\Application\browser.exe")
+            })
+            {
+                AddIfExists(c);
+            }
+
+            return found;
+        }
+
         private static void ApplyQuicFallbackRule(RyanDpiSettings? settings)
         {
             // Kernel WinWS handles QUIC UDP/443 directly via WinDivert — zero Windows Firewall mutations needed!
             if (settings != null && settings.UsesKernelWinWsEngine)
             {
                 return;
+            }
+
+            // Diff-based QUIC (UDP/443) -> TCP/443 fallback for Turkey / Global / Russia-ByeDPI modes:
+            // Ensures Discord REST API (POST /messages) and browsers never bypass TCP-only ProxiFyre over ISP-dropped QUIC UDP/443,
+            // while keeping Discord Voice & Go Live Video (UDP 50000-65535), games, and WireGuard (UDP 51820) 100% untouched!
+            if (settings != null && settings.Region != RegionPreset.Brazil)
+            {
+                if (!WindowsFirewallHelper.HasRule(QuicBlockRuleName))
+                {
+                    var targets = DiscoverQuicFallbackTargetExecutables();
+                    int added = 0;
+                    foreach (var exe in targets)
+                    {
+                        if (WindowsFirewallHelper.AddOrReplaceRule(
+                            QuicBlockRuleName, outbound: true, allow: false,
+                            protocol: WindowsFirewallHelper.ProtoUdp,
+                            programPath: exe, remotePorts: "443",
+                            deleteExistingFirst: false))
+                        {
+                            added++;
+                        }
+                    }
+                    if (added > 0)
+                    {
+                        LogService.Info($"Enabled QUIC (UDP/443) -> TCP/443 fallback natively on {added} Discord/browser executable(s) (WebRTC UDP 50000-65535 & WireGuard untouched).");
+                    }
+                }
             }
 
             // Diff-based native COM rule check: avoid mutating Windows Firewall repeatedly when already configured
@@ -2511,7 +2597,8 @@ namespace RyanDPI.Services
 
             await Task.Run(() =>
             {
-                // Minimal diff-based allow rules ONLY for the active mode's binaries (no 30-rule delete/re-add burst!)
+                // Clean diff-based TCP-In / UDP-In / Out allow rules ONLY for the active mode's binaries + DNSCrypt
+                // (required when Windows Firewall default inbound policy is Block so loopback 127.0.0.1:1080 & :53 never drop!)
                 var needed = new List<(string Name, string Program)>();
                 if (settings?.UsesBuiltInUsqueService == true)
                 {
@@ -2524,11 +2611,25 @@ namespace RyanDPI.Services
                     needed.Add(("RyanDPI Engine", EngineCiadpiExe));
                     needed.Add(("RyanDPI Router", ActiveProxiFyreExe));
                 }
+                if (settings == null || settings.DnsMode == DnsProtectionMode.EncryptedDnsProxy)
+                {
+                    needed.Add(("RyanDPI Encrypted DNS", EngineDnsCryptExe));
+                }
 
                 int added = 0;
                 foreach (var (name, prog) in needed)
                 {
                     if (!File.Exists(prog)) continue;
+                    if (!WindowsFirewallHelper.HasRule($"{name} TCP-In"))
+                    {
+                        WindowsFirewallHelper.AddOrReplaceRule($"{name} TCP-In", outbound: false, allow: true, protocol: WindowsFirewallHelper.ProtoTcp, programPath: prog, deleteExistingFirst: false);
+                        added++;
+                    }
+                    if (!WindowsFirewallHelper.HasRule($"{name} UDP-In"))
+                    {
+                        WindowsFirewallHelper.AddOrReplaceRule($"{name} UDP-In", outbound: false, allow: true, protocol: WindowsFirewallHelper.ProtoUdp, programPath: prog, deleteExistingFirst: false);
+                        added++;
+                    }
                     if (!WindowsFirewallHelper.HasRule($"{name} Out"))
                     {
                         WindowsFirewallHelper.AddOrReplaceRule($"{name} Out", outbound: true, allow: true, protocol: WindowsFirewallHelper.ProtoAny, programPath: prog, deleteExistingFirst: false);
@@ -2539,7 +2640,7 @@ namespace RyanDPI.Services
                 ApplyQuicFallbackRule(settings);
                 if (added > 0)
                 {
-                    LogService.Info($"Configured {added} minimal Windows Firewall allow rule(s) natively.");
+                    LogService.Info($"Configured {added} Windows Firewall allow rule(s) natively (TCP-In/UDP-In/Out).");
                 }
             });
         }

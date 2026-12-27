@@ -44,7 +44,7 @@ namespace RyanDPI.Services
     public sealed class AutoUpdateService
     {
         public const string GitHubOwner = "CallMeRyanYT";
-        public const string GitHubRepo = "RyanDPI";
+        public const string GitHubRepo = "RyanPrivacy";
         public const string LatestReleaseApiUrl = $"https://api.github.com/repos/{GitHubOwner}/{GitHubRepo}/releases/latest";
         public const string ReleasesListApiUrl = $"https://api.github.com/repos/{GitHubOwner}/{GitHubRepo}/releases?per_page=8";
         public const string ReleasesLatestWebUrl = $"https://github.com/{GitHubOwner}/{GitHubRepo}/releases/latest";

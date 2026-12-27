@@ -129,8 +129,10 @@ namespace RyanDPI.Models
         public string DismissedUpdateVersion { get; set; } = string.Empty;
         public List<string> ExcludedApps { get; set; } = new();
 
-        // Explicit opt-in for Windows service AUTO_START (default OFF -> DEMAND_START so services never linger unexpectedly)
-        public bool StartWithWindows { get; set; } = false;
+        // Auto-start Windows services on boot for ByeDPI/ProxiFyre/DNSCrypt modes (Turkey/Global/Brazil);
+        // Russia Kernel WinWS stays cleanly in-session by default (StartWithWindows=false) so WinDivert never locks on reboot.
+        public bool StartWithWindows { get; set; } = true;
+        public bool AutoStartMigratedV444 { get; set; } = false;
 
         public static string RyanPrivacyDataDirectory =>
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "RyanPrivacy");
@@ -164,6 +166,7 @@ namespace RyanDPI.Models
                     Profile = BypassProfile.TurkeyBtk;
                     DnsMode = DnsProtectionMode.EncryptedDnsProxy;
                     TunnelUdp = false;
+                    StartWithWindows = true;
                     break;
 
                 case RegionPreset.Russia:
@@ -173,18 +176,21 @@ namespace RyanDPI.Models
                         ActiveRussiaStrategyId = "ru-winws-multisplit-badseq";
                     DnsMode = DnsProtectionMode.EncryptedDnsProxy;
                     TunnelUdp = true;
+                    StartWithWindows = false; // Clean in-session WinWS by default (no orphan WinDivert across reboots)
                     break;
 
                 case RegionPreset.Brazil:
                     Profile = BypassProfile.AutoUniversal;
                     DnsMode = DnsProtectionMode.KeepSystemDns;
                     BrazilIncludeUdp = true;
+                    StartWithWindows = true;
                     break;
 
                 default: // GlobalUniversal
                     Profile = BypassProfile.AutoUniversal;
                     DnsMode = DnsProtectionMode.EncryptedDnsProxy;
                     TunnelUdp = false;
+                    StartWithWindows = true;
                     break;
             }
         }
@@ -284,9 +290,20 @@ namespace RyanDPI.Models
                         {
                             loaded.CustomStrategyArgs = AutoUniversalStrategy;
                         }
-                        if (migratedFromLegacy)
+                        bool needsSave = migratedFromLegacy;
+                        if (!loaded.AutoStartMigratedV444)
                         {
-                            // Preserve backward compatibility safely by copying legacy RyanDPI settings into %APPDATA%\RyanPrivacy
+                            // One-time v4.4.4 migration: restore automatic start on reboot for Turkey/Global/Brazil
+                            // (v4.4.0-v4.4.3 accidentally defaulted StartWithWindows=false for all regions)
+                            if (loaded.Region != RegionPreset.Russia)
+                            {
+                                loaded.StartWithWindows = true;
+                            }
+                            loaded.AutoStartMigratedV444 = true;
+                            needsSave = true;
+                        }
+                        if (needsSave)
+                        {
                             loaded.Save();
                         }
                         return loaded;

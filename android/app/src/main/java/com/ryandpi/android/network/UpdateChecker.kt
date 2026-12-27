@@ -77,7 +77,7 @@ data class AndroidUpdateInfo(
 
 object UpdateChecker {
     const val GITHUB_OWNER = "CallMeRyanYT"
-    const val GITHUB_REPO = "RyanDPI"
+    const val GITHUB_REPO = "RyanPrivacy"
     const val LATEST_RELEASE_API_URL = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
     const val RELEASES_PAGE_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases"
 

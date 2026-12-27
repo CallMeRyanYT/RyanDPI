@@ -3,10 +3,10 @@
 
 #define MyAppName "RyanPrivacy"
 #ifndef MyAppVersion
-  #define MyAppVersion "4.4.3"
+  #define MyAppVersion "4.4.4"
 #endif
 #define MyAppPublisher "RyanPrivacy"
-#define MyAppURL "https://github.com/CallMeRyanYT/RyanDPI"
+#define MyAppURL "https://github.com/CallMeRyanYT/RyanPrivacy"
 #define MyAppExeName "RyanPrivacy.exe"
 
 [Languages]
@@ -195,8 +195,8 @@ begin
     //    - If RyanDPI was active (or partially active) before install, starts dnscrypt-proxy + RyanDpiEngine + ProxiFyreService cleanly!
     if FileExists(ExpandConstant('{app}\{#MyAppExeName}')) then
     begin
-      if WasDpiEngineRunning or WasProxiFyreRunning then
-        Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--post-install-fix --restart-dpi', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode)
+      if WasDpiEngineRunning or WasProxiFyreRunning or (not WasDpiEngineRunning and not WasProxiFyreRunning and DirExists(ExpandConstant('{app}\res\proxifyre'))) then
+        Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--post-install-fix --restart-dpi-if-installed', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode)
       else
         Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--post-install-fix', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
     end;

@@ -1011,13 +1011,22 @@ namespace RyanPrivacy.Tests
         }
 
         [Fact]
-        public void ServiceStartPolicy_DefaultsToDemandStart_AndSafeWinDivertCleanupProtectsForeignOwners()
+        public void ServiceStartPolicy_AutoStartsTurkeyAndKeepsRussiaWinWsClean_AndProtectsForeignWinDivert()
         {
             var defaults = new RyanDpiSettings();
-            Assert.False(defaults.StartWithWindows);
+            Assert.True(defaults.StartWithWindows);
             Assert.True(defaults.PreserveExistingSecureDns);
-            Assert.Equal(ServiceControlHelper.SERVICE_DEMAND_START, ServiceControlHelper.ComputeDesiredStartType(defaults.StartWithWindows));
-            Assert.Equal(ServiceControlHelper.SERVICE_AUTO_START, ServiceControlHelper.ComputeDesiredStartType(true));
+            Assert.Equal(ServiceControlHelper.SERVICE_AUTO_START, ServiceControlHelper.ComputeDesiredStartType(defaults.StartWithWindows));
+            Assert.Equal(ServiceControlHelper.SERVICE_DEMAND_START, ServiceControlHelper.ComputeDesiredStartType(false));
+
+            // Turkey preset stays AUTO_START across reboots; Russia Kernel WinWS stays clean in-session (StartWithWindows=false)
+            var tr = new RyanDpiSettings();
+            tr.ApplyRegionPreset(RegionPreset.Turkey);
+            Assert.True(tr.StartWithWindows);
+
+            var ru = new RyanDpiSettings();
+            ru.ApplyRegionPreset(RegionPreset.Russia);
+            Assert.False(ru.StartWithWindows);
 
             // WinDivert driver MUST ONLY be stopped when our own winws exited AND no foreign consumer owns it
             Assert.True(ServiceControlHelper.ShouldStopWinDivertDriver(ownWinWsStopped: true, hasForeignWinDivertOwner: false, ComponentState.Running));

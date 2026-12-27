@@ -247,7 +247,7 @@ try {
 
         $prevPref2 = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
-        gh release view $tag -R CallMeRyanYT/RyanDPI 1>$null 2>$null
+        gh release view $tag -R CallMeRyanYT/RyanPrivacy 1>$null 2>$null
         $relExists = ($LASTEXITCODE -eq 0)
         $ErrorActionPreference = $prevPref2
 
@@ -255,7 +255,7 @@ try {
             Write-Host "[INFO] Release $tag already exists — updating assets in parallel (--clobber)..." -ForegroundColor Cyan
         } else {
             Write-Host "[INFO] Creating draft release $tag for atomic parallel upload..." -ForegroundColor Cyan
-            $ghArgs = @('release', 'create', $tag, '-R', 'CallMeRyanYT/RyanDPI', '--draft', '--title', $ReleaseTitle)
+            $ghArgs = @('release', 'create', $tag, '-R', 'CallMeRyanYT/RyanPrivacy', '--draft', '--title', $ReleaseTitle)
             if (-not [string]::IsNullOrWhiteSpace($NotesFile) -and (Test-Path $NotesFile)) {
                 $ghArgs += @('--notes-file', $NotesFile)
             } else {
@@ -270,7 +270,7 @@ try {
 
         $procs = @()
         foreach ($assetFile in $uploadFiles) {
-            $arg = "release upload `"$tag`" `"$assetFile`" -R CallMeRyanYT/RyanDPI --clobber"
+            $arg = "release upload `"$tag`" `"$assetFile`" -R CallMeRyanYT/RyanPrivacy --clobber"
             $procs += @{ Name = (Split-Path $assetFile -Leaf); Proc = (Start-NativeAsync -FilePath 'gh' -Arguments $arg) }
         }
         foreach ($p in $procs) {
@@ -280,10 +280,10 @@ try {
 
         if ($relExists) {
             if (-not [string]::IsNullOrWhiteSpace($NotesFile) -and (Test-Path $NotesFile)) {
-                gh release edit $tag -R CallMeRyanYT/RyanDPI --title $ReleaseTitle --notes-file $NotesFile
+                gh release edit $tag -R CallMeRyanYT/RyanPrivacy --title $ReleaseTitle --notes-file $NotesFile
             }
         } else {
-            gh release edit $tag -R CallMeRyanYT/RyanDPI --draft=false
+            gh release edit $tag -R CallMeRyanYT/RyanPrivacy --draft=false
             if ($LASTEXITCODE -ne 0) { throw "gh release publish (--draft=false) failed ($LASTEXITCODE)" }
         }
         $swRel.Stop()

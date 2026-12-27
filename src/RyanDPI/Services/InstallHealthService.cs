@@ -326,18 +326,21 @@ namespace RyanDPI.Services
                     autoFix, migratedServices, misalignedServices);
             }
 
-            // Also check RyanDpiEngine if pointing to deleted legacy engine\ folder
+            // Also check RyanDpiEngine if pointing to deleted legacy engine\ folder OR start type mismatch
             var engState = ServiceControlHelper.QueryServiceState(RyanDpiEngineService.EngineServiceName);
             if (engState != ComponentState.NotInstalled)
             {
                 var engBin = ServiceControlHelper.QueryServiceBinaryPath(RyanDpiEngineService.EngineServiceName);
+                uint desiredEngStart = ServiceControlHelper.ComputeDesiredStartType(activeSettings.StartWithWindows);
+                bool startMismatch = !activeSettings.UsesKernelWinWsEngine &&
+                                     ServiceControlHelper.QueryServiceStartType(RyanDpiEngineService.EngineServiceName) != desiredEngStart;
                 bool staleLegacy = engBin.Contains(@"\RyanDPI\engine\", StringComparison.OrdinalIgnoreCase);
-                if (staleLegacy)
+                if (staleLegacy || startMismatch)
                 {
                     if (autoFix)
                     {
                         bool wasRunning = engState == ComponentState.Running;
-                        if (wasRunning) ServiceControlHelper.StopService(RyanDpiEngineService.EngineServiceName, 6000);
+                        if (staleLegacy && wasRunning) ServiceControlHelper.StopService(RyanDpiEngineService.EngineServiceName, 6000);
                         var desiredBin = activeSettings.UsesKernelWinWsEngine
                             ? $"\"{RyanDpiEngineService.OwnHostExe}\" --service-winws \"{RyanDpiEngineService.EngineWinWsExe}\" \"{RyanDpiEngineService.EngineWinWsArgsFile}\""
                             : activeSettings.UsesBuiltInUsqueService
@@ -349,7 +352,7 @@ namespace RyanDPI.Services
                         if (ok)
                         {
                             migratedServices.Add(RyanDpiEngineService.EngineServiceName);
-                            if (wasRunning) ServiceControlHelper.StartService(RyanDpiEngineService.EngineServiceName, 8000);
+                            if (staleLegacy && wasRunning) ServiceControlHelper.StartService(RyanDpiEngineService.EngineServiceName, 8000);
                         }
                         else misalignedServices.Add(RyanDpiEngineService.EngineServiceName);
                     }
@@ -428,7 +431,9 @@ namespace RyanDPI.Services
 
             var currentBin = ServiceControlHelper.QueryServiceBinaryPath(serviceName);
             bool matchesCurrent = currentBin.Contains(expectedExePath, StringComparison.OrdinalIgnoreCase);
-            if (matchesCurrent) return;
+            uint desiredStart = ServiceControlHelper.ComputeDesiredStartType(autoStart);
+            bool startMatches = ServiceControlHelper.QueryServiceStartType(serviceName) == desiredStart;
+            if (matchesCurrent && startMatches) return;
 
             if (!autoFix)
             {
@@ -437,14 +442,14 @@ namespace RyanDPI.Services
             }
 
             bool wasRunning = state == ComponentState.Running;
-            if (wasRunning) ServiceControlHelper.StopService(serviceName, 6000);
+            if (!matchesCurrent && wasRunning) ServiceControlHelper.StopService(serviceName, 6000);
             var (ok, _) = ServiceControlHelper.CreateOrUpdateServiceNative(
                 serviceName, displayName, description, desiredBinPath,
                 autoStart: autoStart, delayedAutoStart: delayedAutoStart, dependencies: dependencies);
             if (ok)
             {
                 migrated.Add(serviceName);
-                if (wasRunning) ServiceControlHelper.StartService(serviceName, 10000);
+                if (!matchesCurrent && wasRunning) ServiceControlHelper.StartService(serviceName, 10000);
             }
             else
             {

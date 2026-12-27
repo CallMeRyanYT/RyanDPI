@@ -472,6 +472,40 @@ namespace RyanDPI.Services
             }
         }
 
+        public static uint QueryServiceStartType(string serviceName)
+        {
+            IntPtr scm = IntPtr.Zero;
+            IntPtr svc = IntPtr.Zero;
+            IntPtr buf = IntPtr.Zero;
+            try
+            {
+                scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
+                if (scm == IntPtr.Zero) return 0;
+
+                svc = OpenServiceW(scm, serviceName, SERVICE_QUERY_CONFIG);
+                if (svc == IntPtr.Zero) return 0;
+
+                QueryServiceConfigW(svc, IntPtr.Zero, 0, out uint needed);
+                if (needed == 0 || needed > 65536) return 0;
+
+                buf = Marshal.AllocHGlobal((int)needed);
+                if (!QueryServiceConfigW(svc, buf, needed, out _)) return 0;
+
+                var cfg = Marshal.PtrToStructure<QUERY_SERVICE_CONFIG>(buf);
+                return cfg.dwStartType;
+            }
+            catch
+            {
+                return 0;
+            }
+            finally
+            {
+                if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
+                if (svc != IntPtr.Zero) CloseServiceHandle(svc);
+                if (scm != IntPtr.Zero) CloseServiceHandle(scm);
+            }
+        }
+
         public static List<(string ServiceName, ComponentState State)> EnumerateRunningServicesAndDriversNative()
         {
             var result = new List<(string, ComponentState)>();
