@@ -24,7 +24,18 @@ namespace RyanDPI.Services
         public const string EngineServiceName = "RyanDpiEngine";
         public const string RouterServiceName = "ProxiFyreService";
         public const string NdisDriverServiceName = "NDISRD";
+        public const string NetworkStoreInterfaceServiceName = "nsi";
         public const string NetworkWatchTaskName = "RyanDpiNetworkWatch";
+
+        // Explicit SCM boot ordering for ProxiFyreService: wait for WinpkFilter (NDISRD),
+        // Network Store Interface (nsi, required for adapter/IP enumeration on cold boot),
+        // and RyanDpiEngine so ProxiFyre starts immediately via AUTO_START without Windows's 2-minute Delayed-Auto wait.
+        public static readonly string[] RouterServiceDependencies =
+        {
+            NdisDriverServiceName,
+            NetworkStoreInterfaceServiceName,
+            EngineServiceName
+        };
 
         public static readonly string InstallRootDir =
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "RyanPrivacy");
@@ -787,6 +798,105 @@ namespace RyanDPI.Services
                 LogService.Warn("[Crash Recovery] Found un-restored DNS/DoH snapshot while RyanDPI is stopped — restoring original Windows DNS & Secure DNS...");
                 await _dnsService.RestoreOriginalDnsSnapshotAsync(removeDnsCryptService: false);
             }
+        }
+
+        /// <summary>
+        /// Pure, unit-testable startup self-heal gate:
+        /// Returns true ONLY when auto-start is enabled for a ProxiFyre-routed region, RyanDpiEngine is
+        /// already running (meaning the user did NOT pause RyanDPI), and ProxiFyreService is still starting or stopped.
+        /// </summary>
+        public static bool ShouldAutoRecoverRouterOnStartup(
+            bool startWithWindows,
+            bool usesKernelWinWsEngine,
+            ComponentState engineState,
+            ComponentState routerState,
+            bool routerStartPending) =>
+            startWithWindows &&
+            !usesKernelWinWsEngine &&
+            engineState == ComponentState.Running &&
+            (routerState == ComponentState.Stopped || routerStartPending);
+
+        /// <summary>
+        /// Boot-time App Router self-heal: if RyanDpiEngine auto-started on Windows boot while ProxiFyreService
+        /// is still START_PENDING or stopped (e.g., transient cold-boot race or legacy Delayed-Auto upgrade),
+        /// wait for it cleanly or start it automatically without requiring a manual Reinstall / Repair!
+        /// </summary>
+        public async Task<bool> EnsureRouterRunningIfEngineActiveAsync(RyanDpiSettings settings)
+        {
+            return await Task.Run(async () =>
+            {
+                try
+                {
+                    var engineState = ServiceControlHelper.QueryServiceState(EngineServiceName);
+                    var routerState = ServiceControlHelper.QueryServiceState(RouterServiceName);
+                    var routerPending = ServiceControlHelper.IsServiceStartPending(RouterServiceName);
+
+                    if (!ShouldAutoRecoverRouterOnStartup(
+                        settings.StartWithWindows,
+                        settings.UsesKernelWinWsEngine,
+                        engineState,
+                        routerState,
+                        routerPending))
+                    {
+                        return false;
+                    }
+
+                    if (routerPending)
+                    {
+                        LogService.Info("[Startup Self-Heal] ProxiFyreService is currently starting (START_PENDING) — waiting for boot startup to complete...");
+                        if (await WaitForServiceRunningAsync(RouterServiceName, 8000))
+                        {
+                            LogService.Info("[Startup Self-Heal] ProxiFyreService reached RUNNING state cleanly.");
+                            return true;
+                        }
+                    }
+
+                    LogService.Info("[Startup Self-Heal] RyanDpiEngine is active on boot but App Router (ProxiFyreService) is stopped — starting App Router automatically...");
+
+                    if (ServiceControlHelper.QueryServiceState(NdisDriverServiceName) != ComponentState.Running)
+                    {
+                        ServiceControlHelper.StartService(NdisDriverServiceName, 12000);
+                        await WaitForServiceRunningAsync(NdisDriverServiceName, 4000);
+                    }
+
+                    await WaitForLocalSocksPortAsync(settings.ActiveLocalEnginePort, settings.UsesBuiltInUsqueService ? 10000 : 4000);
+
+                    var (polChecked, polOk, _) = CheckProxiFyreInstallLocationPolicy(ActiveProxiFyreExe);
+                    if (polChecked && !polOk)
+                    {
+                        InstallHealthService.EnsureProxiFyreFolderProtectedNative(ActiveProxiFyreDir);
+                    }
+
+                    EnsureProxiFyreServiceConfigured(settings.StartWithWindows);
+
+                    var (startedOk, startErr) = ServiceControlHelper.StartService(RouterServiceName, 16000);
+                    bool running = startedOk || await WaitForServiceRunningAsync(RouterServiceName, 5000);
+                    if (!running)
+                    {
+                        LogService.Warn($"[Startup Self-Heal] Direct ProxiFyreService start failed (Win32 error {startErr}) — refreshing config & re-registering router service...");
+                        PrepareProxiFyreConfig(settings);
+                        running = await InstallAndStartRouterServiceAsync(settings);
+                    }
+
+                    if (running)
+                    {
+                        await ConfigureFirewallRulesAsync(settings);
+                        NativeDnsFlush.Flush();
+                        LogService.Info("[Startup Self-Heal] App Router (ProxiFyreService) auto-started and verified RUNNING.");
+                    }
+                    else
+                    {
+                        LogService.Warn("[Startup Self-Heal] Automatic App Router start did not reach RUNNING state.");
+                    }
+
+                    return running;
+                }
+                catch (Exception ex)
+                {
+                    LogService.Warn($"[Startup Self-Heal] Non-fatal router auto-start warning: {ex.Message}");
+                    return false;
+                }
+            });
         }
 
         public async Task<OperationResult> ApplySettingsAndRestartAsync(RyanDpiSettings settings)
@@ -1899,8 +2009,8 @@ namespace RyanDPI.Services
                 description: "RyanDPI system-wide transparent application router.",
                 binPath: $"\"{ActiveProxiFyreExe}\"",
                 autoStart: autoStart,
-                delayedAutoStart: autoStart,
-                dependencies: new[] { NdisDriverServiceName, EngineServiceName });
+                delayedAutoStart: ServiceControlHelper.ComputeProxiFyreDelayedAutoStart(autoStart),
+                dependencies: RouterServiceDependencies);
             if (!ok)
             {
                 LogService.Warn($"Could not update {RouterServiceName} service config natively (Win32 error {err}).");
@@ -2447,15 +2557,16 @@ namespace RyanDPI.Services
                     InstallHealthService.EnsureProxiFyreFolderProtectedNative(ActiveProxiFyreDir);
                 }
 
-                LogService.Info($"Registering {RouterServiceName} natively (start={(autoStart ? "DELAYED-AUTO" : "DEMAND")}, bin={ActiveProxiFyreExe}, depends on NDISRD + {EngineServiceName})...");
+                bool delayedAuto = ServiceControlHelper.ComputeProxiFyreDelayedAutoStart(autoStart);
+                LogService.Info($"Registering {RouterServiceName} natively (start={(autoStart ? (delayedAuto ? "DELAYED-AUTO" : "AUTO") : "DEMAND")}, bin={ActiveProxiFyreExe}, depends on {string.Join(" + ", RouterServiceDependencies)})...");
                 var (created, createErr) = ServiceControlHelper.CreateOrUpdateServiceNative(
                     RouterServiceName,
                     displayName: "RyanDPI Router (ProxiFyre)",
                     description: "RyanDPI system-wide transparent application router.",
                     binPath: $"\"{ActiveProxiFyreExe}\"",
                     autoStart: autoStart,
-                    delayedAutoStart: autoStart,
-                    dependencies: new[] { NdisDriverServiceName, EngineServiceName });
+                    delayedAutoStart: delayedAuto,
+                    dependencies: RouterServiceDependencies);
 
                 if (!created)
                 {

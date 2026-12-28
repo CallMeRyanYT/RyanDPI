@@ -1093,6 +1093,61 @@ namespace RyanPrivacy.Tests
         }
 
         [Fact]
+        public void ProxiFyreStartupFix_UsesImmediateAutoStartWithNsiDependencyAndAutoRecoversStoppedRouter()
+        {
+            // ProxiFyreService MUST NEVER use Windows Delayed-Auto (which holds boot startup back ~2 minutes!)
+            Assert.False(ServiceControlHelper.ComputeProxiFyreDelayedAutoStart(startWithWindows: true));
+            Assert.False(ServiceControlHelper.ComputeProxiFyreDelayedAutoStart(startWithWindows: false));
+
+            // ProxiFyreService MUST explicitly wait on NDISRD + nsi + RyanDpiEngine in SCM boot ordering
+            Assert.Contains("NDISRD", RyanDpiEngineService.RouterServiceDependencies);
+            Assert.Contains("nsi", RyanDpiEngineService.RouterServiceDependencies);
+            Assert.Contains("RyanDpiEngine", RyanDpiEngineService.RouterServiceDependencies);
+
+            // Dependency matcher catches legacy services missing 'nsi' so InstallHealthService auto-migrates them
+            Assert.False(ServiceControlHelper.HasMatchingDependencies(
+                new[] { "NDISRD", "RyanDpiEngine" },
+                RyanDpiEngineService.RouterServiceDependencies));
+            Assert.True(ServiceControlHelper.HasMatchingDependencies(
+                new[] { "ryandpiengine", "NDISRD", "NSI" },
+                RyanDpiEngineService.RouterServiceDependencies));
+
+            // Startup self-heal gate: auto-starts router when engine booted active but router is stopped or START_PENDING
+            Assert.True(RyanDpiEngineService.ShouldAutoRecoverRouterOnStartup(
+                startWithWindows: true, usesKernelWinWsEngine: false,
+                engineState: ComponentState.Running, routerState: ComponentState.Stopped, routerStartPending: false));
+            Assert.True(RyanDpiEngineService.ShouldAutoRecoverRouterOnStartup(
+                startWithWindows: true, usesKernelWinWsEngine: false,
+                engineState: ComponentState.Running, routerState: ComponentState.Stopped, routerStartPending: true));
+
+            // MUST NOT auto-start if user paused RyanDPI (Engine=Stopped), already Running, Russia Kernel WinWS, or auto-start OFF
+            Assert.False(RyanDpiEngineService.ShouldAutoRecoverRouterOnStartup(
+                startWithWindows: true, usesKernelWinWsEngine: false,
+                engineState: ComponentState.Stopped, routerState: ComponentState.Stopped, routerStartPending: false));
+            Assert.False(RyanDpiEngineService.ShouldAutoRecoverRouterOnStartup(
+                startWithWindows: true, usesKernelWinWsEngine: false,
+                engineState: ComponentState.Running, routerState: ComponentState.Running, routerStartPending: false));
+            Assert.False(RyanDpiEngineService.ShouldAutoRecoverRouterOnStartup(
+                startWithWindows: true, usesKernelWinWsEngine: true,
+                engineState: ComponentState.Running, routerState: ComponentState.Stopped, routerStartPending: false));
+            Assert.False(RyanDpiEngineService.ShouldAutoRecoverRouterOnStartup(
+                startWithWindows: false, usesKernelWinWsEngine: false,
+                engineState: ComponentState.Running, routerState: ComponentState.Stopped, routerStartPending: false));
+
+            // Hotfix version ordering check: 4.4.5c > 4.4.5b > 4.4.5a > 4.4.5
+            Assert.True(SemVer.IsRemoteNewer("v4.4.5c", "4.4.5b"));
+            Assert.True(SemVer.IsRemoteNewer("v4.4.5c", "4.4.5"));
+            Assert.False(SemVer.IsRemoteNewer("v4.4.5c", "4.4.5c"));
+
+            // Live read-only Win32 SCM P/Invoke verification against built-in Windows 'nsi' service
+            var nsiDeps = ServiceControlHelper.QueryServiceDependencies("nsi");
+            Assert.Contains(nsiDeps, d => d.Equals("nsiproxy", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(nsiDeps, d => d.Equals("rpcss", StringComparison.OrdinalIgnoreCase));
+            Assert.False(ServiceControlHelper.QueryServiceDelayedAutoStart("nsi"));
+            Assert.False(ServiceControlHelper.IsServiceStartPending("nsi"));
+        }
+
+        [Fact]
         public async Task BrazilUsqueSocks5Bridge_FallsBackToPsiphonTcpWhenMasqueHandshakeInProgress()
         {
             // Spin up a minimal mock Psiphon SOCKS5 server that accepts CONNECT and echoes "US-OK"

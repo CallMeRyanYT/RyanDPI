@@ -228,9 +228,10 @@ namespace RyanDPI.Services
         private const uint SERVICE_ERROR_NORMAL = 0x00000001;
 
         private const uint SERVICE_CONTROL_STOP = 0x00000001;
-        private const uint SERVICE_RUNNING = 0x00000004;
         private const uint SERVICE_STOPPED = 0x00000001;
+        private const uint SERVICE_START_PENDING = 0x00000002;
         private const uint SERVICE_STOP_PENDING = 0x00000003;
+        private const uint SERVICE_RUNNING = 0x00000004;
         private const uint SERVICE_NO_CHANGE = 0xFFFFFFFF;
 
         private const uint SERVICE_CONFIG_DESCRIPTION = 1;
@@ -372,6 +373,9 @@ namespace RyanDPI.Services
         private static extern bool QueryServiceConfigW(IntPtr hService, IntPtr lpServiceConfig, uint cbBufSize, out uint pcbBytesNeeded);
 
         [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool QueryServiceConfig2W(IntPtr hService, uint dwInfoLevel, IntPtr lpBuffer, uint cbBufSize, out uint pcbBytesNeeded);
+
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         private static extern bool EnumServicesStatusExW(
             IntPtr hSCManager,
             int infoLevel,
@@ -396,6 +400,128 @@ namespace RyanDPI.Services
         /// </summary>
         public static uint ComputeDesiredStartType(bool startWithWindows) =>
             startWithWindows ? SERVICE_AUTO_START : SERVICE_DEMAND_START;
+
+        /// <summary>
+        /// Pure, unit-testable policy: ProxiFyreService already declares explicit SCM dependencies
+        /// (NDISRD + nsi + RyanDpiEngine), so it MUST use immediate AUTO_START (DelayedAutostart=false)
+        /// instead of Windows's ~2-minute Delayed-Auto holdback that leaves App Router inactive after boot.
+        /// </summary>
+        public static bool ComputeProxiFyreDelayedAutoStart(bool startWithWindows) => false;
+
+        /// <summary>
+        /// Case-insensitive, order-independent comparison of Windows service dependency lists.
+        /// </summary>
+        public static bool HasMatchingDependencies(IEnumerable<string>? actual, IEnumerable<string>? expected)
+        {
+            var actSet = new HashSet<string>(
+                (actual ?? Array.Empty<string>()).Where(s => !string.IsNullOrWhiteSpace(s)),
+                StringComparer.OrdinalIgnoreCase);
+            var expSet = new HashSet<string>(
+                (expected ?? Array.Empty<string>()).Where(s => !string.IsNullOrWhiteSpace(s)),
+                StringComparer.OrdinalIgnoreCase);
+            return actSet.SetEquals(expSet);
+        }
+
+        public static bool IsServiceStartPending(string serviceName)
+        {
+            IntPtr scm = IntPtr.Zero;
+            IntPtr svc = IntPtr.Zero;
+            try
+            {
+                scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
+                if (scm == IntPtr.Zero) return false;
+
+                svc = OpenServiceW(scm, serviceName, SERVICE_QUERY_STATUS);
+                if (svc == IntPtr.Zero) return false;
+
+                return QueryServiceStatus(svc, out var status) && status.dwCurrentState == SERVICE_START_PENDING;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (svc != IntPtr.Zero) CloseServiceHandle(svc);
+                if (scm != IntPtr.Zero) CloseServiceHandle(scm);
+            }
+        }
+
+        public static bool QueryServiceDelayedAutoStart(string serviceName)
+        {
+            IntPtr scm = IntPtr.Zero;
+            IntPtr svc = IntPtr.Zero;
+            IntPtr buf = IntPtr.Zero;
+            try
+            {
+                scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
+                if (scm == IntPtr.Zero) return false;
+
+                svc = OpenServiceW(scm, serviceName, SERVICE_QUERY_CONFIG);
+                if (svc == IntPtr.Zero) return false;
+
+                QueryServiceConfig2W(svc, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, IntPtr.Zero, 0, out uint needed);
+                if (needed == 0 || needed > 4096) return false;
+
+                buf = Marshal.AllocHGlobal((int)needed);
+                if (!QueryServiceConfig2W(svc, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, buf, needed, out _)) return false;
+
+                var info = Marshal.PtrToStructure<SERVICE_DELAYED_AUTO_START_INFO>(buf);
+                return info.fDelayedAutostart;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
+                if (svc != IntPtr.Zero) CloseServiceHandle(svc);
+                if (scm != IntPtr.Zero) CloseServiceHandle(scm);
+            }
+        }
+
+        public static List<string> QueryServiceDependencies(string serviceName)
+        {
+            var result = new List<string>();
+            IntPtr scm = IntPtr.Zero;
+            IntPtr svc = IntPtr.Zero;
+            IntPtr buf = IntPtr.Zero;
+            try
+            {
+                scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
+                if (scm == IntPtr.Zero) return result;
+
+                svc = OpenServiceW(scm, serviceName, SERVICE_QUERY_CONFIG);
+                if (svc == IntPtr.Zero) return result;
+
+                QueryServiceConfigW(svc, IntPtr.Zero, 0, out uint needed);
+                if (needed == 0 || needed > 65536) return result;
+
+                buf = Marshal.AllocHGlobal((int)needed);
+                if (!QueryServiceConfigW(svc, buf, needed, out _)) return result;
+
+                var cfg = Marshal.PtrToStructure<QUERY_SERVICE_CONFIG>(buf);
+                if (cfg.lpDependencies == IntPtr.Zero) return result;
+
+                IntPtr cursor = cfg.lpDependencies;
+                while (true)
+                {
+                    var item = Marshal.PtrToStringUni(cursor);
+                    if (string.IsNullOrEmpty(item)) break;
+                    result.Add(item);
+                    cursor = IntPtr.Add(cursor, (item.Length + 1) * 2);
+                }
+            }
+            catch { }
+            finally
+            {
+                if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
+                if (svc != IntPtr.Zero) CloseServiceHandle(svc);
+                if (scm != IntPtr.Zero) CloseServiceHandle(scm);
+            }
+            return result;
+        }
 
         /// <summary>
         /// Pure, unit-testable safe WinDivert driver cleanup decision:

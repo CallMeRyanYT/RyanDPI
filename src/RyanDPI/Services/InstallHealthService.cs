@@ -307,8 +307,8 @@ namespace RyanDPI.Services
                 "RyanDPI Router (ProxiFyre)",
                 "RyanDPI system-wide transparent application router.",
                 activeSettings.StartWithWindows,
-                delayedAutoStart: activeSettings.StartWithWindows,
-                dependencies: new[] { RyanDpiEngineService.NdisDriverServiceName, RyanDpiEngineService.EngineServiceName },
+                delayedAutoStart: ServiceControlHelper.ComputeProxiFyreDelayedAutoStart(activeSettings.StartWithWindows),
+                dependencies: RyanDpiEngineService.RouterServiceDependencies,
                 autoFix, migratedServices, misalignedServices);
 
             var dnsToml = Path.Combine(RyanDpiEngineService.EngineDnsCryptDir, "dnscrypt-proxy.toml");
@@ -433,7 +433,13 @@ namespace RyanDPI.Services
             bool matchesCurrent = currentBin.Contains(expectedExePath, StringComparison.OrdinalIgnoreCase);
             uint desiredStart = ServiceControlHelper.ComputeDesiredStartType(autoStart);
             bool startMatches = ServiceControlHelper.QueryServiceStartType(serviceName) == desiredStart;
-            if (matchesCurrent && startMatches) return;
+            bool desiredDelayed = autoStart && delayedAutoStart;
+            bool delayedMatches = ServiceControlHelper.QueryServiceDelayedAutoStart(serviceName) == desiredDelayed;
+            bool depsMatch = dependencies == null ||
+                             ServiceControlHelper.HasMatchingDependencies(
+                                 ServiceControlHelper.QueryServiceDependencies(serviceName),
+                                 dependencies);
+            if (matchesCurrent && startMatches && delayedMatches && depsMatch) return;
 
             if (!autoFix)
             {

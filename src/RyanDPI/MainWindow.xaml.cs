@@ -138,6 +138,10 @@ namespace RyanDPI
 
             // Crash recovery: if RyanDPI is stopped while an un-restored DNS/DoH snapshot exists, restore user DNS cleanly!
             await _engine.RecoverStaleDnsSnapshotIfEngineStoppedAsync();
+
+            // Boot self-heal: if RyanDpiEngine auto-started on Windows boot while App Router (ProxiFyreService)
+            // is still START_PENDING or stopped, wait/auto-start it cleanly so user never needs Reinstall / Repair!
+            await _engine.EnsureRouterRunningIfEngineActiveAsync(_settings);
             await RefreshStatusAsync();
 
             if (App.AutoConnectVpnOnStartup)
