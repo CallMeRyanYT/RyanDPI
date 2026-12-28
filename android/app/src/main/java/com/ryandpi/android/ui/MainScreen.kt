@@ -336,19 +336,22 @@ private fun TopHeaderBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        PrivacyShieldLogo(size = 38.dp)
-        Spacer(modifier = Modifier.width(10.dp))
+        PrivacyShieldLogo(size = 34.dp)
+        Spacer(modifier = Modifier.width(8.dp))
         Column(modifier = Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = "RyanPrivacy",
                     color = c.textPrimary,
-                    fontSize = 19.sp,
+                    fontSize = 17.5.sp,
                     fontWeight = FontWeight.ExtraBold,
-                    maxLines = 1
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Box(
@@ -356,13 +359,15 @@ private fun TopHeaderBar(
                         .clip(RoundedCornerShape(6.dp))
                         .background(c.accentRed.copy(alpha = 0.16f))
                         .border(1.dp, c.accentRed.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
-                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
                     Text(
                         text = "v${BuildConfig.VERSION_NAME}",
                         color = c.accentRed,
                         fontSize = 9.5.sp,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
@@ -371,11 +376,14 @@ private fun TopHeaderBar(
                 color = c.textMuted,
                 fontSize = 9.5.sp,
                 fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.5.sp,
+                letterSpacing = 0.4.sp,
                 maxLines = 1,
+                softWrap = false,
                 overflow = TextOverflow.Ellipsis
             )
         }
+
+        Spacer(modifier = Modifier.width(6.dp))
 
         // Country / Region Mode Pill
         Surface(
@@ -387,13 +395,15 @@ private fun TopHeaderBar(
             Text(
                 text = regionTag,
                 color = c.textPrimary,
-                fontSize = 11.sp,
+                fontSize = 10.5.sp,
                 fontWeight = FontWeight.ExtraBold,
-                modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
             )
         }
 
-        Spacer(modifier = Modifier.width(6.dp))
+        Spacer(modifier = Modifier.width(5.dp))
 
         // 1-tap 8-language picker pill (EN / TR / PT / RU / FA / ID / ZH / AR)
         Surface(
@@ -405,13 +415,15 @@ private fun TopHeaderBar(
             Text(
                 text = settings.language.uppercase(Locale.ROOT),
                 color = c.accentRed,
-                fontSize = 11.5.sp,
+                fontSize = 11.sp,
                 fontWeight = FontWeight.ExtraBold,
-                modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
             )
         }
 
-        Spacer(modifier = Modifier.width(6.dp))
+        Spacer(modifier = Modifier.width(5.dp))
 
         // Dark / Light toggle
         Surface(
@@ -421,7 +433,7 @@ private fun TopHeaderBar(
             border = BorderStroke(1.dp, c.borderSubtle)
         ) {
             Box(
-                modifier = Modifier.padding(7.dp),
+                modifier = Modifier.padding(6.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
